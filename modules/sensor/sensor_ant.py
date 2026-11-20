@@ -365,6 +365,10 @@ class SensorANT(Sensor):
                 except Exception:
                     pass
             self.node = None
+            # Cancel the stopped node's wrapper before scheduling its replacement.
+            if self._start_task is not None:
+                self._start_task.cancel()
+            self._start_task = None
             self._drop_runtime_devices()
             self._init_transport_disconnect_state()
             if not self._create_node():

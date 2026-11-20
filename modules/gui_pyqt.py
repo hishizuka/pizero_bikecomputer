@@ -1017,7 +1017,7 @@ class GUI_PyQt(GUI_Qt_Base):
 
         # Close active dialog directly instead of delegating to menu back.
         # Menu back can be unavailable on plain QWidget and leave popup stuck.
-        self.close_dialog(getattr(self, "stack_widget_current_index", 1))
+        self.close_dialog(self.stack_widget_current_index)
 
     def show_forced_message(self, msg):
         if self.dialog_exists():

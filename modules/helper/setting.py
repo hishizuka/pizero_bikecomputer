@@ -576,11 +576,14 @@ class Setting:
                 os.fsync(file.fileno())
             os.replace(temporary, path)
             if os.name == "posix":
-                directory_fd = os.open(os.path.dirname(path), os.O_RDONLY)
                 try:
-                    os.fsync(directory_fd)
-                finally:
-                    os.close(directory_fd)
+                    directory_fd = os.open(os.path.dirname(path), os.O_RDONLY)
+                    try:
+                        os.fsync(directory_fd)
+                    finally:
+                        os.close(directory_fd)
+                except OSError as error:
+                    app_logger.warning("Could not sync the settings directory: %s", error)
         finally:
             if temporary is not None and os.path.exists(temporary):
                 os.unlink(temporary)
