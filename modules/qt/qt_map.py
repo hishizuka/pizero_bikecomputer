@@ -279,23 +279,26 @@ class MapController(QtCore.QObject):
             app_logger.exception("GPU map preparation failed")
             self.set_error(str(exc))
 
+    def prepare_frame(self):
+        frame = self.session.cached_frame()
+        view = frame.snapshot.view
+        controls = (
+            map_controls_rects(
+                view.width / view.pixel_ratio, self.hasTimes, self.hasRouteSearch
+            )
+            if self.pointerControls
+            else ()
+        )
+        self.hud_image = self.hud.render(
+            frame, include_instruction=False, controls=controls, split=True
+        )
+        return frame
+
     def _draw(self):
         if not self.active or not self._ready:
             return
         try:
-            self.frame = self.session.cached_frame()
-            view = self.frame.snapshot.view
-            controls = (
-                map_controls_rects(
-                    view.width / view.pixel_ratio, self.hasTimes, self.hasRouteSearch
-                )
-                if self.pointerControls
-                else ()
-            )
-            self.hud_image = self.hud.render(
-                self.frame, include_instruction=False, controls=controls, split=True
-            )
-            frame = self.frame
+            frame = self.frame = self.prepare_frame()
             overlay = frame.overlay
             key = (
                 frame.snapshot,

@@ -1,13 +1,17 @@
 """Render a PyQt-controlled map directly into Sharp DRM presenter buffers."""
 
+import asyncio
 import ctypes as C
 import os
+import sys
+from concurrent.futures import Future
 from contextlib import contextmanager
 
 import numpy as np
 
 from modules.qt._qt_qtwidgets import QtCore, QtGui, Signal, USE_PYQT6
 from modules.display.sharp_presenter import SharpPresenter, presenter_paths
+from modules.app_logger import app_logger
 from modules.map.gl import GL, RenderTarget, gl
 from modules.map.gl_api import compile_program, gl_check
 from modules.map.renderer import MapRenderer2D
@@ -126,6 +130,7 @@ class GbmContext:
 
 class PyQtMapPresenter(QtCore.QObject):
     buffer_available = Signal()
+    failed = Signal(object)
 
     def __init__(self, width, height, parent=None):
         """Create and close this object while the map's EGL context is current."""
@@ -137,8 +142,13 @@ class PyQtMapPresenter(QtCore.QObject):
         self.notifier.activated.connect(self._dispatch)
 
     def _dispatch(self, *_args):
-        self.presenter.dispatch()
-        self.buffer_available.emit()
+        try:
+            self.presenter.dispatch()
+        except RuntimeError as exc:
+            self.notifier.setEnabled(False)
+            self.failed.emit(exc)
+        else:
+            self.buffer_available.emit()
 
     def acquire(self):
         return self.presenter.acquire()
@@ -153,23 +163,43 @@ class PyQtMapPresenter(QtCore.QObject):
 
 class PresentedMap(QtCore.QObject):
     buffer_available = Signal()
+    failed = Signal(object)
 
     def __init__(self, width, height, parent=None):
         super().__init__(parent)
         self.width, self.height = width, height
         self.context = GbmContext()
         self.output = self.renderer = None
+        self._warm_buffer = None
         self.framebuffer = self.depth = self.texture = self.program = None
         try:
             with self.context.current():
-                self.output = PyQtMapPresenter(width, height, self)
-                self.output.buffer_available.connect(self.buffer_available)
                 self.renderer = MapRenderer2D(position_marker_images())
                 self.renderer.initialize()
                 self._initialize_gl()
         except Exception:
             self.close()
             raise
+
+    def start(self):
+        if self.output is not None:
+            return
+        # Only submit() hands the display over from the Qt framebuffer.
+        with self.context.current():
+            self.output = PyQtMapPresenter(self.width, self.height, self)
+            self.output.buffer_available.connect(self.buffer_available)
+            self.output.failed.connect(self.failed)
+
+    def stop(self):
+        if self.output is not None:
+            with self.context.current():
+                self._close_output()
+
+    def _close_output(self):
+        self._warm_buffer = None
+        self.output.close()
+        self.output.deleteLater()
+        self.output = None
 
     def _initialize_gl(self):
         handle = C.c_uint()
@@ -202,6 +232,17 @@ void main() { gl_FragColor = texture2D(u_image, v_uv); }""",
             False,
         )
         gl_check("PyQt presenter initialization")
+
+    def warm_up(self, frame, overlay, offset):
+        """Exercise the actual scanout format while Qt still owns the display."""
+        with self.context.current():
+            acquired = self.output.acquire()
+            if acquired is None:
+                raise RuntimeError("No Sharp buffer available for warm-up")
+            self._warm_buffer = acquired
+            self._draw(frame, overlay, offset, acquired[1])
+            gl.glFinish()
+            gl_check("PyQt presenter warm-up")
 
     def _draw_overlay(self, image):
         bits = image.constBits()
@@ -268,33 +309,33 @@ void main() { gl_FragColor = texture2D(u_image, v_uv); }""",
 
     def render(self, frame, overlay, offset=(0, 0)):
         with self.context.current():
-            acquired = self.output.acquire()
+            acquired = self._warm_buffer or self.output.acquire()
             if acquired is None:
                 return False
             buffer_index, renderbuffer = acquired
-            gl.glBindFramebuffer(GL.FRAMEBUFFER, self.framebuffer)
-            gl.glFramebufferRenderbuffer(
-                GL.FRAMEBUFFER, GL.COLOR_ATTACHMENT0, 0x8D41, renderbuffer
-            )
-            gl.glFramebufferRenderbuffer(GL.FRAMEBUFFER, 0x8D00, 0x8D41, self.depth)
-            if gl.glCheckFramebufferStatus(GL.FRAMEBUFFER) != GL.FRAMEBUFFER_COMPLETE:
-                raise RuntimeError("PyQt presenter framebuffer is incomplete")
-            self.renderer.position_images = position_marker_images(
-                frame.snapshot.view.pixel_ratio
-            )
-            self.renderer.render_frame(
-                frame,
-                RenderTarget(
-                    self.framebuffer,
-                    frame.snapshot.view.width,
-                    frame.snapshot.view.height,
-                    x=offset[0],
-                    y=offset[1],
-                ),
-            )
-            self._draw_overlay(overlay)
+            self._draw(frame, overlay, offset, renderbuffer)
             self.output.submit(buffer_index)
+            self._warm_buffer = None
             return True
+
+    def _draw(self, frame, overlay, offset, renderbuffer):
+        gl.glBindFramebuffer(GL.FRAMEBUFFER, self.framebuffer)
+        gl.glFramebufferRenderbuffer(
+            GL.FRAMEBUFFER, GL.COLOR_ATTACHMENT0, 0x8D41, renderbuffer
+        )
+        gl.glFramebufferRenderbuffer(GL.FRAMEBUFFER, 0x8D00, 0x8D41, self.depth)
+        if gl.glCheckFramebufferStatus(GL.FRAMEBUFFER) != GL.FRAMEBUFFER_COMPLETE:
+            raise RuntimeError("PyQt presenter framebuffer is incomplete")
+        view = frame.snapshot.view
+        # The Qt thread already populated the shared marker image cache.
+        self.renderer.position_images = position_marker_images(view.pixel_ratio)
+        self.renderer.render_frame(
+            frame,
+            RenderTarget(
+                self.framebuffer, view.width, view.height, x=offset[0], y=offset[1]
+            ),
+        )
+        self._draw_overlay(overlay)
 
     def grab(self):
         """Read the completed display buffer without a temporary disk file."""
@@ -326,7 +367,174 @@ void main() { gl_FragColor = texture2D(u_image, v_uv); }""",
             if self.program is not None:
                 gl.glDeleteProgram(self.program)
             if self.output is not None:
-                self.output.close()
-                self.output = None
+                self._close_output()
         self.context.close()
         self.context = None
+
+
+class MapDrawingThread(QtCore.QObject):
+    """Run commands and the Sharp buffer notifier on the EGL owner's thread."""
+
+    def run(self, command, future):
+        if not future.set_running_or_notify_cancel():
+            return
+        try:
+            future.set_result(command())
+        except Exception as exc:
+            future.set_exception(exc)
+
+
+class ThreadedPresentedMap(QtCore.QObject):
+    buffer_available = Signal()
+    failed = Signal(object)
+    _run = Signal(object, object)
+    _draw_finished = Signal(object)
+    _sharp_buffer_available = Signal()
+
+    def __init__(self, width, height, parent=None, *, previous_close=None):
+        super().__init__(parent)
+        self.width, self.height = width, height
+        self._map = None
+        self._failure = None
+        self._closed = None
+        self._closed_result = None
+        self._drawing = False
+        self._buffer_busy = False
+        self._active = False
+        self._generation = 0
+        self._thread = QtCore.QThread(self)
+        self._worker = MapDrawingThread()
+        self._worker.moveToThread(self._thread)
+        self._thread.finished.connect(self._on_thread_finished)
+        self._thread.finished.connect(self._worker.deleteLater)
+        self._run.connect(self._worker.run, QtCore.Qt.ConnectionType.QueuedConnection)
+        self._draw_finished.connect(
+            self._on_draw_finished, QtCore.Qt.ConnectionType.QueuedConnection
+        )
+        self._sharp_buffer_available.connect(self._on_buffer_available)
+        self._thread.start()
+        self._send(lambda: self._initialize(previous_close))
+
+    def _send(self, command):
+        future = Future()
+        self._run.emit(command, future)
+        return future
+
+    def _initialize(self, previous_close):
+        try:
+            if previous_close is not None:
+                previous_close.result()
+            # On Linux nice is per thread. Let the sensor and logger run first.
+            if sys.platform == "linux":
+                try:
+                    os.nice(5)
+                except OSError:
+                    app_logger.debug("Could not lower the map drawing priority")
+            self._map = PresentedMap(self.width, self.height, self._worker)
+            self._map.buffer_available.connect(self._sharp_buffer_available)
+            self._map.failed.connect(self.failed)
+        except Exception as exc:
+            self._failure = exc
+
+    def _with_map(self, command):
+        if self._failure is not None:
+            raise self._failure
+        return command(self._map)
+
+    def warm_up(self, frame, overlay, offset):
+        def prepare(presenter):
+            presenter.start()
+            presenter.warm_up(frame, overlay, offset)
+
+        # Startup calls this before recording resumes.
+        self._send(lambda: self._with_map(prepare)).result()
+
+    def start(self):
+        self._generation += 1
+        self._active = True
+        self._buffer_busy = False
+        self._send(lambda: self._with_map(PresentedMap.start)).add_done_callback(
+            self._report_failure
+        )
+
+    def stop(self):
+        self._generation += 1
+        self._active = False
+        self._buffer_busy = False
+        self._send(lambda: self._with_map(PresentedMap.stop)).add_done_callback(
+            self._report_failure
+        )
+
+    def _report_failure(self, future):
+        if future.exception() is not None:
+            self.failed.emit(future.exception())
+
+    @property
+    def busy(self):
+        return self._drawing or self._buffer_busy
+
+    def render(self, frame, overlay, offset):
+        if self.busy:
+            return False
+        self._drawing = True
+
+        def draw(presenter):
+            if generation != self._generation:
+                return False
+            submitted = presenter.render(frame, overlay, offset)
+            return submitted
+
+        generation = self._generation
+        self._send(lambda: self._with_map(draw)).add_done_callback(
+            lambda future: self._draw_finished.emit((generation, future))
+        )
+        return True
+
+    def _on_draw_finished(self, result):
+        generation, future = result
+        self._drawing = False
+        if self._closed is not None:
+            return
+        error = future.exception()
+        if error is not None:
+            self.failed.emit(error)
+            return
+        if generation == self._generation:
+            self._buffer_busy = not future.result()
+        if not self._buffer_busy and self._active:
+            self.buffer_available.emit()
+
+    def _on_buffer_available(self):
+        self._buffer_busy = False
+        if self._active:
+            self.buffer_available.emit()
+
+    async def grab(self):
+        if not self._active:
+            raise RuntimeError("GPU map is no longer visible")
+        return await asyncio.wrap_future(
+            self._send(lambda: self._with_map(PresentedMap.grab))
+        )
+
+    def close(self):
+        if self._closed is None:
+            self._generation += 1
+            self._active = False
+            self._closed = Future()
+            self._closed_result = self._send(self._close)
+        return self._closed
+
+    def _close(self):
+        try:
+            if self._map is not None:
+                self._map.close()
+        finally:
+            self._thread.quit()
+
+    def _on_thread_finished(self):
+        error = self._closed_result.exception()
+        if error is None:
+            self._closed.set_result(None)
+        else:
+            self._closed.set_exception(error)
+        self.deleteLater()

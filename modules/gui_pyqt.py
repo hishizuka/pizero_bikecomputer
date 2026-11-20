@@ -618,6 +618,8 @@ class GUI_PyQt(GUI_Qt_Base):
             if self.config.G_FULLSCREEN:
                 self.main_window.showFullScreen()
 
+            if self.gpu_map_widget is not None:
+                self.gpu_map_widget.prepare_presenter(warm_up=True)
             self.refresh_main_page()
             if self.dual_mode and self.map_widget is not None:
                 self.map_widget.start()
@@ -946,7 +948,7 @@ class GUI_PyQt(GUI_Qt_Base):
                 and gpu_map.isVisible()
                 and gpu_map.presenter is not None
             ):
-                image = gpu_map.presenter.grab()
+                image = await gpu_map.presenter.grab()
             else:
                 image = (self.root_widget or self.stack_widget).grab().toImage()
             if not await asyncio.to_thread(
