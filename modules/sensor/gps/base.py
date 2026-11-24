@@ -42,6 +42,8 @@ class AbstractSensorGPS(Sensor, metaclass=abc.ABCMeta):
         "epx",
         "epy",
         "epv",
+        "head_acc",
+        "speed_acc",
         "pdop",
         "hdop",
         "vdop",
@@ -74,6 +76,7 @@ class AbstractSensorGPS(Sensor, metaclass=abc.ABCMeta):
     valid_cutoff_dof = (99.0, 99.0, 99.0)
 
     quit_status = False
+    imu_db = None
     _TIME_SYNC_RETRY_SEC = 10.0
 
     @property
@@ -82,6 +85,7 @@ class AbstractSensorGPS(Sensor, metaclass=abc.ABCMeta):
 
     def sensor_init(self):
         self.reset()
+        self._gnss_fix_id = None
         self._utc_time_task = None
         self._utc_time_pending = None
         self._utc_time_event = None
@@ -180,6 +184,19 @@ class AbstractSensorGPS(Sensor, metaclass=abc.ABCMeta):
             else:
                 return False
 
+    def _record_gnss_fix(self, source, received_at, gps_time_s, *, fix_id=None, **fields):
+        if fix_id is not None and fix_id == self._gnss_fix_id:
+            return
+        self._gnss_fix_id = fix_id
+        if self.imu_db is not None and self.imu_db.active:
+            self.imu_db.put_gnss_fix(
+                source=source, monotonic_s=received_at, gps_time_s=gps_time_s, **fields
+            )
+
+    def _set_fix_accuracy(self, head_acc, speed_acc):
+        self.values["head_acc"] = head_acc if head_acc is not None else np.nan
+        self.values["speed_acc"] = speed_acc if speed_acc is not None else np.nan
+
     async def get_basic_values(
         self,
         lat,
@@ -193,6 +210,9 @@ class AbstractSensorGPS(Sensor, metaclass=abc.ABCMeta):
         dop,
         satellites,
         gps_time,
+        *,
+        head_acc=None,
+        speed_acc=None,
     ):
         # TODO, this probably has to go in the long term
         self.init_values()
@@ -361,6 +381,7 @@ class AbstractSensorGPS(Sensor, metaclass=abc.ABCMeta):
         if error:
             for i, key in enumerate(["epx", "epy", "epv"]):
                 self.values[key] = error[i]
+        self._set_fix_accuracy(head_acc, speed_acc)
 
         # timestamp
         self.values["timestamp"] = datetime.now()

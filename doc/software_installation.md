@@ -1241,6 +1241,7 @@ When unlocked, you can drag the profile horizontally.
 - Internal Sensors
   - GPS
     - Configure the available u-blox GPS functions.
+  - During a debug ride, the IMU DB records each GNSS report in `gnss_fix` with the available position, timing, velocity, accuracy, and status fields, including u-blox reports without a fix. Course accuracy is `head_acc` (degrees) and speed accuracy is `s_acc` (m/s). Missing values are NULL. For u-blox the IMU DB also records satellite statistics in `gnss_sat`, receiver identification and configuration readbacks in `gnss_receiver`, and NED position and velocity covariance with validity flags in `gnss_cov` when the receiver supports NAV-COV. Installer-generated systemd services require `--debug` in `ExecStart` to enable the ride IMU DB.
   - Adjust Altitude
     - Enter the current altitude to correct the sea level and increase the accuracy when an internal pressure sensor is connected.
   - Mag Calibration / Pitch/Roll Calibration

@@ -27,6 +27,8 @@ def detect_cxd56xx():
 
 class CXD56xxGPSBase(QzssDcrSupport, AbstractSensorGPS):
     WAIT_READY = True
+    PEEK_REPEATS_SNAPSHOTS = True
+    ALT_IS_MSL = False
     NULL_VALUE = None
 
     def sensor_init(self):
@@ -58,6 +60,7 @@ class CXD56xxGPSBase(QzssDcrSupport, AbstractSensorGPS):
 
     async def _close_device(self):
         dev, self.dev = self.dev, None
+        self._gnss_fix_id = None
         self._qzss_dcr_active = False
         self.init_values()
         if dev is not None:
@@ -103,7 +106,23 @@ class CXD56xxGPSBase(QzssDcrSupport, AbstractSensorGPS):
                     self._dcreports_dropped = dropped
                     ret = self.dev.peek()
                     if ret == 0:
+                        received_at = time.monotonic()
                         ts = self.dev.timestamp
+                        # UART returns new RMC epochs. I2C can repeat a snapshot.
+                        self._record_gnss_fix(
+                            "cxd56xx",
+                            received_at,
+                            ts,
+                            fix_id=(ts,) if self.PEEK_REPEATS_SNAPSHOTS else None,
+                            fix_type=self.dev.mode,
+                            lat=self.dev.lat,
+                            lon=self.dev.lon,
+                            h_msl=self.dev.alt if self.ALT_IS_MSL else None,
+                            num_sv=self.dev.used_sats,
+                            g_speed=self.dev.speed,
+                            head_mot=self.dev.track,
+                            p_dop=self.dev.pdop,
+                        )
                         self._qzss_dcr_clock.observe_gnss(ts)
                         gps_time = (
                             datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
@@ -190,6 +209,8 @@ class CXD56xx_GPS(CXD56xxGPSBase):
 
 class UARTCXD56xxGPS(CXD56xxGPSBase):
     WAIT_READY = False
+    PEEK_REPEATS_SNAPSHOTS = False
+    ALT_IS_MSL = True
 
     def __init__(self, config, values, *, device, baudrate, rtscts):
         self.device = device

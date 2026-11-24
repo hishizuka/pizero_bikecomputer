@@ -5,6 +5,7 @@ import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 
 if __name__ == "__main__" and __package__ is None:
@@ -123,6 +124,25 @@ _WRITE_QUEUE_WAIT_TIMEOUT = 10.0
 _ASSISTNOW_CACHE_FALLBACK_DELAY = 30.0
 _I2C_CONFIG_MESSAGE_MAX_LENGTH = 32
 _I2C_CONFIG_CHUNK_DELAY = 0.02
+_CFG_RATE_GROUP = 0x3021FFFF
+_CFG_SIGNAL_GROUP = 0x1031FFFF
+_CFG_PM_GROUP = 0x20D0FFFF
+_CFG_GROUP_MASK = 0x0FFF0000
+_CFG_VALGET_PAGE_SIZE = 64
+
+
+def _config_group_page(key, prefix, position, parsed):
+    if (parsed.version, parsed.layer, parsed.position) != (1, POLL_LAYER_RAM, position):
+        return None
+    group_id = key & _CFG_GROUP_MASK
+    values = {}
+    for name, value in vars(parsed).items():
+        if name.startswith(prefix):
+            values[name] = value
+        elif name.startswith("CFG_0x") and int(name[4:], 16) & _CFG_GROUP_MASK == group_id:
+            # pyubx2 exposes unknown configuration values as their raw bytes.
+            values[name] = value.hex() if isinstance(value, bytes) else value
+    return values if values or len(parsed.payload) == 4 else None
 
 
 class UBlox(QzssDcrSupport, AbstractSensorGPS):
@@ -137,6 +157,12 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
         self._configuration_reply = None
         self._configuration_lock = threading.Lock()
         self._dcr_startup_task = None
+        self._receiver_diagnostics_task = None
+        self._nav_cov_task = None
+        self._receiver_diagnostics = None
+        self._receiver_diagnostics_session = None
+        self._receiver_diagnostics_power = None
+        self._power_mode_request = None
         self._qzss_dcr_target = None
         if _UBLOX_IMPORT_ERROR is not None:
             raise RuntimeError(
@@ -331,6 +357,10 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
         self._raw_mon_ver = None
         self._raw_sec_uniqid = None
         self._receiver_model = None
+        self._receiver_diagnostics = None
+        self._receiver_diagnostics_session = None
+        self._receiver_diagnostics_power = None
+        self._power_mode_request = None
         self._has_fix = False
         self.receiver_info["model"] = None
         self._power_save_applied = False
@@ -734,13 +764,14 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
         )
 
     def _confirmed_configuration_exchange(
-        self, transport, message, identity, values=None, verify=True
+        self, transport, message, identity, values=None, verify=True, *, select_values=None
     ):
         reply = {
             "done": threading.Event(),
             "identity": identity,
             "values": values,
             "verify": verify,
+            "select_values": select_values,
             "error": None,
         }
         with self._transport_lock:
@@ -776,16 +807,143 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
             )
         return values
 
+    def _read_dynamic_model(self, transport):
+        key = "CFG_NAVSPG_DYNMODEL"
+        polls = (
+            ("CFG-VALGET", UBXMessage.config_poll(POLL_LAYER_RAM, 0, [key]), key),
+            ("CFG-NAV5", UBXMessage("CFG", "CFG-NAV5", POLL), "dynModel"),
+        )
+        with self._configuration_lock:
+            for identity, poll, field in polls:
+                try:
+                    values = self._confirmed_configuration_exchange(
+                        transport, poll.serialize(), identity, {field: None}, verify=False
+                    )
+                except OSError:
+                    continue
+                return values[field], identity
+        return None, None
+
+    def _read_config_group(self, transport, key, prefix):
+        values = {}
+        for position in range(0, 65536, _CFG_VALGET_PAGE_SIZE):
+            poll = UBXMessage.config_poll(POLL_LAYER_RAM, position, [key])
+            try:
+                with self._configuration_lock:
+                    page = self._confirmed_configuration_exchange(
+                        transport, poll.serialize(), "CFG-VALGET", verify=False,
+                        select_values=partial(_config_group_page, key, prefix, position),
+                    )
+            except OSError:
+                break
+            values.update(page)
+            if len(page) < _CFG_VALGET_PAGE_SIZE:
+                break
+        return values
+
+    def _read_receiver_settings(self, transport, power_request):
+        rates = self._read_config_group(transport, _CFG_RATE_GROUP, "CFG_RATE_")
+        signals = self._read_config_group(transport, _CFG_SIGNAL_GROUP, "CFG_SIGNAL_")
+        power = self._read_config_group(transport, _CFG_PM_GROUP, "CFG_PM_")
+        tp_key = "CFG_TP_TP1_ENA"
+        if power_request is not None and tp_key in power_request["values"]:
+            poll = UBXMessage.config_poll(POLL_LAYER_RAM, 0, [tp_key])
+            try:
+                with self._configuration_lock:
+                    power.update(
+                        self._confirmed_configuration_exchange(
+                            transport, poll.serialize(), "CFG-VALGET", {tp_key: None},
+                            verify=False,
+                        )
+                    )
+            except OSError:
+                pass
+        power_mode = None
+        if power or power_request is not None:
+            power_mode = {"receiver": power or None, "app_requested": power_request}
+        return (
+            rates.get("CFG_RATE_MEAS"), rates.get("CFG_RATE_NAV"), signals or None,
+            power_mode,
+        )
+
+    async def _update_receiver_diagnostics(
+        self, transport, model, firmware, dynamic_model=None
+    ):
+        if dynamic_model is None:
+            dynamic_model = await asyncio.to_thread(self._read_dynamic_model, transport)
+            if self.transport is not transport or self._transport_closing:
+                return
+            app_logger.info(
+                "[UBlox] receiver diagnostics model=%s firmware=%s dynModel=%s source=%s",
+                model, firmware, *dynamic_model,
+            )
+        power_request = self._power_mode_request
+        settings = (None, None, None, None)
+        if self.imu_db is not None:
+            settings = await asyncio.to_thread(
+                self._read_receiver_settings, transport, power_request
+            )
+        if self.transport is not transport or self._transport_closing:
+            return
+        self._receiver_diagnostics = (
+            time.monotonic(), model, firmware, *dynamic_model, *settings,
+        )
+        self._receiver_diagnostics_power = power_request
+        self._receiver_diagnostics_session = None
+        self._record_receiver_diagnostics()
+
+    def _refresh_receiver_diagnostics(self):
+        # A power-save profile can be applied after identification or from the menu.
+        if (
+            self.imu_db is not None
+            and self._receiver_diagnostics is not None
+            and self._power_mode_request != self._receiver_diagnostics_power
+            and self._receiver_diagnostics_task.done()
+        ):
+            _, model, firmware, dyn_model, source, *_ = self._receiver_diagnostics
+            self._receiver_diagnostics_task = asyncio.create_task(
+                self._update_receiver_diagnostics(
+                    self.transport, model, firmware, (dyn_model, source)
+                )
+            )
+
+    def _record_receiver_diagnostics(self):
+        db = self.imu_db
+        if (
+            db is not None
+            and db.active
+            and self._receiver_diagnostics is not None
+            and self._receiver_diagnostics_power == self._power_mode_request
+            and self._receiver_diagnostics_session != db.session
+            and db.put("gnss_receiver", *self._receiver_diagnostics) is not None
+        ):
+            self._receiver_diagnostics_session = db.session
+
     def _write_confirmed_dcr_config(self, cfg_data, transport):
         for chunk in self._config_chunks_for_transport(cfg_data):
-            self._confirmed_configuration_exchange(
-                transport, self._config_set_message(chunk), "ACK-ACK"
-            )
-            # Readback prevents an ACK from an earlier VALSET from confirming this change.
-            poll = UBXMessage.config_poll(POLL_LAYER_RAM, 0, [key for key, _ in chunk])
-            self._confirmed_configuration_exchange(
-                transport, poll.serialize(), "CFG-VALGET", dict(chunk)
-            )
+            self._write_confirmed_config_chunk(chunk, transport)
+
+    def _write_confirmed_config_chunk(self, chunk, transport):
+        self._confirmed_configuration_exchange(
+            transport, self._config_set_message(chunk), "ACK-ACK"
+        )
+        # Read back the value because ACK identifies only the message type.
+        poll = UBXMessage.config_poll(POLL_LAYER_RAM, 0, [key for key, _ in chunk])
+        self._confirmed_configuration_exchange(
+            transport, poll.serialize(), "CFG-VALGET", dict(chunk)
+        )
+
+    def _set_nav_cov_output(self, transport, key):
+        with self._configuration_lock:
+            self._write_confirmed_config_chunk([(key, 1)], transport)
+
+    async def _enable_nav_cov(self, transport, key):
+        try:
+            await asyncio.to_thread(self._set_nav_cov_output, transport, key)
+        except OSError as exc:
+            app_logger.info("[UBlox] NAV-COV output unavailable: %s", exc)
+        else:
+            app_logger.info("[UBlox] confirmed %s=1", key)
 
     def _handle_configuration_reply(self, parsed):
         with self._transport_lock:
@@ -793,20 +951,28 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
             if reply is None or reply["done"].is_set():
                 return
             if parsed.identity in ("ACK-ACK", "ACK-NAK"):
-                expected_id = 0x8A if reply["identity"] == "ACK-ACK" else 0x8B
+                expected_id = {"ACK-ACK": 0x8A, "CFG-VALGET": 0x8B, "CFG-NAV5": 0x24}[
+                    reply["identity"]
+                ]
                 if parsed.clsID != 0x06 or parsed.msgID != expected_id:
                     return
                 if parsed.identity == "ACK-NAK":
-                    reply["error"] = OSError("u-blox rejected DCR configuration")
+                    reply["error"] = OSError("u-blox rejected configuration request")
                 elif reply["identity"] != "ACK-ACK":
                     return
-            elif parsed.identity == "CFG-VALGET" and reply["identity"] == "CFG-VALGET":
-                values = {key: getattr(parsed, key, None) for key in reply["values"]}
-                if any(value is None for value in values.values()):
+            elif parsed.identity in ("CFG-VALGET", "CFG-NAV5") and (
+                parsed.identity == reply["identity"]
+            ):
+                select_values = reply["select_values"]
+                if select_values is not None:
+                    values = select_values(parsed)
+                else:
+                    values = {key: getattr(parsed, key, None) for key in reply["values"]}
+                if values is None or any(value is None for value in values.values()):
                     return
                 if reply["verify"] and values != reply["values"]:
                     reply["error"] = OSError(
-                        "u-blox DCR readback does not match requested settings"
+                        "u-blox configuration readback does not match requested settings"
                     )
                 reply["values"] = values
             else:
@@ -914,6 +1080,11 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
         ]
         cfg_data.extend(self._qzss_dcr_cfg_data(qzss_dcr_enabled))
         self._write_config(cfg_data, direct=direct)
+        # Keep the optional key out of the configuration for the other messages.
+        cov_key = f"CFG_MSGOUT_UBX_NAV_COV_{port}"
+        self._nav_cov_task = asyncio.create_task(
+            self._enable_nav_cov(self.transport, cov_key)
+        )
         self._periodic_output_configured = True
         app_logger.info(
             "[UBlox] periodic output configured "
@@ -953,7 +1124,8 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
         return True
 
     def _set_power_mode(self, low_power, reason, attempts=1, wait=False, direct=False):
-        if self.transport is None:
+        transport = self.transport
+        if transport is None:
             self.power_save_status["status"] = "no_transport"
             self.power_save_status["error"] = None
             return False
@@ -997,6 +1169,8 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
         self.power_save_status["error"] = None
         self._power_save_applied = low_power
         self._power_save_applying = False
+        if self.transport is transport:
+            self._power_mode_request = {"mode": mode_name, "values": dict(cfg_data)}
         cfg_summary = ", ".join(f"{key}={value}" for key, value in cfg_data)
         app_logger.info(
             f"[UBlox] power mode set to {mode_name} " f"({cfg_summary}, {reason})"
@@ -1060,6 +1234,8 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
         self._read_loop_active = True
         try:
             while not self.quit_status:
+                self._refresh_receiver_diagnostics()
+                self._record_receiver_diagnostics()
                 if (
                     self._receiver_model is None
                     and time.monotonic() - self._last_mon_ver_poll >= 2.0
@@ -1083,10 +1259,18 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
                     await asyncio.sleep(_POLL_INTERVAL)
         finally:
             self._read_loop_active = False
+            tasks = [
+                task for task in (self._receiver_diagnostics_task, self._nav_cov_task)
+                if task is not None
+            ]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self._receiver_diagnostics_task = self._nav_cov_task = None
 
     async def _handle_reader_message(self, raw, parsed):
         identity = parsed.identity
-        if identity in ("ACK-ACK", "ACK-NAK", "CFG-VALGET"):
+        if identity in ("ACK-ACK", "ACK-NAK", "CFG-VALGET", "CFG-NAV5"):
             self._handle_configuration_reply(parsed)
         if identity == "NAV-PVT":
             await self._handle_nav_pvt(parsed)
@@ -1094,6 +1278,8 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
             self._handle_nav_dop(parsed)
         elif identity == "NAV-SAT":
             self._handle_nav_sat(parsed)
+        elif identity == "NAV-COV":
+            self._handle_nav_cov(parsed)
         elif identity == "RXM-SFRBX":
             self._handle_rxm_sfrbx(parsed)
         elif identity == "MON-VER":
@@ -1106,6 +1292,7 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
             app_logger.info(f"[UBlox] AssistNow ACK: {parsed}")
 
     async def _handle_nav_pvt(self, parsed):
+        received_at = time.monotonic()
         if parsed.fixType >= 3:
             mode = NMEA_MODE_3D
         elif parsed.fixType == 2:
@@ -1127,6 +1314,12 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
             vdop = pdop
         self._dop = (pdop, hdop, vdop)
 
+        h_acc = parsed.hAcc / 1000.0
+        v_acc = parsed.vAcc / 1000.0
+        s_acc = parsed.sAcc / 1000.0
+        if self.imu_db is not None and self.imu_db.active:
+            self._record_nav_pvt(parsed, received_at, gps_time, h_acc, v_acc, s_acc)
+
         await self.get_basic_values(
             parsed.lat,
             parsed.lon,
@@ -1135,28 +1328,102 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
             parsed.headMot % 360,
             mode,
             2 if parsed.diffSoln else 1,
-            (
-                parsed.hAcc / 1000.0,
-                parsed.hAcc / 1000.0,
-                parsed.vAcc / 1000.0,
-            ),
+            (h_acc, h_acc, v_acc),
             self._dop,
             (
                 self._used_sats or parsed.numSV,
                 self._total_sats or parsed.numSV,
             ),
             gps_time,
+            head_acc=parsed.headAcc,
+            speed_acc=s_acc,
         )
         if parsed.fixType >= 3:
             self._has_fix = True
             self._maybe_apply_power_save("first fix", direct=True)
 
+    def _record_nav_pvt(self, parsed, received_at, gps_time, h_acc, v_acc, s_acc):
+        payload = parsed.payload
+        # pyubx2 decodes bitfields but retains the original bytes in the payload.
+        # The legacy 84-byte layout has reserved bytes after pDOP.
+        extended = len(payload) >= 92
+        gps_time_s = (
+            datetime.fromisoformat(gps_time).timestamp() + parsed.nano / 1e9
+            if gps_time is not None
+            else None
+        )
+        self._record_gnss_fix(
+            "ublox",
+            received_at,
+            gps_time_s,
+            itow_ms=parsed.iTOW,
+            fix_type=parsed.fixType,
+            lat=parsed.lat,
+            lon=parsed.lon,
+            h_msl=parsed.hMSL / 1000.0,
+            height=parsed.height / 1000.0,
+            t_acc=parsed.tAcc,
+            valid=payload[11],
+            flags=payload[21],
+            flags2=payload[22],
+            flags3=int.from_bytes(payload[78:80], "little") if extended else None,
+            gnss_fix_ok=parsed.gnssFixOk,
+            diff_soln=parsed.diffSoln,
+            psm_state=parsed.psmState,
+            carr_soln=parsed.carrSoln,
+            head_veh_valid=parsed.headVehValid,
+            invalid_llh=payload[78] & 1 if extended else None,
+            num_sv=parsed.numSV,
+            h_acc=h_acc,
+            v_acc=v_acc,
+            vel_n=parsed.velN / 1000.0,
+            vel_e=parsed.velE / 1000.0,
+            vel_d=parsed.velD / 1000.0,
+            g_speed=parsed.gSpeed / 1000.0,
+            head_mot=parsed.headMot,
+            s_acc=s_acc,
+            head_acc=parsed.headAcc,
+            p_dop=parsed.pDOP,
+            head_veh=parsed.headVeh if extended and parsed.headVehValid else None,
+            mag_dec=parsed.magDec if extended and parsed.validMag else None,
+            mag_acc=parsed.magAcc if extended and parsed.validMag else None,
+        )
+
     def _handle_nav_dop(self, parsed):
         self._dop = (parsed.pDOP, parsed.hDOP, parsed.vDOP)
 
     def _handle_nav_sat(self, parsed):
+        received_at = time.monotonic()
         self._total_sats = parsed.num_svs
         self._used_sats = parsed.used_svs or self._used_sats
+        if self.imu_db is not None and self.imu_db.active:
+            self.imu_db.put(
+                "gnss_sat", received_at, parsed.itow_ms, parsed.num_svs, parsed.used_svs,
+                parsed.cno_mean_used, parsed.cno_median_used, parsed.cno_over25_used,
+                parsed.cno_max, parsed.pr_res_rms_used, parsed.used_low_elev,
+            )
+
+    def _handle_nav_cov(self, parsed):
+        if self.imu_db is not None and self.imu_db.active:
+            self.imu_db.put(
+                "gnss_cov",
+                time.monotonic(),
+                parsed.iTOW,
+                parsed.posCovValid,
+                parsed.velCovValid,
+                parsed.posCovNN,
+                parsed.posCovNE,
+                parsed.posCovND,
+                parsed.posCovEE,
+                parsed.posCovED,
+                parsed.posCovDD,
+                parsed.velCovNN,
+                parsed.velCovNE,
+                parsed.velCovND,
+                parsed.velCovEE,
+                parsed.velCovED,
+                parsed.velCovDD,
+            )
 
     def _handle_rxm_sfrbx(self, parsed):
         packet = sfrbx_to_packet(parsed)
@@ -1186,6 +1453,12 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
         self._maybe_start_assistnow()
         self._maybe_configure_periodic_output(direct=True)
         self._maybe_apply_power_save("receiver identified", direct=True)
+        firmware = version["fwversion"]
+        if firmware in ("", "N/A"):
+            firmware = version["swversion"]
+        self._receiver_diagnostics_task = asyncio.create_task(
+            self._update_receiver_diagnostics(self.transport, model, firmware)
+        )
 
     def _handle_sec_uniqid(self, raw):
         if self._raw_sec_uniqid is not None:

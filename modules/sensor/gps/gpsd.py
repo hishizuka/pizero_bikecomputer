@@ -4,6 +4,8 @@ import json
 import asyncio
 import math
 import socket
+from datetime import datetime
+from time import monotonic
 
 from modules.app_logger import app_logger
 from .base import AbstractSensorGPS
@@ -35,6 +37,21 @@ def _is_gpsd_reachable(timeout=0.5):
             return True
     except OSError:
         return False
+
+
+def _tpv_number(value):
+    return value if type(value) in (int, float) and math.isfinite(value) else None
+
+
+def _tpv_utc_seconds(value):
+    if isinstance(value, str):
+        try:
+            stamp = datetime.fromisoformat(value)
+            if stamp.tzinfo is not None:
+                return stamp.timestamp()
+        except ValueError:
+            pass
+    return None
 
 
 try:
@@ -149,9 +166,26 @@ class GPSD(AbstractSensorGPS):
                     self.aiogps_client = gpsd
                     gpsd.alive_opts["rx_timeout"] = rx_timeout
                     while not self.quit_status:
-                        await gpsd.read()
-                        if not (MODE_SET & gpsd.valid):
+                        report = await gpsd.read()
+                        received_at = monotonic()
+                        is_tpv = (
+                            not isinstance(report, str) and report.get("class") == "TPV"
+                        )
+                        has_mode = MODE_SET & gpsd.valid
+                        if not is_tpv and not has_mode:
                             continue
+                        if is_tpv:
+                            head_acc = _tpv_number(report.get("epd"))
+                            speed_acc = _tpv_number(report.get("eps"))
+                            num_sv = gpsd.satellites_used if gpsd.satellites else None
+                            self._record_tpv_fix(report, received_at, num_sv, gpsd.pdop)
+                            if not has_mode:
+                                self._set_fix_accuracy(head_acc, speed_acc)
+                                continue
+                        else:
+                            head_acc = self.values["head_acc"]
+                            speed_acc = self.values["speed_acc"]
+                        fix_time = gpsd.utc
                         await self.get_basic_values(
                             gpsd.fix.latitude,
                             gpsd.fix.longitude,
@@ -163,7 +197,9 @@ class GPSD(AbstractSensorGPS):
                             (gpsd.fix.epx, gpsd.fix.epy, gpsd.fix.epv),
                             (gpsd.pdop, gpsd.hdop, gpsd.vdop),
                             (gpsd.satellites_used, len(gpsd.satellites)),
-                            gpsd.utc,
+                            fix_time,
+                            head_acc=head_acc,
+                            speed_acc=speed_acc,
                         )
             except asyncio.CancelledError:
                 app_logger.error('[GPSd]connection cancelled')
@@ -185,21 +221,83 @@ class GPSD(AbstractSensorGPS):
                 self.aiogps_client = None
 
     async def update_with_gps3(self):
-        g = self.gps_thread.data_stream
-        while not self.quit_status:
-            await self.sleep()
-            total, used = satellites_used(g.satellites)
-            await self.get_basic_values(
-                g.lat,
-                g.lon,
-                g.alt,
-                g.speed,
-                g.track,
-                g.mode,
-                None,  # status
-                [g.epx, g.epy, g.epv],
-                [g.pdop, g.hdop, g.vdop],
-                (used, total),
-                g.time,
-            )
-            self.get_sleep_time()
+        stream = self.gps_thread.data_stream
+        unpack = stream.unpack
+        loop = asyncio.get_running_loop()
+        latest_accuracy = (None, None)
+
+        def unpack_and_record(message):
+            nonlocal latest_accuracy
+            received_at = monotonic()
+            unpack(message)
+            try:
+                report = json.loads(message)
+            except (TypeError, ValueError):
+                return
+            # Observe each TPV before the next one replaces gps3's snapshot.
+            if isinstance(report, dict) and report.get("class") == "TPV":
+                latest_accuracy = (
+                    _tpv_number(report.get("epd")),
+                    _tpv_number(report.get("eps")),
+                )
+                if self.imu_db is not None and self.imu_db.active and not self.quit_status:
+                    total, used = satellites_used(stream.satellites)
+                    loop.call_soon_threadsafe(
+                        self._record_tpv_fix,
+                        report, received_at, used if total else None, stream.pdop,
+                    )
+
+        stream.unpack = unpack_and_record
+        try:
+            while not self.quit_status:
+                await self.sleep()
+                total, used = satellites_used(stream.satellites)
+                fix_time = stream.time
+                head_acc, speed_acc = latest_accuracy
+                await self.get_basic_values(
+                    stream.lat,
+                    stream.lon,
+                    stream.alt,
+                    stream.speed,
+                    stream.track,
+                    stream.mode,
+                    None,  # status
+                    [stream.epx, stream.epy, stream.epv],
+                    [stream.pdop, stream.hdop, stream.vdop],
+                    (used, total),
+                    fix_time,
+                    head_acc=head_acc,
+                    speed_acc=speed_acc,
+                )
+                self.get_sleep_time()
+        finally:
+            stream.unpack = unpack
+
+    def _record_tpv_fix(self, report, received_at, num_sv, p_dop):
+        device = report.get("device")
+        time_error = _tpv_number(report.get("ept"))
+        self._record_gnss_fix(
+            "gpsd",
+            received_at,
+            _tpv_utc_seconds(report.get("time")),
+            device=None if self.is_null_value(device) else device,
+            fix_type=_tpv_number(report.get("mode")),
+            lat=_tpv_number(report.get("lat")),
+            lon=_tpv_number(report.get("lon")),
+            h_msl=_tpv_number(report.get("altMSL")),
+            height=_tpv_number(report.get("altHAE")),
+            t_acc=round(time_error * 1e9) if time_error is not None else None,
+            num_sv=num_sv,
+            h_acc=_tpv_number(report.get("eph")),
+            v_acc=_tpv_number(report.get("epv")),
+            epx=_tpv_number(report.get("epx")),
+            epy=_tpv_number(report.get("epy")),
+            vel_n=_tpv_number(report.get("velN")),
+            vel_e=_tpv_number(report.get("velE")),
+            vel_d=_tpv_number(report.get("velD")),
+            g_speed=_tpv_number(report.get("speed")),
+            head_mot=_tpv_number(report.get("track")),
+            s_acc=_tpv_number(report.get("eps")),
+            head_acc=_tpv_number(report.get("epd")),
+            p_dop=_tpv_number(p_dop),
+        )

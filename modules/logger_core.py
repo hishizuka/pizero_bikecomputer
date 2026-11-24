@@ -12,6 +12,7 @@ import numpy as np
 
 from modules.app_logger import app_logger
 from modules.logger import G_MAGNETIC_HEADING_COLUMNS
+from modules.logger.imu_db import ImuDB
 from modules.utils.crdp import rdp
 from modules.utils.cmd import exec_cmd
 from modules.utils.date import datetime_myparser
@@ -89,6 +90,7 @@ class LoggerCore:
         self.clear_short_log()
         self.sql_queue = None
         self._sql_worker_task = None
+        self.imu_db = None
         self._reset_sql_batch_state()
         # Emit debug metrics at a fixed cadence to reduce log volume.
         self._perf_logger_window = max(
@@ -190,6 +192,8 @@ class LoggerCore:
         if not self._sql_transaction_dirty:
             return False
         self.con.commit()
+        if self.imu_db is not None and self.imu_db.active:
+            self.imu_db.flush()
         self._sql_transaction_dirty = False
         self._sql_last_commit_monotonic = time.monotonic()
         return True
@@ -290,7 +294,13 @@ class LoggerCore:
         from .logger import logger_csv, logger_fit
         from . import sensor_core
 
+        if self.config.G_DEBUG:
+            self.imu_db = ImuDB(
+                os.path.splitext(self.config.G_LOG_DB)[0] + ".imu.db",
+                self._SQL_COMMIT_INTERVAL_SEC,
+            )
         self.sensor = sensor_core.SensorCore(self.config)
+        self.sensor.sensor_gps.imu_db = self.imu_db
         self.course = Course(self.config)
         self.logger_csv = logger_csv.LoggerCsv(self.config)
         self.logger_fit = logger_fit.LoggerFit(self.config)
@@ -363,7 +373,11 @@ class LoggerCore:
                 exec_cmd(datecmd)
 
     async def quit(self):
+        if self.imu_db is not None:
+            self.imu_db.stop()
         await self.sensor.quit()
+        if self.imu_db is not None:
+            await asyncio.to_thread(self.imu_db.close)
 
         self._flush_sql_queue_sync()
         await self.sql_queue.put(None)
@@ -560,6 +574,8 @@ class LoggerCore:
             app_logger.info(f"->M START")
             self.start_and_stop("STOP", play_buzzer=False)
             self.config.G_MANUAL_STATUS = "START"
+            if self.imu_db is not None:
+                self.imu_db.start()
             if self.config.gui is not None:
                 self.config.gui.change_start_stop_button(self.config.G_MANUAL_STATUS)
             if self.values["start_time"] is None:
@@ -584,6 +600,8 @@ class LoggerCore:
             app_logger.info(f"->M STOP")
             self.start_and_stop("START", play_buzzer=False)
             self.config.G_MANUAL_STATUS = "STOP"
+            if self.imu_db is not None:
+                self.imu_db.stop()
             if self.config.gui is not None:
                 self.config.gui.change_start_stop_button(self.config.G_MANUAL_STATUS)
 
@@ -771,6 +789,10 @@ class LoggerCore:
                 self.cur = self.con.cursor()
                 self._reset_sql_batch_state()
                 self.init_db()
+            self._archive_imu_db(filename + ".imu.db")
+        else:
+            stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+            self._archive_imu_db(os.path.join(self.config.G_LOG_DIR, stamp + ".imu.db"))
 
         self.reset()
 
@@ -783,6 +805,14 @@ class LoggerCore:
         self.course.index.reset()
 
         return True
+
+    def _archive_imu_db(self, destination):
+        if self.imu_db is not None:
+            self.imu_db.archive(destination)
+        else:
+            path = os.path.splitext(self.config.G_LOG_DB)[0] + ".imu.db"
+            if os.path.exists(path):
+                os.rename(path, destination)
 
     def reset(self):
         # clear lap
