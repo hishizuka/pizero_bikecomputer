@@ -142,15 +142,19 @@ class AbstractSensorGPS(Sensor, metaclass=abc.ABCMeta):
                 continue
             self.values[element] = np.nan
 
+    @staticmethod
+    def is_coordinates_valid(lat, lon):
+        return (
+            type(lat) is float
+            and type(lon) is float
+            and -90 <= lat <= 90
+            and -180 <= lon <= 180
+        )
+
     def is_position_valid(self, lat, lon, mode, status, dop, satellites, error=None):
         valid = True
         if (
-            lat is None
-            or lon is None
-            or type(lon) != float
-            or type(lat) != float
-            or abs(lat) > 90
-            or abs(lon) > 180
+            not self.is_coordinates_valid(lat, lon)
             or mode is None
             or mode < NMEA_MODE_3D
             or None in dop
@@ -162,12 +166,6 @@ class AbstractSensorGPS(Sensor, metaclass=abc.ABCMeta):
             )
         ):
             valid = False
-        else:
-            if type(lon) != float or type(lat) != float:
-                app_logger.error(
-                    f"GPS lon&lat are not float: {lon}, {type(lon)}, {lat}, {type(lat)}, {mode}, {dop}, {satellites}"
-                )
-
         return valid
 
     def check_3DGPS_FIX_status(self, status):
@@ -301,6 +299,7 @@ class AbstractSensorGPS(Sensor, metaclass=abc.ABCMeta):
             and heading_gps_deg is None
             and speed is not None
             and speed > self.config.G_GPS_SPEED_CUTOFF
+            and not np.any(np.isnan([self.values["pre_lat"], self.values["pre_lon"]]))
         ):
             self.values["heading_gps_deg"] = int(
                 (

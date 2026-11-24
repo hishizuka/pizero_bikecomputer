@@ -4,7 +4,7 @@ import queue
 import sys
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 if __name__ == "__main__" and __package__ is None:
@@ -1317,15 +1317,20 @@ def _nonnegative_diag_speed(value):
 def _nav_pvt_time(parsed):
     if not parsed.validDate or not parsed.validTime:
         return None
-    return datetime(
-        parsed.year,
-        parsed.month,
-        parsed.day,
-        parsed.hour,
-        parsed.min,
-        parsed.second,
-        tzinfo=timezone.utc,
-    ).isoformat()
+    leap_second = parsed.second == 60
+    try:
+        stamp = datetime(
+            parsed.year,
+            parsed.month,
+            parsed.day,
+            parsed.hour,
+            parsed.min,
+            59 if leap_second else parsed.second,
+            tzinfo=timezone.utc,
+        )
+    except ValueError:
+        return None
+    return (stamp + timedelta(seconds=1) if leap_second else stamp).isoformat()
 
 
 def _diagnostic_poll_mon_ver(gps):
