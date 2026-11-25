@@ -56,12 +56,6 @@ class api:
 
     send_time = {}
     pre_value = {"OPENMETEO_WIND": [np.nan, np.nan]}
-    livetrack_unavailable_reason = None
-    livetrack_unavailable_notified = False
-    garmin_livetrack_client = None
-    garmin_livetrack_unavailable_reason = None
-    garmin_livetrack_unavailable_notified = False
-    garmin_messages_unavailable_notified = False
 
     def __init__(self, config):
         self.config = config
@@ -70,12 +64,10 @@ class api:
         t = int(time.time())
         self.send_time["OPENMETEO_WIND"] = t
 
-        self.livetrack_unavailable_reason = None
         self.livetrack_unavailable_notified = False
-        self.garmin_livetrack_unavailable_reason = None
-        self.garmin_livetrack_unavailable_notified = False
+        self.garmin_livetrack_unavailable_logged = False
         self.garmin_messages_unavailable_notified = False
-        self.garmin_stop_failure_notified = False
+        self.garmin_stop_failure_logged = False
         self.garmin_stop_retry_task = None
 
         self.thingsboard_livetrack_client = ThingsBoardLiveTrackClient(
@@ -126,6 +118,7 @@ class api:
         self._notify_livetrack_unavailable(
             "livetrack_unavailable_notified",
             self.livetrack_unavailable_reason,
+            "Set up ThingsBoard",
         )
 
         return False
@@ -138,35 +131,30 @@ class api:
         if reason is None:
             return True
 
-        self._notify_livetrack_unavailable(
-            "garmin_livetrack_unavailable_notified",
-            reason,
-        )
+        self._log_garmin_livetrack_unavailable()
         return False
 
-    def _notify_livetrack_unavailable(
-        self, notified_attr, reason, title="LiveTrack disabled"
-    ):
+    def _log_garmin_livetrack_unavailable(self):
+        if not self.garmin_livetrack_unavailable_logged:
+            self.garmin_livetrack_unavailable_logged = True
+            app_logger.warning(
+                "[Garmin] LiveTrack unavailable: %s",
+                self.garmin_livetrack_unavailable_reason,
+            )
+
+    def _notify_livetrack_unavailable(self, notified_attr, reason, title):
         if getattr(self, notified_attr, False):
             return True
 
         gui = self.config.gui
-        popup_multiline = getattr(gui, "show_popup_multiline", None)
-        if callable(popup_multiline) and getattr(gui, "msg_queue", None) is None:
+        popup = getattr(gui, "show_popup", None)
+        if callable(popup) and getattr(gui, "msg_queue", False) is None:
             return False
 
         setattr(self, notified_attr, True)
         app_logger.warning(reason)
-        if callable(popup_multiline):
-            popup_multiline(
-                title,
-                reason,
-                5,
-            )
-        else:
-            popup = getattr(gui, "show_popup", None)
-            if callable(popup):
-                popup(title, 5)
+        if callable(popup):
+            popup(title, 5)
         return True
 
     async def get_google_routes(self, x1, y1, x2, y2):
@@ -867,7 +855,7 @@ class api:
                 self._notify_livetrack_unavailable(
                     "garmin_messages_unavailable_notified",
                     str(exc),
-                    "Garmin Messages authentication failed",
+                    "Garmin auth failed",
                 )
             else:
                 app_logger.debug(f"[Garmin Messages] {action} retry later: {exc}")
@@ -876,7 +864,7 @@ class api:
                 self._notify_livetrack_unavailable(
                     "garmin_messages_unavailable_notified",
                     str(exc),
-                    "Garmin Messages unavailable",
+                    "Messages unavailable",
                 )
         except GarminLiveTrackError as exc:
             suffix = "[GB]" if self.gadgetbridge_service is not None else ""
@@ -940,10 +928,7 @@ class api:
             app_logger.warning(f"[Garmin] LiveTrack retry on next send: {error}")
             return "error"
         self.garmin_livetrack_unavailable_reason = str(error)
-        self._notify_livetrack_unavailable(
-            "garmin_livetrack_unavailable_notified",
-            self.garmin_livetrack_unavailable_reason,
-        )
+        self._log_garmin_livetrack_unavailable()
         return "error"
 
     async def _send_garmin_livetrack_samples(
@@ -1000,8 +985,7 @@ class api:
         status = client.session_status(state, sample)
 
         if status == "stop_failed":
-            if not self._notify_garmin_stop_failure():
-                return False
+            self._log_garmin_stop_failure()
             client.clear_session(preserve_pending=True)
             return True
 
@@ -1054,31 +1038,13 @@ class api:
             task.cancel()
         self.garmin_stop_retry_task = None
 
-    def _notify_garmin_stop_failure(self):
-        if self.garmin_stop_failure_notified:
-            return True
-        message = (
-            "Garmin LiveTrack could not be stopped. Location sharing may still "
-            "be active. Reset the Garmin session from Live Track settings."
-        )
-        if not self._show_garmin_warning(message, wait_for_gui=True):
-            return False
-        self.garmin_stop_failure_notified = True
-        return True
-
-    def _show_garmin_warning(self, message, wait_for_gui=False):
-        gui = self.config.gui
-        popup = getattr(gui, "show_popup_multiline", None)
-        if (
-            wait_for_gui
-            and callable(popup)
-            and getattr(gui, "msg_queue", False) is None
-        ):
-            return False
-        app_logger.warning(message)
-        if callable(popup):
-            popup("Garmin LiveTrack", message, 10)
-        return True
+    def _log_garmin_stop_failure(self):
+        if not self.garmin_stop_failure_logged:
+            self.garmin_stop_failure_logged = True
+            app_logger.warning(
+                "[Garmin] LiveTrack stop failed. Location sharing may still be active. "
+                "Reset the Garmin session from Live Track settings."
+            )
 
     async def _stop_garmin_livetrack(self, caller_name, force_reset=False):
         client = self.garmin_livetrack_client
@@ -1087,7 +1053,7 @@ class api:
             if client.active_session(client.load_state()) is None:
                 return "not_active"
             if not force_reset:
-                self._notify_garmin_stop_failure()
+                self._log_garmin_stop_failure()
             return "retry_exhausted"
 
         async def operation(_gadgetbridge_service):
@@ -1116,7 +1082,7 @@ class api:
             result = "success"
         if result in ("success", "not_active"):
             self._cancel_garmin_stop_retry()
-            self.garmin_stop_failure_notified = False
+            self.garmin_stop_failure_logged = False
             message = (
                 "session stopped"
                 if result == "success"
@@ -1132,7 +1098,7 @@ class api:
             else:
                 client.record_stop_failure()
                 if not force_reset:
-                    self._notify_garmin_stop_failure()
+                    self._log_garmin_stop_failure()
             app_logger.warning(
                 f"[Garmin] LiveTrack stop did not complete: status={result}"
             )
@@ -1148,10 +1114,7 @@ class api:
                 return
         except GarminLiveTrackError as exc:
             self.garmin_livetrack_unavailable_reason = str(exc)
-            self._notify_livetrack_unavailable(
-                "garmin_livetrack_unavailable_notified",
-                self.garmin_livetrack_unavailable_reason,
-            )
+            self._log_garmin_livetrack_unavailable()
             return
         self.send_livetrack_data(
             quick_send=True,
@@ -1177,13 +1140,12 @@ class api:
 
         self._cancel_garmin_stop_retry()
         client.clear_session()
-        self.garmin_stop_failure_notified = False
+        self.garmin_stop_failure_logged = False
         if remote_result not in ("success", "not_active"):
-            message = (
-                "Local Garmin LiveTrack state was reset, but the remote session "
-                "may still be active."
+            app_logger.warning(
+                "[Garmin] Local LiveTrack state reset. The remote session may still "
+                "be active."
             )
-            self._show_garmin_warning(message)
         else:
             app_logger.info("[Garmin] LiveTrack session state reset")
         return "success"

@@ -190,6 +190,7 @@ class SensorBLE(Sensor):
             await asyncio.gather(self._light_task, return_exceptions=True)
 
     def update(self) -> None:
+        self.click.show_pending_lock_popup()
         for processor in self._cycling_processors.values():
             if processor is None:
                 continue

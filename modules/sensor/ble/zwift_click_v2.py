@@ -985,6 +985,8 @@ class ZwiftClickV2Session:
         self.connection_status = "inactive"
         self.auth_status = self.CLICK_AUTH_UNKNOWN
         self.input_status = self.CLICK_INPUT_UNKNOWN
+        self._lock_popup_pending = False
+        self._lock_popup_shown = False
 
     def connect(self) -> bool:
         """Start Zwift Click V2 listener if it is enabled and available."""
@@ -1016,6 +1018,8 @@ class ZwiftClickV2Session:
         self.connection_status = self._control_idle_status()
         self.auth_status = self.CLICK_AUTH_UNKNOWN
         self.input_status = self.CLICK_INPUT_UNKNOWN
+        self._lock_popup_pending = False
+        self._lock_popup_shown = False
         stop_event = self._stop_event
         if stop_event is not None:
             stop_event.set()
@@ -1177,6 +1181,9 @@ class ZwiftClickV2Session:
     ) -> None:
         first_notification = self.input_status != self.CLICK_INPUT_OPERATIONAL
         self.input_status = self.CLICK_INPUT_OPERATIONAL
+        if self.auth_status != self.CLICK_LOCKED:
+            self._lock_popup_pending = False
+            self._lock_popup_shown = False
         if first_notification:
             app_logger.info(f"[ZwiftClickV2] [{side}] input status=operational")
 
@@ -1187,6 +1194,18 @@ class ZwiftClickV2Session:
     ) -> None:
         self.auth_status = self.CLICK_LOCKED
         self.input_status = self.CLICK_INPUT_INACTIVE
+        if self._desired_running and not self._lock_popup_shown:
+            self._lock_popup_pending = True
+
+    def show_pending_lock_popup(self) -> None:
+        if not self._lock_popup_pending or self.config.G_GUI_MODE != "PyQt":
+            return
+        gui = self.config.gui
+        if gui is None or gui.msg_queue is None:
+            return
+        gui.show_popup("Zwift Click V2 locked", 5)
+        self._lock_popup_pending = False
+        self._lock_popup_shown = True
 
     def is_running(self) -> bool:
         task = self._task

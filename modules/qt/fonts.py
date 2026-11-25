@@ -149,8 +149,9 @@ class FontManager(QtCore.QObject):
         try:
             files = await asyncio.to_thread(list_font_files, self.directory)
             self._files = {"Default": "", **{name: name for name in files}}
-        except OSError as error:
-            self._error = str(error)
+        except OSError:
+            app_logger.exception("Font list failed")
+            self._error = "Font list failed"
         self.changed.emit()
         self.files_loaded.emit()
 
@@ -189,11 +190,11 @@ class FontManager(QtCore.QObject):
             self.config.G_FONT_FILE, self.config.G_FONT_WEIGHT = filename, weight
             self.apply()
             await asyncio.to_thread(self.config.setting.write_config)
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError):
             self.config.G_FONT_FILE, self.config.G_FONT_WEIGHT = previous
             self.app.setFont(previous_font)
             app_logger.exception("Font change failed")
-            self._error = str(error)
+            self._error = "Font change failed"
             return False
         finally:
             self._busy = False
