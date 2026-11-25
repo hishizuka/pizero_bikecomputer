@@ -12,6 +12,7 @@ from .ble.adapter import (
     BleAdapterResolver,
 )
 from .ble.health import BleSessionHealth
+from .ble.device_information import BleDeviceInformation
 from .ble.bontrager_light import (
     BONTRAGER_LIGHT_TYPE,
     MODE_VALUES as LIGHT_MODE_VALUES,
@@ -118,6 +119,7 @@ class SensorBLE(Sensor):
         self._cycling_tasks = {}
         self._cycling_session_roles = {}
         self._cycling_session_specs = {}
+        self._cycling_device_information = {}
         self._cycling_desired_specs = {}
         self._cycling_reconcile_revision = 0
         self._cycling_reconcile_task = None
@@ -203,6 +205,19 @@ class SensorBLE(Sensor):
         self._publish_csc_speed_values()
         self._publish_csc_cadence_values()
         self._publish_cps_power_values()
+        empty_information = BleDeviceInformation.empty_values()
+        for role in self.CYCLING_ROLES:
+            sensor = self.config.G_SENSORS[role]
+            information = (
+                self._cycling_device_information.get(sensor["ID"], empty_information)
+                if sensor["PROTOCOL"] == self.config.SENSOR_PROTOCOL_BLE
+                else empty_information
+            )
+            self.values[role].update(information)
+
+    def _set_cycling_device_information(self, identifier, information):
+        self._cycling_device_information[identifier] = information
+        self._publish_cycling_values()
 
     def _publish_hrs_heart_rate_values(self) -> None:
         processor = self._hrs_heart_rate_processor
@@ -692,6 +707,7 @@ class SensorBLE(Sensor):
                 self._cycling_stop_events.pop(identifier)
                 self._cycling_session_roles.pop(identifier)
                 self._cycling_session_specs.pop(identifier)
+                self._cycling_device_information.pop(identifier, None)
             for role in stopped_roles:
                 self._cycling_processors[role].set_suspended()
             self._publish_cycling_values()
@@ -729,6 +745,9 @@ class SensorBLE(Sensor):
             ),
             on_cadence_profile=lambda profile, sensor_id=identifier: (
                 self._record_cadence_profile(sensor_id, profile)
+            ),
+            on_device_information=lambda information, sensor_id=identifier: (
+                self._set_cycling_device_information(sensor_id, information)
             ),
             should_accumulate=lambda: self.config.G_STOPWATCH_STATUS == "START",
             log=lambda message: app_logger.info(f"[BLE-CYCLING] {message}"),

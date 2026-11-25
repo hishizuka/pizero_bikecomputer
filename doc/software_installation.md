@@ -1211,6 +1211,10 @@ When unlocked, you can drag the profile horizontally.
 - Cadence
   - Pair or disconnect an ANT+ cadence sensor or a BLE CSCS/CPS cadence sensor.
   - A BLE sensor without crank revolution data is shown as disconnected for this role.
+- BLE sensor information
+  - After starting measurement notifications, the sensor backend reads the optional manufacturer, model, serial number, firmware, hardware and software revisions from HRS/CSCS/CPS devices.
+  - Battery percentage is read at connection and refreshed every five minutes when the Battery Service is available. Missing or invalid values remain unknown; optional reads do not prevent measurement or reconnection.
+  - Information is shared by roles using the same BLE device. Battery percentage is cleared on disconnect, and device information is refreshed on reconnection.
 - Light
   - Pair or disconnect an ANT+ bike light.
   - Auto Control automatically controls a paired ANT+ bike light from ambient light and braking hints while recording.

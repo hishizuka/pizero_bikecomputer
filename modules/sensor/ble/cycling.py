@@ -6,6 +6,7 @@ import time
 from typing import Callable
 
 from .cps import CPS_SERVICE_UUID, CpsPowerProcessor
+from .device_information import BleDeviceInformation
 from .csc import CSC_SERVICE_UUID, CscCadenceProcessor, CscSpeedProcessor
 from .discovery import discover_ble_devices
 from .health import BleSessionHealth
@@ -107,6 +108,7 @@ class BleCyclingSession:
         name: str | None = None,
         on_name: Callable[[str | None], None] | None = None,
         on_cadence_profile: Callable[[str], None] | None = None,
+        on_device_information: Callable[[dict], None] | None = None,
         scan_timeout: float = 10.0,
         reconnect_delay: float = 2.0,
         max_reconnect_delay: float = MAX_RECONNECT_DELAY,
@@ -153,6 +155,9 @@ class BleCyclingSession:
         self.should_accumulate = should_accumulate or (lambda: True)
         self.log = log or (lambda _message: None)
         self.debug_log = debug_log or (lambda _message: None)
+        self.device_information = BleDeviceInformation(
+            on_update=on_device_information, log=self.debug_log
+        )
         self._attempt_started_at = 0.0
         self.transport = transport
 
@@ -276,6 +281,7 @@ class BleCyclingSession:
         csc_notifications_enabled = False
         cps_notifications_enabled = False
         feature_task = None
+        information_task = None
         first_notification_profiles = set()
         confirmed_cadence_profiles = set()
         stage = "gatt_connect"
@@ -296,6 +302,7 @@ class BleCyclingSession:
             )
 
         try:
+            self.device_information.reset()
             connect_started_at = time.monotonic()
             await link.connect()
             setup_deadline = BleSetupDeadline(GATT_SETUP_TIMEOUT)
@@ -505,14 +512,17 @@ class BleCyclingSession:
 
             stage = "feature_read"
             feature_task = asyncio.create_task(refine_profile_features())
+            information_task = asyncio.create_task(self.device_information.run(client))
             stage = "connected_wait"
             await wait_for_any_event(stop_event, link.disconnected)
         except Exception as exc:
             raise RuntimeError(f"{stage}: {format_ble_error(exc)}") from exc
         finally:
-            if feature_task is not None:
-                feature_task.cancel()
-                await asyncio.gather(feature_task, return_exceptions=True)
+            for task in (information_task, feature_task):
+                if task is not None:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            self.device_information.disconnected()
             link.expect_disconnect()
             if client.is_connected:
                 if hrs_notifications_enabled:
