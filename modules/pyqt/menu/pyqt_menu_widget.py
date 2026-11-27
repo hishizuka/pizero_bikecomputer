@@ -1,5 +1,6 @@
 import asyncio
 
+from modules.app_logger import app_logger
 from modules.qt._qt_qtwidgets import (
     QT_ALIGN_LEFT,
     QT_KEY_SPACE,
@@ -786,7 +787,8 @@ class LiveTrackMenuWidget(MenuWidget):
         return self.config.api.garmin_livetrack_configuration_reason()
 
     def _show_unavailable(self, title, reason):
-        self.config.gui.show_popup_multiline(title, reason, 5)
+        app_logger.warning(reason)
+        self.config.gui.show_popup(title, 5)
 
     def update_buttons(self):
         thingsboard_status = self.config.G_THINGSBOARD_API["STATUS"]
@@ -811,7 +813,7 @@ class LiveTrackMenuWidget(MenuWidget):
                 and not self._thingsboard_available()
             ):
                 self._show_unavailable(
-                    "LiveTrack disabled",
+                    "Set up ThingsBoard",
                     "ThingsBoard TOKEN or SERVER is not configured.",
                 )
                 return
@@ -829,7 +831,7 @@ class LiveTrackMenuWidget(MenuWidget):
                 and unavailable_reason is not None
             ):
                 self._show_unavailable(
-                    "Garmin LiveTrack disabled",
+                    "Garmin setup required",
                     unavailable_reason,
                 )
                 return
@@ -843,7 +845,7 @@ class LiveTrackMenuWidget(MenuWidget):
         if change:
             if not self.config.G_GARMINCONNECT_API["LIVETRACK_STATUS"]:
                 self._show_unavailable(
-                    "Garmin Messages disabled",
+                    "Enable LiveTrack",
                     "Enable Garmin LiveTrack first.",
                 )
                 return
