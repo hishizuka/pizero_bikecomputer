@@ -717,6 +717,11 @@ class GUI_PyQt(GUI_Qt_Base):
     async def power_off(self):
         await self.config.power_off()
 
+    @qasync.asyncSlot()
+    async def quit_to_launcher(self):
+        self.config.request_launcher_on_exit()
+        await self.quit()
+
     @staticmethod
     def press_key(key):
         e_press = QtGui.QKeyEvent(QT_KEY_PRESS, key, QT_NO_MODIFIER, None)

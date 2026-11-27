@@ -1,10 +1,21 @@
 from pathlib import Path
 
 from modules.app_logger import app_logger
+
 from .display_core import Display
 
+MIP_BACKLIGHT_PATH = Path("/sys/class/backlight/backlight")
 
-_BACKLIGHT_PATH = Path("/sys/class/backlight/backlight")
+
+def write_mip_backlight(path, max_brightness, brightness):
+    power_path = path / "bl_power"
+    raw_brightness = brightness * max_brightness // 100
+    # Set the duty cycle before unblanking to avoid flashing the old level.
+    if brightness == 0:
+        power_path.write_text("4\n")
+    (path / "brightness").write_text(f"{raw_brightness}\n")
+    if brightness > 0:
+        power_path.write_text("0\n")
 
 
 class MipBacklitDisplay(Display):
@@ -23,12 +34,14 @@ class MipBacklitDisplay(Display):
         self._backlight_max_brightness = 0
         if config.G_DISPLAY_PARAM["USE_BACKLIGHT"]:
             try:
-                max_brightness = int((_BACKLIGHT_PATH / "max_brightness").read_text())
+                max_brightness = int(
+                    (MIP_BACKLIGHT_PATH / "max_brightness").read_text()
+                )
                 if max_brightness <= 0:
                     raise ValueError("max_brightness must be positive")
                 # Check write permissions before exposing the backlight controls.
                 for name in ("brightness", "bl_power"):
-                    with (_BACKLIGHT_PATH / name).open("r+"):
+                    with (MIP_BACKLIGHT_PATH / name).open("r+"):
                         pass
             except (OSError, ValueError) as error:
                 app_logger.warning("MIP backlight unavailable: %s", error)
@@ -54,19 +67,14 @@ class MipBacklitDisplay(Display):
         if brightness == self.brightness and not force:
             return
 
-        power_path = _BACKLIGHT_PATH / "bl_power"
-        raw_brightness = brightness * self._backlight_max_brightness // 100
         try:
-            # Set the duty cycle before unblanking to avoid flashing the old level.
-            if brightness == 0:
-                power_path.write_text("4\n")
-            (_BACKLIGHT_PATH / "brightness").write_text(f"{raw_brightness}\n")
-            if brightness > 0:
-                power_path.write_text("0\n")
+            write_mip_backlight(
+                MIP_BACKLIGHT_PATH, self._backlight_max_brightness, brightness
+            )
         except OSError as error:
             app_logger.warning("Failed to set MIP backlight: %s", error)
             try:
-                power_path.write_text("4\n")
+                (MIP_BACKLIGHT_PATH / "bl_power").write_text("4\n")
             except OSError:
                 pass
             self._disable_backlight()

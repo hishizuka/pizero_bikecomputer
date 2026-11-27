@@ -18,6 +18,13 @@ from modules.map_config import add_map_config
 from modules.helper.setting import Setting
 from modules.button_config import Button_Config
 from modules.helper.state import AppState
+from modules.launcher.intent import (
+    LAUNCHER,
+    POWEROFF,
+    STOP,
+    launcher_installed,
+    write_exit_intent,
+)
 from modules.utils.buzzer import BuzzerController
 from modules.utils.cmd import (
     exec_cmd,
@@ -1085,7 +1092,29 @@ class Config:
         finally:
             self._quit_waiters.discard(waiter)
 
+    def _under_systemd(self):
+        # systemd sets INVOCATION_ID for service processes, not for manual runs.
+        return self.G_IS_RASPI and "INVOCATION_ID" in os.environ
+
+    def _write_exit_intent(self, value, only_if_absent=False):
+        # Tell the boot launcher why the service ends (it starts via OnSuccess=/OnFailure=).
+        if not self._under_systemd():
+            return
+        try:
+            write_exit_intent(value, only_if_absent)
+        except OSError as error:
+            # Never block quit or power off; the launcher then treats it as a crash.
+            app_logger.warning(f"Could not write the launcher exit intent: {error}")
+
+    def can_quit_to_launcher(self):
+        return self._under_systemd() and launcher_installed()
+
+    def request_launcher_on_exit(self):
+        self._write_exit_intent(LAUNCHER)
+
     async def _quit(self):
+        # SIGTERM (stop, restart, shutdown) keeps an intent set by the menu.
+        self._write_exit_intent(STOP, only_if_absent=True)
         app_logger.info("########## QUIT START ##########")
         try:
             if self.G_GUI_MODE in ["PyQt", "QML"]:
@@ -1125,6 +1154,7 @@ class Config:
             return
 
         if service_state:
+            self._write_exit_intent(POWEROFF)
             # Run shutdown in a transient unit so it survives this service stopping.
             shutdown_cmd = (
                 "systemctl stop pizero_bikecomputer; "

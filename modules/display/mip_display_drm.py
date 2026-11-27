@@ -39,6 +39,10 @@ def _write_sysfs_value(path, value):
     return True
 
 
+def clear_sharp_drm():
+    _write_sysfs_value(_DISPLAY_CLEAR_PATH, 1)
+
+
 def detect_sharp_drm():
     driver_path = _get_fb_sysfs_path("device/driver")
     if (
@@ -219,7 +223,7 @@ class MipDisplayDrm(MipBacklitDisplay):
         self._write_display_invert("0.3,0.25")
 
     def clear(self):
-        _write_sysfs_value(_DISPLAY_CLEAR_PATH, 1)
+        clear_sharp_drm()
 
     def _write_display_invert(self, value):
         _write_sysfs_value(_DISPLAY_INVERT_PATH, value)

@@ -581,24 +581,11 @@ class Button_Config:
             return
 
         self.custom_gpio_button_template = template
-        self.button_def["Custom_GPIO"] = _expand_button_template(
-            self.button_templates[template],
-            _button_key_map(*self.custom_gpio_buttons),
+        self.button_def["Custom_GPIO"] = build_gpio_button_profile(
+            template,
+            self.custom_gpio_buttons,
+            self.custom_gpio_button_overrides,
         )
-        for page_name, page_overrides in self.custom_gpio_button_overrides.items():
-            page_buttons = self.button_def["Custom_GPIO"].get(page_name)
-            if page_buttons is None:
-                app_logger.warning(
-                    f"Unknown Custom_GPIO override page: {page_name!r}"
-                )
-                continue
-            for button_name, actions in page_overrides.items():
-                if button_name not in page_buttons:
-                    app_logger.warning(
-                        f"Unknown Custom_GPIO override button: {button_name!r}"
-                    )
-                    continue
-                page_buttons[button_name] = tuple(actions)
         if "MENU" in self.button_def["Custom_GPIO"]:
             self.button_def["Custom_GPIO"]["DIALOG"] = copy.deepcopy(
                 self.button_def["Custom_GPIO"]["MENU"]
@@ -816,3 +803,28 @@ class Button_Config:
         self.page_mode = self.button_mode_pages[mode][
             self.button_mode_index[mode]
         ]
+
+
+def build_gpio_button_profile(template, button_names, overrides=None):
+    """Expand a button template for GPIO buttons and apply per-page overrides.
+
+    Shared by the app (Custom_GPIO) and the boot launcher, which uses the MENU
+    page so that its buttons behave like the app menu.
+    """
+    profile = _expand_button_template(
+        Button_Config.button_templates[ButtonTemplate(template)],
+        _button_key_map(*button_names),
+    )
+    for page_name, page_overrides in (overrides or {}).items():
+        page_buttons = profile.get(page_name)
+        if page_buttons is None:
+            app_logger.warning(f"Unknown Custom_GPIO override page: {page_name!r}")
+            continue
+        for button_name, actions in page_overrides.items():
+            if button_name not in page_buttons:
+                app_logger.warning(
+                    f"Unknown Custom_GPIO override button: {button_name!r}"
+                )
+                continue
+            page_buttons[button_name] = tuple(actions)
+    return profile

@@ -2,6 +2,9 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Mapping, Sequence
 
+# GPIO chip for direct GPIO buttons (the Raspberry Pi kernel provides this alias).
+GPIOCHIP_PATH = "/dev/gpiochip4"
+
 
 class BoardType(StrEnum):
     AUTO = "auto"

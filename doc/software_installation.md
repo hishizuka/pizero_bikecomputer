@@ -531,12 +531,8 @@ Run the application with
 `QT_QPA_PLATFORM=linuxfb:fb=/dev/fb0`.
 
 `install.sh` defaults the DRM service to `linuxfb:fb=/dev/fb0`. Set the console
-options in `cmdline.txt` separately if needed. The optional
-[MIP boot display setup](../scripts/boot/splashasm/SETUP.md) adds an early splash
-image and documents a tested boot configuration.
-Leave HDMI detection automatic and do not add `video=HDMI-A-1:640x480@60D` for
-this software rendering setup. The boot image script activates `/dev/fb0` directly
-with `FBIOBLANK`; no extra framebuffer, udev alias, or `con2fbmap` is needed.
+options in `cmdline.txt` separately if needed. Leave HDMI detection automatic
+for this software rendering setup.
 Verify that `/proc/fb` contains only `0 sharp_drmdrmfb` and
 `/sys/class/graphics/fb0/name` contains `sharp_drmdrmfb`.
 
@@ -798,8 +794,8 @@ No additional Python package is required by this repository.
 This support is work in progress (W.I.P.). In particular, the built-in keyboard
 assignments below have not yet been confirmed by pressing every key on the device.
 
-Verified on `cz1`: Raspberry Pi Compute Module 0, Raspberry Pi OS Trixie
-(Debian 13.7), kernel `6.18.39+rpt-rpi-v8`, Python 3.13.5, Qt 6.8.2.
+Tested with Raspberry Pi Compute Module 0, Raspberry Pi OS Trixie (Debian 13.7),
+kernel `6.18.39+rpt-rpi-v8`, Python 3.13.5, and Qt 6.8.2.
 The existing M5Stack kernel drivers provide the 320x170 ST7789 LCD through
 `/dev/fb_lcd` and the M5IOE1 backlight through
 `/sys/class/backlight/backlight/brightness`. Keep the supplied display and
@@ -874,8 +870,9 @@ send `n`/`p` to change pages, `m` to open the menu, `b` to go back, `S` to save 
 screenshot, and `q` to exit, each followed by Enter. The compact layout contains
 six values and a SIMPLE_MAP page. Backlight levels are selected in the System
 menu and saved; automatic brightness is unavailable without a light sensor.
-For SSH stdin control, use `ssh -T pi@cz1.local '<launch command>'` without a
-remote pseudo-terminal; Qt linuxfb can otherwise take over terminal input.
+For SSH stdin control, use `ssh -T user@host '<launch command>'`. Replace
+`user@host` with your SSH login. The `-T` option keeps Qt linuxfb from taking over
+terminal input by disabling remote pseudo-terminal allocation.
 After `q`, close stdin (Ctrl-D in an interactive local terminal) to release any
 pending input thread. An input pipe closes automatically when its producer exits.
 
@@ -1005,6 +1002,42 @@ Then reload and start it as usual:
 $ sudo systemctl daemon-reload
 $ sudo systemctl enable pizero_bikecomputer.service
 $ sudo systemctl start pizero_bikecomputer.service
+```
+
+### Boot launcher (MIP boards with GPIO buttons)
+
+The boot launcher supports GPIO buttons and a `sharp-drm` panel with the
+`bryton_rider_s800_bridge`, `bryton_rider_s800`, and `pizero_bikecomputer` presets.
+It starts the app, shows SSH status, switches the network paths (Wi-Fi, BT
+tethering to `bt_pan_device`, and rpi-ble-tunnel when installed) for maintenance
+access, and powers off or restarts the device without starting the app. Network
+changes made there are temporary: the app applies its own settings when it starts
+and disconnects BT tethering when it quits. Buttons follow the app's MENU page of the board's
+button template (S800: A/C move, D select, B back); a readable
+`/dev/input/touchscreen` also accepts taps.
+
+- At boot, the launcher starts the app immediately if the previous ride is still open.
+- Menu > Quit (shown only when the app runs as a service and the launcher is
+  installed) returns to the launcher. A crash also returns to it with the reason.
+  `systemctl stop`, restart and Power Off do not show it.
+
+Install it on the device after `pizero_bikecomputer.service`:
+
+```
+$ bash scripts/install/install-launcher.sh
+$ sudo reboot
+```
+
+The installer configures `pizero_launcher.service` to start at boot and launch
+the app when selected. To remove the launcher, run
+`bash scripts/install/install-launcher.sh --uninstall`. To restore direct app
+startup at boot, enable `pizero_bikecomputer.service` after uninstalling the launcher.
+
+Before running the app manually (for example in `screen`), stop the launcher so
+that it releases the display and the GPIO lines:
+
+```
+$ sudo systemctl stop pizero_launcher
 ```
 
 # Usage
@@ -1271,16 +1304,14 @@ When unlocked, you can drag the profile horizontally.
   - Select a `.tcx` or `.fit` course file in the `courses` folder.
   - Loading `.fit` files uses the `fitparse` package included by the standard installation.
 - Ride with GPS
-  - If you [set token in setting.conf](#ridewithgps_api-section), select course from Ride with GPS. Internet access is required. Sample image are shown as belows.
+  - Set your [Ride with GPS token](#ridewithgps_api-section), then select a course from your account. Internet access is required.
   - Route data is downloaded as JSON together with the map preview and elevation profile images.
-  - <img width="400" alt="RidewithGPS-01" src="https://user-images.githubusercontent.com/12926652/206076210-9c50f789-bac3-4bd0-8209-9dea3a61a132.png">
-  - <img width="400" alt="RidewithGPS-02" src="https://user-images.githubusercontent.com/12926652/206076212-8696ac34-c9e6-485f-b1ba-687c0d2a0061.png">
 - Android Google Maps
   - Receive routes from Google Maps on Android via Bluetooth. The result is parsed using [https://mapstogpx.com](https://mapstogpx.com).
   - `bluez-obexd` must be installed in advance.
   - This entry is available only on Raspberry Pi and only when `/usr/libexec/bluetooth/obexd` exists.
   - If properly paired, Android Google Maps directions can be sent with `Share Directions` > `Bluetooth` > your Raspberry Pi.
-    - <img width="320" alt="mapstogpx-01" src="https://github.com/hishizuka/pizero_bikecomputer/assets/12926652/928a8ed5-82e7-4ba2-afc7-6b68150d9043"> <img width="320" alt="mapstogpx-02" src="https://github.com/hishizuka/pizero_bikecomputer/assets/12926652/d6fbfb22-5c93-47e5-920f-8ef4fc9c02de">
+    - <img width="320" alt="Bluetooth option in the Android share menu" src="https://github.com/hishizuka/pizero_bikecomputer/assets/12926652/d6fbfb22-5c93-47e5-920f-8ef4fc9c02de">
 - Cancel Course
   - Remove the currently loaded course.
 - Course Calc
@@ -1754,12 +1785,9 @@ expected and its log output is suppressed for the Strava Heatmap only.
 If you want to use heatmap or upload activities to RidewithGPS, set your `token` of the Ride with GPS API.
 
 - Sign up for an account with [RideWithGPS](https://ridewithgps.com/signup).
-- Create an API key on [RWGPS API](https://ridewithgps.com/api).
-  - Apikey is assumed as `pizero_bikecomputer`.
-  - <img width="600" alt="rwgps_api" src="https://github.com/hishizuka/pizero_bikecomputer/assets/12926652/48269f97-04ec-43f8-b0e1-e4f802c42732">
-  - If you entered a valid email/password, you will see the auth_token parameter was filled in below.
-  - <img width="261" alt="rwgps_get_token" src="https://github.com/hishizuka/pizero_bikecomputer/assets/12926652/fcaf77a8-0531-4e87-a106-6cb3cc1f2c83">
-- Set your token.
+- Create an API key and sign in to obtain your `auth_token` on the
+  [Ride with GPS API page](https://ridewithgps.com/api).
+- Set `apikey` and `token` in `[RIDEWITHGPS_API]` in `setting.conf`.
 
 #### GARMINCONNECT_API section
 
@@ -1783,9 +1811,7 @@ livetrack_messages = False
 `livetrack_status` enables Garmin LiveTrack. `livetrack_messages` enables the
 message form on the sharing page and receives its text messages while an
 activity is recording. The Messages toggle is selectable while Garmin LiveTrack
-is enabled. Its owner-only BTF credential is stored at
-`tokenstore/livetrack_btf_credentials.json`; the credential and its internal
-messaging device identifier are not `setting.conf` entries.
+is enabled. The app manages the messaging credentials automatically.
 
 Garmin API requests and token refreshes with a saved tokenstore use IPv4 to avoid
 long connection timeouts on Bluetooth PAN links with unreachable IPv6 routes.
@@ -1819,12 +1845,11 @@ preserve the session and allow the next regular upload instead of disabling
 LiveTrack. Authentication failures continue to use the existing token refresh
 and notification handling.
 
-Before a reset closes a Garmin session, the pending STOP and its attempt count
-are saved in `tokenstore/livetrack_state.json`. A transient failure is retried
-once after the Bluetooth tethering cooldown (normally 180 seconds), or handled
-when recording is next started. HTTP 404 and 410 mean the remote session is
-already closed. If both attempts fail, the warning remains in the state file
-across shutdown and a popup warns that location sharing may still be active.
+The app saves pending Garmin session closure requests across restarts. A
+transient failure is retried once after the Bluetooth tethering cooldown
+(normally 180 seconds), or handled when recording next starts. HTTP 404 and 410
+mean the remote session is already closed. If both attempts fail, the app saves
+the warning and displays a popup explaining that location sharing may still be active.
 **Menu > Connectivity > Live Track > Reset Garmin Session** attempts one final
 remote STOP, then clears the local active and pending session state even if the
 remote request fails.

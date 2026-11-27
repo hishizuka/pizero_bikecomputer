@@ -3,6 +3,7 @@ import asyncio
 from datetime import timedelta
 
 from modules.app_logger import app_logger
+from modules.board_config import GPIOCHIP_PATH
 from modules.button_config import ButtonPress
 from .sensor import Sensor
 
@@ -21,7 +22,7 @@ if _SENSOR_GPIOD:
 
 
 class SensorGPIO(Sensor):
-    _GPIOCHIP_PATH = "/dev/gpiochip4"
+    _GPIOCHIP_PATH = GPIOCHIP_PATH
     _GPIO_CONSUMER = "pizero_bikecomputer"
 
     # Debounce time in milliseconds (matches original RPi.GPIO bouncetime=500)

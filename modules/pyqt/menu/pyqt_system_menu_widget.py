@@ -15,11 +15,21 @@ from modules.utils.network import detect_network
 from .pyqt_menu_widget import MenuWidget, ListWidget
 
 
+def _power_buttons(config, confirm):
+    actions = []
+    if config.can_quit_to_launcher():
+        actions.append(("Quit", config.gui.quit_to_launcher))
+    actions.append(("Power Off", config.gui.power_off))
+    return [
+        (name, "dialog", partial(confirm, name, action)) for name, action in actions
+    ]
+
+
 class SystemMenuWidget(MenuWidget):
     DISPLAY_BUTTON = "Display"
 
     def setup_menu(self):
-        button_conf = (
+        button_conf = [
             # Name(page_name), button_attribute, connected functions, layout
             ("Network", "submenu", self.network),
             (self.DISPLAY_BUTTON, "submenu", self.display_settings),
@@ -32,12 +42,8 @@ class SystemMenuWidget(MenuWidget):
                 ),
             ),
             ("Debug", "submenu", self.debug),
-            (
-                "Power Off",
-                "dialog",
-                lambda: self.config.gui.show_dialog(self.config.gui.power_off, "Power Off"),
-            ),
-        )
+        ]
+        button_conf.extend(_power_buttons(self.config, self.confirm_power_action))
         self.add_buttons(button_conf)
 
     def network(self):
@@ -49,13 +55,16 @@ class SystemMenuWidget(MenuWidget):
     def debug(self):
         self.change_page("Debug", preprocess=True)
 
+    def confirm_power_action(self, name, action):
+        self.config.gui.show_dialog(action, f"{name}?")
+
 
 class QuickActionsMenuWidget(MenuWidget):
     TOUCH_BUTTON = "Touch"
     return_index = 1
 
     def setup_menu(self):
-        buttons = [("Power Off", "dialog", self.confirm_power_off)]
+        buttons = _power_buttons(self.config, self.confirm_power_action)
         if self.config.display.has_touch:
             buttons.append((self.TOUCH_BUTTON, None, self.toggle_touch))
         self.add_buttons(buttons)
@@ -68,9 +77,9 @@ class QuickActionsMenuWidget(MenuWidget):
     def back(self):
         self.config.gui.change_menu_page(self.return_index)
 
-    def confirm_power_off(self):
+    def confirm_power_action(self, name, action):
         self.back()
-        self.config.gui.show_dialog(self.config.gui.power_off, "Power Off?")
+        self.config.gui.show_dialog(action, f"{name}?")
 
     def toggle_touch(self):
         gui = self.config.gui

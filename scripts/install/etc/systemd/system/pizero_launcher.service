@@ -1,0 +1,16 @@
+# Boot launcher for MIP boards with GPIO buttons (replaces mip_draw.service).
+# Installed by scripts/install/install-launcher.sh, which fills the empty keys.
+
+[Unit]
+Description=PizeroBikecomputer launcher
+
+[Service]
+WorkingDirectory=
+ExecStart=
+User=
+Group=
+Type=simple
+Restart=no
+
+[Install]
+WantedBy=multi-user.target
