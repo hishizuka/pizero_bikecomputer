@@ -3,6 +3,8 @@ import os
 
 from datetime import datetime
 import asyncio
+from html import escape
+from math import degrees
 
 from modules.app_logger import app_logger
 import modules.qt._qt_ver as _qt_ver
@@ -148,7 +150,8 @@ class GUI_PyQt(GUI_Qt_Base):
     signal_multiscan = Signal()
     signal_calib_mag = Signal()
     signal_calib_pitch_roll = Signal()
-    signal_pitch_roll_calibration_completed = Signal()
+    signal_pitch_roll_calibration_completed = Signal(str)
+    signal_mag_calibration_timed_out = Signal()
     signal_start_and_stop_manual = Signal()
     signal_count_laps = Signal()
     signal_reset_count = Signal()
@@ -161,7 +164,9 @@ class GUI_PyQt(GUI_Qt_Base):
 
     # for dialog
     display_dialog = False
+    _mag_calibration_dialog_active = False
     _pitch_roll_calibration_dialog_active = False
+    _axis_diagnostics_session = None
 
     @property
     def grab_func(self):
@@ -283,6 +288,10 @@ class GUI_PyQt(GUI_Qt_Base):
                 self.pitch_roll_calibration_completed_internal
             )
 
+            self.signal_mag_calibration_timed_out.connect(
+                self.mag_calibration_timed_out_internal
+            )
+
             self.signal_start_and_stop_manual.connect(
                 self.start_and_stop_manual_internal
             )
@@ -340,6 +349,7 @@ class GUI_PyQt(GUI_Qt_Base):
             from modules.pyqt.menu.pyqt_sensor_menu_widget import (
                 SensorMenuWidget,
                 InternalSensorMenuWidget,
+                SensorValuesWidget,
                 HeartRateMenuWidget,
                 SpeedMenuWidget,
                 CadenceMenuWidget,
@@ -435,6 +445,7 @@ class GUI_PyQt(GUI_Qt_Base):
                 ("Control", ControlMenuWidget),
                 ("Temperature", TemperatureMenuWidget),
                 ("Adjust Altitude", AdjustAltitudeWidget),
+                (SensorValuesWidget.PAGE_NAME, SensorValuesWidget),
                 ("Internal Sensors", InternalSensorMenuWidget),
                 ("Sensors", SensorMenuWidget),
                 ("BT Pairing", BluetoothPairingListWidget),
@@ -881,55 +892,169 @@ class GUI_PyQt(GUI_Qt_Base):
         self.signal_calib_mag.emit()
 
     def signal_calib_mag_internal(self):
-        sensor_i2c = self.sensor.sensor_i2c
-        sensor_i2c.update_mag_calibration_state(show_popup=False)
-        if not sensor_i2c.do_mag_calibration:
-            self.show_dialog_ok_only(None, "Mag calibration is unavailable.")
-            return
-        self.show_dialog_ok_only(
-            self.finish_mag_calibration,
-            "[MAG] calibration started",
-            button_label="Finish",
-        )
+        if not self.display_dialog:
+            self._enqueue_msg({"mag_calibration": True})
 
     def finish_mag_calibration(self):
         sensor_i2c = self.sensor.sensor_i2c
         if sensor_i2c.do_mag_calibration:
             sensor_i2c.update_mag_calibration_state(show_popup=False)
 
+    def mag_calibration_timed_out(self):
+        self.signal_mag_calibration_timed_out.emit()
+
+    def mag_calibration_timed_out_internal(self):
+        if not self._mag_calibration_dialog_active:
+            return
+        # The sensor already applied the result; closing must not cancel it.
+        self._mag_calibration_dialog_active = False
+        self.delete_popup()
+        self.show_popup("[MAG] calibration finished (5 min limit)", 5)
+
+    def axis_diagnostics(self):
+        if not self.display_dialog:
+            self._enqueue_msg({"axis_diagnostics": True, "buzzer_sound": None})
+
+    def _axis_diagnostics_message(self, title, lines, buttons, action=None):
+        message = {
+            "title": title,
+            "message": "\n".join(lines),
+            "button_num": len(buttons),
+            "button_label": buttons,
+            "fn": action,
+            "keep_open_on_ok": action is not None,
+        }
+        if self.main_window.height() <= 122:
+            content = "<br>".join(map(escape, lines))
+            pixel_size = 9 if len(lines) > 5 else 11
+            message["title"] = (
+                f'<span style="font-size:{pixel_size}px"><b>{escape(title)}</b><br>'
+                f'{content}</span>'
+            )
+            del message["message"]
+            message["compact"] = True
+        return message
+
+    def _axis_diagnostics_step(self, error=""):
+        session = self._axis_diagnostics_session
+        lines = session.INSTRUCTIONS[session.step].splitlines()
+        if error:
+            lines.append(error)
+        title = f"Axis Diagnostics · {session.step + 1}/{len(session.INSTRUCTIONS)}"
+        return self._axis_diagnostics_message(
+            title, lines, ["Capture", "Cancel"], self._capture_axis_diagnostics,
+        )
+
+    def _update_axis_diagnostics_dialog(self, message):
+        self._dialog.configure(message, self.close_dialog)
+        self._dialog.show(self.stack_widget_current_index)
+
+    def _repeat_axis_diagnostics(self, error=""):
+        self._axis_diagnostics_session = self.sensor.sensor_i2c.start_axis_test()
+        self._update_axis_diagnostics_dialog(self._axis_diagnostics_step(error))
+
+    def _capture_axis_diagnostics(self):
+        session = self._axis_diagnostics_session
+        if session.interrupted:
+            self._repeat_axis_diagnostics("Sensor restarted. Begin again.")
+            return
+        message = session.capture()
+        if session.result is None:
+            self._update_axis_diagnostics_dialog(self._axis_diagnostics_step(message))
+        else:
+            self._show_axis_diagnostics_result()
+
+    def _show_axis_diagnostics_result(self):
+        session = self._axis_diagnostics_session
+        lines = list(session.result)
+        acc, gyro = (line.partition(": ")[2] for line in lines[:2])
+        if lines[1].startswith("Gyro: ") and acc == gyro:
+            lines[:2] = [f"Acc/Gyro: {acc}"]
+        if any("←" in line for line in lines):
+            lines.insert(0, "Output axis ← sensor axis")
+        if session.changes:
+            groups = [label for key, label in (("acc_gyro", "Acc/Gyro"), ("mag", "Mag"))
+                      if key in session.changes]
+            lines.append("Apply: " + " + ".join(groups))
+            buttons, action = ["Save", "Cancel"], self._save_axis_diagnostics
+        else:
+            buttons, action = ["Repeat", "Close"], self._repeat_axis_diagnostics
+        self._update_axis_diagnostics_dialog(
+            self._axis_diagnostics_message("Axis Diagnostics", lines, buttons, action)
+        )
+
+    def _save_axis_diagnostics(self):
+        session = self._axis_diagnostics_session
+        if session.interrupted:
+            self._repeat_axis_diagnostics("Sensor restarted. Begin again.")
+            return
+        try:
+            self.sensor.sensor_i2c.save_axis_test(session)
+        except (ValueError, OSError) as error:
+            if isinstance(error, OSError):
+                app_logger.warning("Could not save IMU axis settings: %s", error)
+                message = "Could not save the settings."
+            else:
+                message = str(error)
+            self._update_axis_diagnostics_dialog(self._axis_diagnostics_message(
+                "Axis settings", [message], ["Retry", "Cancel"], self._save_axis_diagnostics,
+            ))
+            return
+        calibration = [label for key, label in (("acc_gyro", "tilt"), ("mag", "mag"))
+                       if key in session.changes]
+        self._update_axis_diagnostics_dialog(self._axis_diagnostics_message(
+            "Settings saved and applied", ["Recalibrate " + " and ".join(calibration) + "."],
+            ["OK"],
+        ))
+
     def calib_pitch_roll(self):
         self.signal_calib_pitch_roll.emit()
 
     def signal_calib_pitch_roll_internal(self):
-        sensor_i2c = self.sensor.sensor_i2c
-        self._pitch_roll_calibration_dialog_active = False
-        sensor_i2c.update_pitch_roll_calibration_state(show_popup=False)
-        if not sensor_i2c.do_pitch_roll_calibration:
-            self.show_dialog_ok_only(
-                None,
-                "Pitch/Roll calibration is unavailable.",
+        if not self._pitch_roll_calibration_dialog_active:
+            self._enqueue_msg(
+                {
+                    "title": "Calibration in progress\nKeep the unit still.",
+                    "button_num": 1,
+                    "button_label": ["Cancel"],
+                    "pitch_roll_calibration": True,
+                }
             )
+
+    def pitch_roll_calibration_completed(self, error=""):
+        self.signal_pitch_roll_calibration_completed.emit(error)
+
+    def pitch_roll_calibration_completed_internal(self, error):
+        if not self._pitch_roll_calibration_dialog_active:
             return
-        self._pitch_roll_calibration_dialog_active = True
-        self.show_dialog_cancel_only(
-            self.cancel_pitch_roll_calibration,
-            "[PITCH_ROLL] calibration started",
-        )
-
-    def cancel_pitch_roll_calibration(self):
-        self._pitch_roll_calibration_dialog_active = False
-        sensor_i2c = self.sensor.sensor_i2c
-        if sensor_i2c.do_pitch_roll_calibration:
-            sensor_i2c.update_pitch_roll_calibration_state(show_popup=False)
-
-    def pitch_roll_calibration_completed(self):
-        self.signal_pitch_roll_calibration_completed.emit()
-
-    def pitch_roll_calibration_completed_internal(self):
-        if not getattr(self, "_pitch_roll_calibration_dialog_active", False):
-            return
-        self._pitch_roll_calibration_dialog_active = False
         self.delete_popup()
+        if error:
+            self.show_dialog_ok_only(None, error)
+            return
+        sensor_i2c = self.sensor.sensor_i2c
+        values = sensor_i2c.values
+        pitch = degrees(values["fixed_pitch"])
+        roll = degrees(values["fixed_roll"])
+        separator = "  " if self.horizontal else "\n"
+        message = f"Pitch: {pitch:+.1f}°{separator}Roll: {roll:+.1f}°"
+        bias = sensor_i2c.host_gyro_bias
+        if bias is not None:
+            axes = separator.join(
+                f"{axis}\u202f{value:+.4f}"
+                for axis, value in zip("XYZ", bias, strict=True)
+            )
+            gap = "\n" if self.horizontal else "\n\n"
+            message += f"{gap}Gyro bias (rad/s)\n{axes}"
+            if self.main_window.height() <= 122:
+                # Keep the three axes visible on short displays.
+                message = message.replace("\n", "<br>")
+                message = f'<span style="font-size: 12px">{message}</span>'
+        self.show_popup_multiline(
+            "Calibration complete",
+            message,
+            timeout=5,
+            buzzer_sound=None,
+        )
 
     def get_screenshot(self):
         self.signal_get_screenshot.emit()
@@ -1068,6 +1193,33 @@ class GUI_PyQt(GUI_Qt_Base):
     async def show_dialog_base(self, msg):
         if self.display_dialog:
             return
+        if msg.get("axis_diagnostics"):
+            self._axis_diagnostics_session = self.sensor.sensor_i2c.start_axis_test()
+            msg = self._axis_diagnostics_step()
+        if msg.get("mag_calibration"):
+            sensor_i2c = self.sensor.sensor_i2c
+            if not sensor_i2c.do_mag_calibration:
+                sensor_i2c.update_mag_calibration_state(show_popup=False)
+            self._mag_calibration_dialog_active = sensor_i2c.do_mag_calibration
+            msg = (
+                {
+                    "fn": self.finish_mag_calibration,
+                    "title": "[MAG] calibration started",
+                    "button_num": 2,
+                    "button_label": ["Finish", "Cancel"],
+                    "buzzer_sound": "beep",
+                }
+                if self._mag_calibration_dialog_active
+                else {"title": "Mag calibration is unavailable.", "button_num": 1}
+            )
+        if msg.get("pitch_roll_calibration"):
+            sensor_i2c = self.sensor.sensor_i2c
+            self._pitch_roll_calibration_dialog_active = (
+                not sensor_i2c.do_pitch_roll_calibration
+                and sensor_i2c.update_pitch_roll_calibration_state(show_popup=False)
+            )
+            if not self._pitch_roll_calibration_dialog_active:
+                msg = {"title": "Tilt calibration is unavailable.", "button_num": 1}
         self.display_dialog = True
 
         title_raw = msg.get("title", "")
@@ -1100,8 +1252,17 @@ class GUI_PyQt(GUI_Qt_Base):
         return self._dialog.background.isVisible()
 
     def close_dialog(self, index):
+        if self._axis_diagnostics_session is not None:
+            self._axis_diagnostics_session = None
+            self.sensor.sensor_i2c.axis_test = None
+        if self._mag_calibration_dialog_active:
+            self._mag_calibration_dialog_active = False
+            self.sensor.sensor_i2c.finish_mag_calibration("cancelled")
         if self._pitch_roll_calibration_dialog_active:
-            self.cancel_pitch_roll_calibration()
+            self._pitch_roll_calibration_dialog_active = False
+            sensor_i2c = self.sensor.sensor_i2c
+            if sensor_i2c.do_pitch_roll_calibration:
+                sensor_i2c.update_pitch_roll_calibration_state(show_popup=False)
         current_index = self.stack_widget.currentIndex()
         resolved_index = self._resolve_dialog_return_index(index)
         app_logger.debug(

@@ -7,7 +7,13 @@ import threading
 import numpy as np
 
 from modules.app_logger import app_logger
-from modules.board_config import BoardType, get_board_preset
+from modules.board_config import BoardType, IMUAxisPreset, get_board_preset
+
+
+_IMU_AXIS_GROUPS = {
+    "acc_gyro": ("", "G_IMU_AXIS_SWAP_XY", "G_IMU_AXIS_CONVERSION"),
+    "mag": ("mag_", "G_IMU_MAG_AXIS_SWAP_XY", "G_IMU_MAG_AXIS_CONVERSION"),
+}
 
 
 class Setting:
@@ -241,32 +247,7 @@ class Setting:
 
         if "SENSOR_IMU" in self.config_parser:
             c = self.config_parser["SENSOR_IMU"]
-            if BoardType(self.config.G_BOARD_TYPE) == BoardType.AUTO:
-                for status_key, coef_key, setting in [
-                    (
-                        "AXIS_CONVERSION_STATUS",
-                        "AXIS_CONVERSION_COEF",
-                        self.config.G_IMU_AXIS_CONVERSION,
-                    ),
-                    ("AXIS_SWAP_XY_STATUS", "", self.config.G_IMU_AXIS_SWAP_XY),
-                    (
-                        "MAG_AXIS_CONVERSION_STATUS",
-                        "MAG_AXIS_CONVERSION_COEF",
-                        self.config.G_IMU_MAG_AXIS_CONVERSION,
-                    ),
-                    (
-                        "MAG_AXIS_SWAP_XY_STATUS",
-                        "",
-                        self.config.G_IMU_MAG_AXIS_SWAP_XY,
-                    ),
-                ]:
-                    if status_key in c:
-                        setting["STATUS"] = c.getboolean(status_key)
-                    if coef_key and coef_key in c:
-                        coef = np.array(json.loads(c[coef_key]))
-                        n = setting["COEF"].shape[0]
-                        if np.sum((coef == 1) | (coef == -1)) == n:
-                            setting["COEF"] = coef[0:n]
+            self.read_imu_axes()
             if "MAG_DECLINATION" in c:
                 self.config.G_IMU_MAG_DECLINATION = int(c["MAG_DECLINATION"])
 
@@ -370,12 +351,56 @@ class Setting:
                 if service in c:
                     self.config.G_AUTO_UPLOAD_SERVICE[service] = c.getboolean(service)
 
+    def read_imu_axes(self):
+        if "SENSOR_IMU" not in self.config_parser:
+            return
+        section = self.config_parser["SENSOR_IMU"]
+        for prefix, swap_attr, conversion_attr in _IMU_AXIS_GROUPS.values():
+            swap = getattr(self.config, swap_attr).copy()
+            conversion = getattr(self.config, conversion_attr).copy()
+            swap["STATUS"] = section.getboolean(
+                prefix + "axis_swap_xy_status", fallback=swap["STATUS"]
+            )
+            conversion["STATUS"] = section.getboolean(
+                prefix + "axis_conversion_status", fallback=conversion["STATUS"]
+            )
+            key = prefix + "axis_conversion_coef"
+            if key in section:
+                coef = np.array(json.loads(section[key]))
+                if coef.shape == (3,) and np.all(np.isin(coef, (-1, 1))):
+                    conversion["COEF"] = coef
+            setattr(self.config, swap_attr, swap)
+            setattr(self.config, conversion_attr, conversion)
+
+    def write_imu_axes(self, changes):
+        overrides = {}
+        for group, matrix in changes.items():
+            prefix, _, _ = _IMU_AXIS_GROUPS[group]
+            signs = matrix.sum(axis=1).tolist()
+            overrides.update({
+                prefix + "axis_swap_xy_status": str(bool(matrix[0, 1])),
+                prefix + "axis_conversion_status": str(signs != [1, 1, 1]),
+                prefix + "axis_conversion_coef": str(signs),
+            })
+        with self._write_lock:
+            previous = self.config_parser
+            try:
+                self._write_config(imu_axes=overrides)
+            except OSError:
+                self.config_parser = previous
+                raise
+            self.read_imu_axes()
+
     def write_config(self):
         with self._write_lock:
             self._write_config()
 
-    def _write_config(self):
+    def _write_config(self, *, imu_axes=None):
         # Rebuild from the supported schema so obsolete settings are dropped.
+        explicit_imu_axes = (
+            set(self.config_parser["SENSOR_IMU"])
+            if "SENSOR_IMU" in self.config_parser else set()
+        )
         self.config_parser = configparser.ConfigParser()
 
         self.config_parser["GENERAL"] = {}
@@ -438,31 +463,20 @@ class Setting:
         self.config_parser["SENSOR_IMU"] = {}
         c = self.config_parser["SENSOR_IMU"]
         board_preset = get_board_preset(self.config.G_BOARD_TYPE)
-        imu_axis = board_preset.imu_axis
-        if imu_axis is None:
-            c["AXIS_SWAP_XY_STATUS"] = str(self.config.G_IMU_AXIS_SWAP_XY["STATUS"])
-            c["AXIS_CONVERSION_STATUS"] = str(
-                self.config.G_IMU_AXIS_CONVERSION["STATUS"]
-            )
-            c["AXIS_CONVERSION_COEF"] = str(
-                self.config.G_IMU_AXIS_CONVERSION["COEF"].tolist()
-            )
-            c["MAG_AXIS_SWAP_XY_STATUS"] = str(
-                self.config.G_IMU_MAG_AXIS_SWAP_XY["STATUS"]
-            )
-            c["MAG_AXIS_CONVERSION_STATUS"] = str(
-                self.config.G_IMU_MAG_AXIS_CONVERSION["STATUS"]
-            )
-            c["MAG_AXIS_CONVERSION_COEF"] = str(
-                self.config.G_IMU_MAG_AXIS_CONVERSION["COEF"].tolist()
-            )
-        else:
-            c["AXIS_SWAP_XY_STATUS"] = str(imu_axis.axis_swap_xy_status)
-            c["AXIS_CONVERSION_STATUS"] = str(imu_axis.axis_conversion_status)
-            c["AXIS_CONVERSION_COEF"] = str(list(imu_axis.axis_conversion_coef))
-            c["MAG_AXIS_SWAP_XY_STATUS"] = str(imu_axis.mag_axis_swap_xy_status)
-            c["MAG_AXIS_CONVERSION_STATUS"] = str(imu_axis.mag_axis_conversion_status)
-            c["MAG_AXIS_CONVERSION_COEF"] = str(list(imu_axis.mag_axis_conversion_coef))
+        defaults = board_preset.imu_axis or IMUAxisPreset()
+        for prefix, swap_attr, conversion_attr in _IMU_AXIS_GROUPS.values():
+            swap = getattr(self.config, swap_attr)
+            conversion = getattr(self.config, conversion_attr)
+            for suffix, value in (
+                ("axis_swap_xy_status", swap["STATUS"]),
+                ("axis_conversion_status", conversion["STATUS"]),
+                ("axis_conversion_coef", tuple(conversion["COEF"].tolist())),
+            ):
+                key = prefix + suffix
+                if key in explicit_imu_axes or value != getattr(defaults, key):
+                    c[key] = str(list(value) if isinstance(value, tuple) else value)
+        if imu_axes:
+            c.update(imu_axes)
         c["MAG_DECLINATION"] = str(int(self.config.G_IMU_MAG_DECLINATION))
 
         self.config_parser["BT"] = {}

@@ -777,6 +777,9 @@ class Config:
                 "COEF": np.array(imu_axis.mag_axis_conversion_coef),
             }
 
+        if self.setting is not None:
+            self.setting.read_imu_axes()
+
         if preset.display is not None:
             if preset.display.name is not None:
                 self.G_DISPLAY = preset.display.name

@@ -169,6 +169,7 @@ class CachedDialog(QtCore.QObject):
         # State
         self._stored_index = None
         self._ok_fn = None
+        self._keep_open_on_ok = False
         self._back_fn = None
         self._qzss_widget = None
 
@@ -448,6 +449,7 @@ class CachedDialog(QtCore.QObject):
         back = lambda: close_callback(self._stored_index)
         self._background.back = back
         self._ok_fn = fn
+        self._keep_open_on_ok = msg.get("keep_open_on_ok", False)
         self._back_fn = back
 
         if msg.get("layout") == "qzss":
@@ -478,6 +480,13 @@ class CachedDialog(QtCore.QObject):
         self._set_banner_frame(banner)
         rain = msg.get("layout") == "rain"
         self._set_rain_layout(rain)
+        if msg.get("compact"):
+            self._back_layout.setContentsMargins(5, 4, 5, 4)
+            self._content_layout.setContentsMargins(4, 2, 4, 2)
+            self._button_widget.layout().setContentsMargins(5, 2, 5, 3)
+            self._container.setStyleSheet(
+                self._container.styleSheet() + "DialogContainer { padding: 4px; }"
+            )
         if rain:
             self._rain_widget.set_content(title, title_icon)
             self._rain_widget.show()
@@ -522,12 +531,14 @@ class CachedDialog(QtCore.QObject):
         self.changed.emit()
 
     def trigger_ok(self):
-        """Run OK callback then close dialog."""
+        """Run the primary action and close unless it updates this dialog."""
+        keep_open = self._keep_open_on_ok
         if callable(self._ok_fn):
             result = self._ok_fn()
             if asyncio.iscoroutine(result):
                 asyncio.create_task(result)
-        self.trigger_back()
+        if not keep_open:
+            self.trigger_back()
         return True
 
     def trigger_back(self):

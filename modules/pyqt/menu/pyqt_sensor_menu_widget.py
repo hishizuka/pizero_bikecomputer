@@ -1,8 +1,9 @@
 import asyncio
 import inspect
+from math import isfinite
 
 from modules.app_logger import app_logger
-from modules.qt._qt_qtwidgets import QtCore, QtWidgets, QtGui, qasync
+from modules.qt._qt_qtwidgets import QT_ALIGN_CENTER, QtCore, QtWidgets, QtGui, qasync
 from modules.pyqt.components import SECONDARY_BACKGROUND_COLOR, icons
 from modules.sensor.ble.identity import format_ble_identity
 from .pyqt_menu_widget import MenuWidget, ListWidget, ListItemWidget
@@ -438,21 +439,29 @@ class SensorMenuWidget(MenuWidget):
 
 class InternalSensorMenuWidget(MenuWidget):
     MAG_CALIBRATION_BUTTON = "Mag Calibration"
-    PITCH_ROLL_CALIBRATION_BUTTON = "Pitch/Roll Calibration"
+    TILT_CALIBRATION_BUTTON = "Tilt Calibration"
+    AXIS_DIAGNOSTICS_BUTTON = "Axis Diagnostics"
 
     def setup_menu(self):
         gps_action = (
             self.gps_menu if "GPS" in self.config.gui.gui_config.G_GUI_INDEX else None
         )
+        values_page = SensorValuesWidget.PAGE_NAME
         button_conf = (
             # Name(page_name), button_attribute, connected functions, layout
             ("GPS", "submenu", gps_action),
             ("Adjust Altitude", "submenu", self.adjust_altitude),
             (self.MAG_CALIBRATION_BUTTON, "dialog", self.calib_mag),
             (
-                self.PITCH_ROLL_CALIBRATION_BUTTON,
+                self.TILT_CALIBRATION_BUTTON,
                 "dialog",
                 self.calib_pitch_roll,
+            ),
+            (values_page, "submenu", lambda: self.change_page(values_page)),
+            (
+                self.AXIS_DIAGNOSTICS_BUTTON,
+                "dialog",
+                lambda: self.config.gui.axis_diagnostics(),
             ),
         )
         self.add_buttons(button_conf)
@@ -477,12 +486,109 @@ class InternalSensorMenuWidget(MenuWidget):
 
     def update_button_status(self):
         self.buttons[self.MAG_CALIBRATION_BUTTON].onoff_button(
-            self.sensor_i2c.motion_sensor["MAG"]
+            self.sensor_i2c.can_calibrate_mag
         )
-        self.buttons[self.PITCH_ROLL_CALIBRATION_BUTTON].onoff_button(
-            self.sensor_i2c.motion_sensor["ACC"]
-            or self.sensor_i2c.motion_sensor["QUATERNION"]
+        sensor_i2c = self.sensor_i2c
+        tilt_button = self.buttons[self.TILT_CALIBRATION_BUTTON]
+        tilt_button.setText(
+            "Gyro && Tilt Calibration"
+            if sensor_i2c.calibrates_gyro
+            else self.TILT_CALIBRATION_BUTTON
         )
+        tilt_button.onoff_button(sensor_i2c.can_calibrate_pitch_roll)
+
+
+class SensorValuesWidget(MenuWidget):
+    PAGE_NAME = "Sensor Values"
+    ROWS = {
+        "acc": "Acc (g)",
+        "gyro": "Gyro (rad/s)",
+        "mag": "Mag (µT)",
+        "acc_gyro_axes": "Acc/Gyro axes",
+        "mag_axes": "Mag axes",
+    }
+
+    def setup_menu(self):
+        # The text scales to the display, so it must not set the stack's minimum size.
+        ignored = QtWidgets.QSizePolicy.Policy.Ignored
+        self.setSizePolicy(ignored, ignored)
+        self.make_menu_layout(QtWidgets.QGridLayout)
+        self.menu_layout.setContentsMargins(5, 2, 5, 2)
+        self.menu_layout.setVerticalSpacing(2)
+        self.top_bar_layout.setContentsMargins(5, 2, 5, 2)
+        font = self.menu.font()
+        font.setPixelSize(9)
+        self.menu.setFont(font)
+        self.labels = {}
+        for col, text in enumerate(("Latest", "X Forward", "Y Left", "Z Up")):
+            self._add_label(text, 0, col)
+            if col:
+                self.menu_layout.setColumnStretch(col, 1)
+        for row, (key, title) in enumerate(self.ROWS.items(), 1):
+            name = self._add_label(title, row, 0)
+            columns = [self._add_label("—", row, col) for col in (1, 2, 3)]
+            self.labels[key] = (name, columns)
+        self.hint = QtWidgets.QLabel()
+        self.hint.setAlignment(QT_ALIGN_CENTER)
+        self.menu_layout.addWidget(self.hint, len(self.ROWS) + 1, 0, 1, 4)
+        self.menu_layout.setRowStretch(len(self.ROWS) + 2, 1)
+        self.focus_widget = self.back_button
+        self.timer = QtCore.QTimer(self)
+        self.timer.setInterval(250)
+        self.timer.timeout.connect(self.refresh)
+
+    def _add_label(self, text, row, col):
+        label = QtWidgets.QLabel(text)
+        if col:
+            label.setAlignment(QT_ALIGN_CENTER)
+        self.menu_layout.addWidget(label, row, col)
+        return label
+
+    def refresh(self):
+        diagnostics = self.sensor_i2c.axis_diagnostics()
+        mirrored = False
+        for key, (label, columns) in self.labels.items():
+            data = diagnostics[key]
+            if key.endswith("_axes"):
+                values, valid = data
+                label.setText(self.ROWS[key] if valid else self.ROWS[key] + " (!)")
+                mirrored |= not valid
+            else:
+                values = (
+                    ("—", "—", "—")
+                    if data is None
+                    else tuple(
+                        f"{value:+.2f}" if isfinite(value) else "—" for value in data
+                    )
+                )
+            for column, value in zip(columns, values, strict=True):
+                column.setText(value)
+        self.hint.setText(
+            "(!) Axis transform is not a rotation"
+            if mirrored
+            else "Flat: Acc Z ≈ +1 g    Right turn: Gyro Z < 0"
+        )
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.refresh()
+        self.timer.start()
+
+    def hideEvent(self, event):
+        self.timer.stop()
+        super().hideEvent(event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        button_height = min(self.icon_y, max(1, self.top_bar.height() - 4))
+        self.back_button.setFixedHeight(button_height)
+        self.right_button_container.setFixedHeight(button_height)
+        pixels = max(9, min(self.width() // 29, self.height() // 10))
+        for index in range(self.menu_layout.count()):
+            label = self.menu_layout.itemAt(index).widget()
+            font = label.font()
+            font.setPixelSize(pixels)
+            label.setFont(font)
 
 
 class SensorConnectionMenuWidget(ListWidget):

@@ -33,9 +33,13 @@ class AppState:
             self.values = {}
             self._backup_corrupted_state_file()
 
-    def write(self):
+    def write(self, *, updates=None, remove=()):
         with self._write_lock:
             values = self.values.copy()
+            if updates is not None:
+                values.update(updates)
+            for key in remove:
+                values.pop(key, None)
             directory = os.path.dirname(self.pickle_file) or "."
             fd, tmp_path = tempfile.mkstemp(
                 prefix=".state.",
@@ -48,6 +52,12 @@ class AppState:
                     f.flush()
                     os.fsync(f.fileno())
                 os.replace(tmp_path, self.pickle_file)
+                if updates is not None:
+                    self.values.update(updates)
+                for key in remove:
+                    self.values.pop(key, None)
+                if updates is not None or remove:
+                    self.last_write_time = datetime.now(timezone.utc)
             finally:
                 if os.path.exists(tmp_path):
                     os.remove(tmp_path)

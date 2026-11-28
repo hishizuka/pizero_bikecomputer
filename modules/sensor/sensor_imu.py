@@ -21,9 +21,10 @@ except ModuleNotFoundError:
 
 from modules.app_logger import app_logger
 from modules.logger.mag_calibration import MagCalibrationLog
+from modules.sensor.imu_axis_diagnostics import AxisTest
 from modules.sensor.motion_state import MOTION_EVENT_WINDOW_MS, MotionState, MotionWindow
 from modules.utils.sensor_samples import AccelerationSample, MagneticSample, TemperatureSample
-from modules.utils.imu_geometry import GRAVITY_MPS2 as G, level, pitch_roll
+from modules.utils.imu_geometry import GRAVITY_MPS2 as G, axis_labels, level, pitch_roll
 from modules.utils.synchronized_yaw import (
     HeadingMotionResult,
     SynchronizedYaw,
@@ -88,6 +89,7 @@ class SensorIMU:
     """Share IMU processing while each transport owns its observations."""
 
     MAG_CALIBRATION_MOTION_INTERVAL_S = 0.1
+    axis_test = None
     imu_db = None
     motion_source = None
     supports_gyro_intervals = False
@@ -210,6 +212,8 @@ class SensorIMU:
 
     def reset_motion(self):
         self.finish_mag_calibration("interrupted")
+        if self.axis_test is not None:
+            self.axis_test.interrupted = True
         self._clear_heading_observations()
         self._heading_yaw.reset()
         self._reset_motion_event_window()
@@ -345,6 +349,8 @@ class SensorIMU:
             continuous = False
         rate = np.asarray(interval.angular_velocity, dtype=float)
         self._set_gyro_rate(rate)
+        if self.axis_test is not None:
+            self.axis_test.observe_gyro(rate, interval.dt_us / 1_000_000)
         uncalibrated = interval.uncalibrated_angular_velocity
         if uncalibrated is not None:
             uncalibrated = tuple(self.change_axis(np.asarray(uncalibrated)))
@@ -889,6 +895,69 @@ class SensorIMU:
         matrix = self._mag_axis_transform if is_mag else self._axis_transform
         return matrix @ a
 
+    def axis_diagnostics(self):
+        """Return effective axis mappings and the latest transformed vectors."""
+
+        def describe(matrix):
+            return axis_labels(matrix), math.isclose(np.linalg.det(matrix), 1.0)
+
+        values = self.values
+        return {
+            "acc_gyro_axes": describe(self._axis_transform),
+            "mag_axes": describe(self._mag_axis_transform),
+            "acc": values["acc_raw"] if self._acceleration is not None else None,
+            "gyro": values["gyro_raw"] if self.motion_sensor["GYRO"] else None,
+            "mag": values["mag_raw"] if self._magnetic is not None else None,
+        }
+
+    def start_axis_test(self):
+        self.axis_test = AxisTest(
+            self._axis_transform, self._mag_axis_transform,
+            gyro_available=self.motion_sensor["GYRO"] or self.supports_gyro_intervals,
+        )
+        return self.axis_test
+
+    def save_axis_test(self, session):
+        if self.axis_test is not session or session.interrupted or not session.changes:
+            raise ValueError("Run the axis test again before saving.")
+        if self.config.G_MANUAL_STATUS == "START":
+            raise ValueError("Stop the ride recording before saving.")
+        if self.do_pitch_roll_calibration or self.do_mag_calibration:
+            raise ValueError("Finish calibration before saving.")
+
+        changes = session.changes
+        state = self.config.state
+        remove = {"magnetic_heading_correction"}
+        if "acc_gyro" in changes:
+            remove.update(("fixed_pitch", "fixed_roll"))
+        if "mag" in changes:
+            # All magnetometers using this transform stored their extrema in its frame.
+            remove.update(
+                key for key in state.values if key.startswith(("mag_min_", "mag_max_"))
+            )
+        previous = {key: state.values[key] for key in remove if key in state.values}
+        # Invalidate the old frame first so a restart cannot pair it with the new axes.
+        if previous:
+            state.write(remove=tuple(previous))
+        try:
+            self.config.setting.write_imu_axes(changes)
+        except OSError:
+            if previous:
+                try:
+                    state.write(updates=previous)
+                except OSError as error:
+                    state.values.update(previous)
+                    app_logger.warning("Could not restore calibration on disk: %s", error)
+            raise
+
+        self.axis_test = None
+        self._configure_axes()
+        if "acc_gyro" in changes:
+            self.values.update(fixed_pitch=0.0, fixed_roll=0.0)
+        if "mag" in changes:
+            self.values_mod.update(mag_min=None, mag_max=None)
+        self.invalidate_motion_basis(reset=True)
+
     def read_acc(self, return_raw=False):
         sample = self._read_acceleration_sample()
         if sample is None:
@@ -932,6 +1001,8 @@ class SensorIMU:
         if not return_raw:
             self.values["acc_mod"] = raw.copy()
         self._acceleration = replace(sample, value=tuple(raw))
+        if self.axis_test is not None:
+            self.axis_test.observe_acc(vector)
         return self._acceleration
 
     def read_gyro(self, return_raw=False):
@@ -952,6 +1023,8 @@ class SensorIMU:
         if return_raw:
             return
 
+        if self.axis_test is not None:
+            self.axis_test.observe_gyro(vector, self._motion_dt)
         # LP filter
         self.lp_filter("gyro_mod", 5)
 
@@ -999,6 +1072,8 @@ class SensorIMU:
         vector = np.asarray(sample.value)
         raw = self.change_axis(vector, is_mag=True)
         self.values["mag_raw"] = raw
+        if self.axis_test is not None:
+            self.axis_test.observe_mag(vector)
         if not self.do_mag_calibration:
             self._update_mag_declination()
 
