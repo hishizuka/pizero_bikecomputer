@@ -100,14 +100,14 @@ class CscSpeedProcessor(BleMeasurementProcessor):
         *,
         received_at: float | None = None,
         accumulate_distance: bool = True,
-    ) -> None:
+    ) -> float | None:
         timestamp = time.monotonic() if received_at is None else received_at
         self._record_notification(timestamp)
 
         wheel_revs = measurement.cumulative_wheel_revs
         wheel_event_time = measurement.last_wheel_event_time
         if wheel_revs is None or wheel_event_time is None:
-            return
+            return None
 
         accumulate_distance = accumulate_distance and not self._recording_boundary
         self._recording_boundary = False
@@ -118,7 +118,7 @@ class CscSpeedProcessor(BleMeasurementProcessor):
         if previous is None or wheel_revs < previous[0] < WHEEL_REVOLUTION_WRAP_MIN:
             self._set_baseline(wheel_revs, wheel_event_time, timestamp)
             self.speed = MetricReading(0.0, timestamp, timestamp)
-            return
+            return 0.0
 
         previous_revs, previous_event_time = previous
         revolution_delta = counter_delta(
@@ -135,9 +135,9 @@ class CscSpeedProcessor(BleMeasurementProcessor):
                 self.speed.measured_at,
                 timestamp,
             )
-            return
+            return None
         if event_delta == 0 or revolution_delta >= REVOLUTION_SPIKE_THRESHOLD:
-            return
+            return None
 
         circumference = self.wheel_circumference
         speed = circumference * revolution_rate(
@@ -146,11 +146,11 @@ class CscSpeedProcessor(BleMeasurementProcessor):
             CSC_EVENT_TIME_HZ,
         )
         if speed > MAX_SPEED_MPS:
-            return
+            return None
         if self.speed.is_available and (
             speed - self.speed.value >= SPEED_SPIKE_THRESHOLD
         ):
-            return
+            return None
 
         self._last_event_interval = event_delta / (CSC_EVENT_TIME_HZ * revolution_delta)
         self._last_wheel_change_received_at = timestamp
@@ -158,6 +158,7 @@ class CscSpeedProcessor(BleMeasurementProcessor):
         self.speed = MetricReading(speed, timestamp, timestamp)
         if accumulate_distance:
             self.distance += circumference * revolution_delta
+        return speed
 
     def tick(self, now: float | None = None) -> None:
         """Update the stopped state while preserving a live BLE connection."""

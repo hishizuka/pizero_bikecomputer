@@ -7,7 +7,12 @@ from typing import Callable
 
 from .cps import CPS_SERVICE_UUID, CpsPowerProcessor
 from .device_information import BleDeviceInformation
-from .csc import CSC_SERVICE_UUID, CscCadenceProcessor, CscSpeedProcessor
+from .csc import (
+    CSC_SERVICE_UUID,
+    WHEEL_REVOLUTION_WRAP_MIN,
+    CscCadenceProcessor,
+    CscSpeedProcessor,
+)
 from .discovery import discover_ble_devices
 from .health import BleSessionHealth
 from .hrs import HRS_SERVICE_UUID, HrsHeartRateProcessor
@@ -113,6 +118,9 @@ class BleCyclingSession:
         reconnect_delay: float = 2.0,
         max_reconnect_delay: float = MAX_RECONNECT_DELAY,
         should_accumulate: Callable[[], bool] | None = None,
+        on_wheel_event: (
+            Callable[[float, str, str, int, int, bool, float | None], None] | None
+        ) = None,
         log: Callable[[str], None] | None = None,
         debug_log: Callable[[str], None] | None = None,
         transport: BleTransportProtocol,
@@ -153,6 +161,7 @@ class BleCyclingSession:
         self.max_reconnect_delay = max_reconnect_delay
         self._next_retry_delay = reconnect_delay
         self.should_accumulate = should_accumulate or (lambda: True)
+        self.on_wheel_event = on_wheel_event
         self.log = log or (lambda _message: None)
         self.debug_log = debug_log or (lambda _message: None)
         self.device_information = BleDeviceInformation(
@@ -326,6 +335,34 @@ class BleCyclingSession:
                 csc_crank_supported,
                 cps_crank_supported,
             )
+            previous_wheel_revs = {}
+
+            def record_wheel_event(source, measurement, received_at, speed=None):
+                if self.on_wheel_event is None:
+                    return
+                revs = measurement.cumulative_wheel_revs
+                event_time = measurement.last_wheel_event_time
+                if revs is None or event_time is None:
+                    return
+                previous = previous_wheel_revs.get(source)
+                previous_wheel_revs[source] = revs
+                new_event = previous is not None and (
+                    revs > previous
+                    or (
+                        source == "ble_csc"
+                        and revs < previous
+                        and previous >= WHEEL_REVOLUTION_WRAP_MIN
+                    )
+                )
+                self.on_wheel_event(
+                    received_at,
+                    source,
+                    self.identifier,
+                    event_time,
+                    revs,
+                    new_event,
+                    speed,
+                )
 
             def on_hrs_measurement(measurement) -> None:
                 if hrs_available and self.heart_rate_processor is not None:
@@ -343,12 +380,14 @@ class BleCyclingSession:
             def on_csc_measurement(measurement) -> None:
                 received_at = time.monotonic()
                 log_first_notification(PROFILE_CSCS, received_at)
+                speed = None
                 if csc_wheel_supported and self.speed_processor is not None:
-                    self.speed_processor.handle_measurement(
+                    speed = self.speed_processor.handle_measurement(
                         measurement,
                         received_at=received_at,
                         accumulate_distance=self.should_accumulate(),
                     )
+                record_wheel_event("ble_csc", measurement, received_at, speed)
                 if (
                     cadence_source == PROFILE_CSCS
                     and self.cadence_processor is not None
@@ -361,6 +400,7 @@ class BleCyclingSession:
             def on_cps_measurement(measurement) -> None:
                 received_at = time.monotonic()
                 log_first_notification(PROFILE_CPS, received_at)
+                record_wheel_event("ble_power_wheel", measurement, received_at)
                 if (
                     measurement.cumulative_crank_revs is not None
                     and measurement.last_crank_event_time is not None

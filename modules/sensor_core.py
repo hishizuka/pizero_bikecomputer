@@ -111,6 +111,10 @@ class SensorCore:
         "speed_impact",
         "wind_time",
         "temperature",
+        "temperature_source",
+        "baro_temperature",
+        "imu_temperature",
+        "imu_temperature_source",
         "gps_position_quality_state",
         "gps_position_quality_reason",
         "gps_position_distance_ratio",
@@ -1016,7 +1020,7 @@ class SensorCore:
                 wheel.data if wheel is not None and wheel.use_measured_speed else None,
             )
 
-            temperature = inputs.temperature(now_time, i2c)
+            temperature, temperature_source, _ = inputs.temperature(now_time, i2c)
 
             if not np.isnan(i2c["pre_altitude"]):
                 alt = i2c["altitude"]
@@ -1175,6 +1179,9 @@ class SensorCore:
             integrated["grade_spd"] = grade_spd
             integrated["glide_ratio"] = glide
             integrated["temperature"] = temperature
+            integrated["temperature_source"] = temperature_source
+            for name in ("baro_temperature", "imu_temperature", "imu_temperature_source"):
+                integrated[name] = i2c[name]
 
             # Update normalized power, W' balance, TSS and power averages.
             if power_input.protocol is not None:

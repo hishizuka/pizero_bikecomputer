@@ -1,5 +1,6 @@
 import struct
 from datetime import datetime
+from time import monotonic
 
 from modules.app_logger import app_logger
 from modules.utils.cycling_sensor import (
@@ -46,6 +47,7 @@ class ANT_Device_Speed_Cadence(ant_device.ANT_Device):
         super().reset_value()
 
     def on_data(self, data):
+        received_at = monotonic()
         self.sc_values = self.structPattern[self.name].unpack(data[0:8])
         t = datetime.now()
         circumference = self.config.G_WHEEL_CIRCUMFERENCE
@@ -74,6 +76,9 @@ class ANT_Device_Speed_Cadence(ant_device.ANT_Device):
                     f"{int(circumference * diff)} [m] ###"
                 )
 
+            self._record_wheel_event(
+                received_at, "ant_speed_cadence", *self.sc_values[2:], False, 0
+            )
             return
 
         # cad_time, cad, speed_time, speed
@@ -83,6 +88,7 @@ class ANT_Device_Speed_Cadence(ant_device.ANT_Device):
         ]
 
         # speed
+        speed = None
         if self.delta[2] > 0 and 0 < self.delta[3] < REVOLUTION_SPIKE_THRESHOLD:
             # unit: m/s
             spd = circumference * revolution_rate(
@@ -94,7 +100,7 @@ class ANT_Device_Speed_Cadence(ant_device.ANT_Device):
             if spd <= MAX_SPEED_MPS and (
                 spd - self.values["speed"] < self.spike_threshold["speed"]
             ):
-                self.values["speed"] = spd
+                self.values["speed"] = speed = spd
                 self.values["last_event_timestamp_spd"] = t
                 self.values["last_event_interval_spd"] = self.delta[2] / (
                     1024 * self.delta[3]
@@ -114,7 +120,7 @@ class ANT_Device_Speed_Cadence(ant_device.ANT_Device):
                 self.values["last_event_timestamp_spd"],
                 self.values["last_event_interval_spd"],
             ):
-                self.values["speed"] = 0
+                self.values["speed"] = speed = 0
         else:
             app_logger.error(f"ANT+ S&C(speed) err: {self.delta}")
         # store raw speed
@@ -144,6 +150,13 @@ class ANT_Device_Speed_Cadence(ant_device.ANT_Device):
         # on_data timestamp
         self.values["on_data_timestamp"] = t
         self.pre_delta = self.delta[:]
+        self._record_wheel_event(
+            received_at,
+            "ant_speed_cadence",
+            *self.sc_values[2:],
+            self.delta[3] > 0,
+            speed,
+        )
 
 
 class ANT_Device_Cadence(ant_device.ANT_Device):
@@ -198,7 +211,7 @@ class ANT_Device_Cadence(ant_device.ANT_Device):
             self.values["on_data_timestamp"] = t
             self.values["last_event_timestamp"] = t
             self.resumeAccumulatedValue()
-            return
+            return 0
 
         # time, value
         self.delta = [
@@ -206,6 +219,7 @@ class ANT_Device_Cadence(ant_device.ANT_Device):
             for value, pre_value in zip(self.sc_values, self.pre_values)
         ]
 
+        value = None
         if self.delta[0] > 0 and 0 < self.delta[1] < REVOLUTION_SPIKE_THRESHOLD:
             coefficient = self.const
             val = coefficient * revolution_rate(
@@ -218,7 +232,7 @@ class ANT_Device_Cadence(ant_device.ANT_Device):
                 val - self.values[self.elements[0]]
                 < self.spike_threshold[self.elements[0]]
             ):
-                self.values[self.elements[0]] = val
+                self.values[self.elements[0]] = value = val
                 self.values["last_event_timestamp"] = t
                 self.values["last_event_interval"] = self.delta[0] / (
                     1024 * self.delta[1]
@@ -236,7 +250,7 @@ class ANT_Device_Cadence(ant_device.ANT_Device):
                 self.values["last_event_timestamp"],
                 self.values["last_event_interval"],
             ):
-                self.values[self.elements[0]] = 0
+                self.values[self.elements[0]] = value = 0
         else:
             app_logger.error(f"ANT+ {self.elements[0]} err: {self.delta}")
 
@@ -244,6 +258,7 @@ class ANT_Device_Cadence(ant_device.ANT_Device):
         # on_data timestamp
         self.values["on_data_timestamp"] = t
         self.pre_delta = self.delta[:]
+        return value
 
     def resumeAccumulatedValue(self):
         pass
@@ -267,6 +282,20 @@ class ANT_Device_Speed(ANT_Device_Cadence):
     @property
     def const(self):
         return self.config.G_WHEEL_CIRCUMFERENCE
+
+    def on_data(self, data):
+        received_at = monotonic()
+        previous_revs = self.pre_values[1]
+        speed = super().on_data(data)
+        event_time, revs = self.sc_values
+        self._record_wheel_event(
+            received_at,
+            "ant_speed",
+            event_time,
+            revs,
+            previous_revs != -1 and revs != previous_revs,
+            speed,
+        )
 
     def resetExtra(self):
         self.values["distance"] = 0.0

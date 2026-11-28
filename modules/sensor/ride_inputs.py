@@ -184,6 +184,9 @@ class RideSensorInputs:
             age = timestamp_age(now, data)
             value = data["temperature"]
             if age < self.ANT_TIMEOUT_S["TEMP"] and math.isfinite(value):
-                return value
-            return math.nan
-        return i2c["temperature"]
+                return value, protocol, age
+            return math.nan, None, age
+        value = i2c["temperature"]
+        if math.isfinite(value):
+            return value, i2c["temperature_source"], None
+        return math.nan, None, None

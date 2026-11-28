@@ -13,7 +13,7 @@ from time import monotonic, time_ns
 from modules.app_logger import app_logger
 
 IMU_COORDINATE_VERSION = 1
-IMU_DB_SCHEMA_VERSION = 17
+IMU_DB_SCHEMA_VERSION = 19
 
 _TABLES = {
     "session": "utc_ns INTEGER, monotonic_s REAL, coordinate_version INTEGER",
@@ -22,7 +22,6 @@ _TABLES = {
         "continuous INTEGER, gx REAL, gy REAL, gz REAL, ax REAL, ay REAL, az REAL, "
         "ugx REAL, ugy REAL, ugz REAL, unpaired_samples INTEGER"
     ),
-    "gyro_sample": "received_at REAL, gx REAL, gy REAL, gz REAL",
     "gyro_uncalibrated": (
         "monotonic_s REAL, measured_at_ns INTEGER, seq INTEGER, stream_epoch INTEGER, "
         "source_id TEXT, session_id TEXT, clock_id TEXT, "

@@ -170,6 +170,7 @@ class ANT_Device_MultiScan(ant_device.ANT_Device):
                 self.pre_power_meter_delta[antIDType][0x11],
                 self.power_values[antIDType][0x11],
                 resume=False,
+                device_id=int.from_bytes(antIDType[:2], "little"),
             )
             v["power"] = self.power_values[antIDType][0x11]["power"]
         elif data[0] == 0x12:

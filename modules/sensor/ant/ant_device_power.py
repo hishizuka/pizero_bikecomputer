@@ -3,6 +3,7 @@ import asyncio
 import struct
 from datetime import datetime
 import math
+from time import monotonic
 
 from modules.app_logger import app_logger
 from modules.utils.cycling_sensor import (
@@ -306,8 +307,17 @@ class ANT_Device_Power(ant_device.ANT_Device):
         self.config.state.set_value("ant+_power_values_16", power_values[1])
 
     def on_data_power_0x11(
-        self, data, power_values, pre_values, pre_delta, values, resume=True
+        self,
+        data,
+        power_values,
+        pre_values,
+        pre_delta,
+        values,
+        resume=True,
+        *,
+        device_id=None,
     ):
+        received_at = monotonic()
         self.prepare_page_state(0x11, power_values, pre_values, pre_delta, values)
         # page, event count, wheel ticks, cadence, period and torque.
         (
@@ -332,6 +342,15 @@ class ANT_Device_Power(ant_device.ANT_Device):
             values["last_event_timestamp"] = t
             values["power"] = 0
             values["speed"] = 0
+            self._record_wheel_event(
+                received_at,
+                "ant_power_wheel",
+                wheel_period,
+                wheel_ticks,
+                False,
+                0,
+                device_id=device_id,
+            )
 
             if not resume:
                 return
@@ -357,6 +376,7 @@ class ANT_Device_Power(ant_device.ANT_Device):
             0,
         ]
         delta_t = (t - values["on_data_timestamp"]).total_seconds()
+        speed = None
 
         if (
             delta[2] > 0
@@ -391,7 +411,7 @@ class ANT_Device_Power(ant_device.ANT_Device):
             if spd <= MAX_SPEED_MPS and (
                 spd - values["speed"] < self.spike_threshold["speed"]
             ):
-                values["speed"] = spd
+                values["speed"] = speed = spd
                 if self.config.G_STOPWATCH_STATUS == "START":
                     values["distance"] += circumference * delta[3]
                 # refresh timestamp called from sensor_core
@@ -400,11 +420,13 @@ class ANT_Device_Power(ant_device.ANT_Device):
                 self.print_spike("Speed(17)", spd, values["speed"], delta, delta_t)
         elif delta[2] > 0 and delta[0] == 0 and delta[3] == 0:
             self.set_torque_page_zero(values, t, speed=True)
+            speed = 0
         elif delta[0] == 0 and delta[1] == 0 and delta[2] == 0 and delta[3] == 0:
             if self.is_stopped_by_event_age(
                 t, values["last_event_timestamp"], values["last_event_interval"]
             ):
                 self.set_torque_page_zero(values, t, speed=True)
+                speed = 0
         else:
             app_logger.error(f"ANT+ Power(17) err: {delta}")
 
@@ -415,6 +437,15 @@ class ANT_Device_Power(ant_device.ANT_Device):
 
         # store raw power
         self.config.state.set_value("ant+_power_values_17", power_values[:])
+        self._record_wheel_event(
+            received_at,
+            "ant_power_wheel",
+            wheel_period,
+            wheel_ticks,
+            delta[3] > 0,
+            speed,
+            device_id=device_id,
+        )
 
     def on_data_power_0x12(
         self, data, power_values, pre_values, pre_delta, values, resume=True

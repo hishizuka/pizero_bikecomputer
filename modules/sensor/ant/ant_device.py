@@ -131,6 +131,8 @@ class ANT_Device:
         self._metadata_task = None
         self._battery_task = None
         self.last_data_timestamp = None
+        self.on_wheel_event = None
+        self.device_id = None
 
     def on_data(self):
         pass
@@ -237,6 +239,20 @@ class ANT_Device:
         if self.metadata_pages and not self._metadata_requested and not self._closing:
             self._metadata_requested = True
             self.config.loop.call_soon_threadsafe(self._start_metadata_request)
+
+    def _record_wheel_event(
+        self, received_at, source, event_time, revs, new_event, speed, *, device_id=None
+    ):
+        if self.on_wheel_event is not None:
+            self.on_wheel_event(
+                received_at,
+                source,
+                self.device_id if device_id is None else device_id,
+                event_time,
+                revs,
+                new_event,
+                speed,
+            )
 
     def _start_metadata_request(self):
         if not self._closing:

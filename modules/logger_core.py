@@ -14,6 +14,7 @@ import numpy as np
 from modules.app_logger import app_logger
 from modules.helper.state import WHEEL_CIRCUMFERENCE_AUTO_STATUS
 from modules.logger.imu_db import ImuDB
+from modules.sensor.sensor_imu import motion_event_counts_since
 from modules.utils.crdp import rdp
 from modules.utils.cmd import exec_cmd
 from modules.utils.date import datetime_myparser
@@ -93,6 +94,7 @@ class LoggerCore:
         self._sql_worker_task = None
         self._wheel_circumference_write = None
         self.imu_db = None
+        self._motion_event_baseline = (None, (np.nan, np.nan))
         self._reset_sql_batch_state()
         # Emit debug metrics at a fixed cadence to reduce log volume.
         self._perf_logger_window = max(
@@ -303,6 +305,9 @@ class LoggerCore:
             )
         self.sensor = sensor_core.SensorCore(self.config)
         self.sensor.imu_db = self.imu_db
+        if self.imu_db is not None:
+            self.sensor.sensor_ant.on_wheel_event = self._record_wheel_event
+            self.sensor.sensor_ble.on_wheel_event = self._record_wheel_event
         self.sensor.sensor_gps.imu_db = self.imu_db
         self.sensor.heading_diagnostics.imu_db = self.imu_db
         self.sensor.sensor_i2c.imu_db = self.imu_db
@@ -342,6 +347,21 @@ class LoggerCore:
             resume=first_row is not None, ride_start_time=self.values["start_time"]
         )
         self.sensor.start_coroutine()
+
+    def _record_wheel_event(
+        self, received_at, source, device_id, event_time, revs, new_event, speed
+    ):
+        self.imu_db.put(
+            "wheel_event",
+            received_at,
+            source,
+            device_id,
+            event_time,
+            revs,
+            new_event,
+            speed,
+            self.config.G_WHEEL_CIRCUMFERENCE,
+        )
 
     async def resume_start_stop(self):
         if not self.resume_status:
@@ -383,9 +403,13 @@ class LoggerCore:
                 ]
                 exec_cmd(datecmd)
 
+    def _stop_imu_log(self):
+        if (db := self.imu_db) is not None and db.active:
+            self.sensor.sensor_i2c.flush_imu_log()
+            db.stop()
+
     async def quit(self):
-        if self.imu_db is not None:
-            self.imu_db.stop()
+        self._stop_imu_log()
         await self.sensor.quit()
         if self._wheel_circumference_write is not None:
             await self._wheel_circumference_write
@@ -470,6 +494,10 @@ class LoggerCore:
       power INTEGER,
       accumulated_power INTEGER,
       temperature FLOAT,
+      temperature_source TEXT,
+      baro_temperature FLOAT,
+      imu_temperature FLOAT,
+      imu_temperature_source TEXT,
       pressure FLOAT,
       humidity INTEGER,
       altitude FLOAT,
@@ -478,18 +506,8 @@ class LoggerCore:
       wind_speed FLOAT,
       wind_direction INT,
       headwind FLOAT,
-      heading_magnetic_deg INTEGER,
       heading_deg FLOAT,
       heading_source TEXT,
-      pitch FLOAT,
-      roll FLOAT,
-      motion INTEGER,
-      acc_x FLOAT,
-      acc_y FLOAT,
-      acc_z FLOAT,
-      gyro_x FLOAT,
-      gyro_y FLOAT,
-      gyro_z FLOAT,
       light INTEGER,
       battery_percentage FLOAT,
       voltage_battery FLOAT,
@@ -540,6 +558,7 @@ class LoggerCore:
             self.con.close()
 
             shutil.move(self.config.G_LOG_DB, log_db_moved)
+            self._archive_imu_db(log_db_moved + ".imu.db")
             app_logger.info(
                 f"The layout of {self.config.G_LOG_DB} is changed to {log_db_moved}"
             )
@@ -582,10 +601,13 @@ class LoggerCore:
             app_logger.info(f"->M START")
             self.start_and_stop("STOP", play_buzzer=False)
             self.config.G_MANUAL_STATUS = "START"
-            if self.imu_db is not None:
-                self.imu_db.start()
             if self.config.gui is not None:
                 self.config.gui.change_start_stop_button(self.config.G_MANUAL_STATUS)
+            if self.imu_db is not None:
+                self.imu_db.start()
+                self._start_motion_event_interval()
+                self.sensor.sensor_i2c.record_imu_calibration()
+                self.sensor.magnetic_heading_correction.record_model_state()
             if self.values["start_time"] is None:
                 self.values["start_time"] = int(datetime.now(timezone.utc).timestamp())
 
@@ -608,8 +630,7 @@ class LoggerCore:
             app_logger.info(f"->M STOP")
             self.start_and_stop("START", play_buzzer=False)
             self.config.G_MANUAL_STATUS = "STOP"
-            if self.imu_db is not None:
-                self.imu_db.stop()
+            self._stop_imu_log()
             if self.config.gui is not None:
                 self.config.gui.change_start_stop_button(self.config.G_MANUAL_STATUS)
 
@@ -647,6 +668,7 @@ class LoggerCore:
             self.config.G_STOPWATCH_STATUS = status
         if self.config.G_STOPWATCH_STATUS != "START":
             self.config.G_STOPWATCH_STATUS = "START"
+            self._start_motion_event_interval()
             app_logger.info(f"->START")
         else:
             self.config.G_STOPWATCH_STATUS = "STOP"
@@ -671,6 +693,13 @@ class LoggerCore:
             f"{stopwatch_status} -> {manual_status}"
         )
         self.config.G_STOPWATCH_STATUS = manual_status
+        if manual_status == "START":
+            self._start_motion_event_interval()
+
+    def _start_motion_event_interval(self):
+        if self.sensor is not None and (db := self.imu_db) is not None and db.active:
+            i2c = self.sensor.values["I2C"]
+            self._motion_event_baseline = i2c["motion_event_epoch"], i2c["motion_event_totals"]
 
     async def _record_log_and_flush(self):
         await self.record_log()
@@ -982,6 +1011,18 @@ class LoggerCore:
         ## SQLite
         sql_queue_start = time.perf_counter()
         now_time = datetime.now(timezone.utc)
+        if self.imu_db is not None and self.imu_db.active:
+            i2c = self.sensor.values["I2C"]
+            epoch, totals = i2c["motion_event_epoch"], i2c["motion_event_totals"]
+            baseline_epoch, baseline_totals = self._motion_event_baseline
+            self.imu_db.put(
+                "ride_sample", now_time.isoformat(), self.values["count"],
+                value["heading_magnetic_raw_deg"], value["heading_magnetic_deg"],
+                value["heading_selection_reason"], i2c["pitch"], i2c["roll"], i2c["m_stat"],
+                *(motion_event_counts_since(totals, baseline_totals)
+                  if epoch == baseline_epoch else (None, None)),
+            )
+            self._motion_event_baseline = epoch, totals
         sql_values = (
             now_time,
             self.values["lap"],
@@ -1021,6 +1062,10 @@ class LoggerCore:
             value["accumulated_power"],
             ###
             value["temperature"],
+            value["temperature_source"],
+            value["baro_temperature"],
+            value["imu_temperature"],
+            value["imu_temperature_source"],
             self.sensor.values["I2C"]["pressure"],
             self.sensor.values["I2C"]["humidity"],
             self.sensor.values["I2C"]["altitude"],
@@ -1029,21 +1074,8 @@ class LoggerCore:
             value["wind_speed"],
             value["wind_direction"],
             value["headwind"],
-            value["heading_magnetic_deg"],
             value["heading_deg"],
             value["heading_source"],
-            self.sensor.values["I2C"]["pitch"],
-            self.sensor.values["I2C"]["roll"],
-            self.sensor.values["I2C"]["m_stat"],
-            # self.sensor.values['I2C']['acc'][0],
-            # self.sensor.values['I2C']['acc'][1],
-            # self.sensor.values['I2C']['acc'][2],
-            self.sensor.values["I2C"]["acc_graph"][0],
-            self.sensor.values["I2C"]["acc_graph"][1],
-            self.sensor.values["I2C"]["acc_graph"][2],
-            self.sensor.values["I2C"]["gyro_mod"][0],
-            self.sensor.values["I2C"]["gyro_mod"][1],
-            self.sensor.values["I2C"]["gyro_mod"][2],
             self.sensor.values["I2C"]["light"],
             self.sensor.values["I2C"]["battery_percentage"],
             self.sensor.values["I2C"]["voltage_battery"],

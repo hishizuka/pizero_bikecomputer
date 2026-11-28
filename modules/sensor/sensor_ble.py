@@ -81,6 +81,7 @@ class SensorBLE(Sensor):
         transport: BleTransportProtocol | None = None,
     ):
         self.transport = transport or BleakTransport()
+        self.on_wheel_event = None
         self._closed = False
         self._light_health = BleSessionHealth()
         super().__init__(config, values)
@@ -750,6 +751,7 @@ class SensorBLE(Sensor):
                 self._set_cycling_device_information(sensor_id, information)
             ),
             should_accumulate=lambda: self.config.G_STOPWATCH_STATUS == "START",
+            on_wheel_event=self.on_wheel_event,
             log=lambda message: app_logger.info(f"[BLE-CYCLING] {message}"),
             debug_log=lambda message: app_logger.debug(f"[BLE-CYCLING] {message}"),
         )

@@ -24,11 +24,12 @@ class LoggerCsv(Logger):
             "dem_altitude,gps_speed,gps_distance,gps_mode,gps_used_sats,gps_total_sats,"
             "gps_position_quality_state,gps_position_quality_reason,gps_position_distance_ratio,"
             "gps_position_distance_error,distance_source,gps_epx,gps_epy,gps_epv,"
-            "gps_pdop,gps_hdop,gps_vdop,total_ascent,total_descent,pressure,temperature,humidity,"
-            "heading_gps_deg,heading_magnetic_deg,"
-            "heading_deg,heading_source,pitch,roll,"
+            "gps_pdop,gps_hdop,gps_vdop,total_ascent,total_descent,pressure,temperature,"
+            "temperature_source,baro_temperature,imu_temperature,imu_temperature_source,humidity,"
+            "heading_gps_deg,"
+            "heading_deg,heading_source,"
             "wind_speed,wind_direction,headwind,"
-            "motion,acc_x,acc_y,acc_z,gyro_x,gyro_y,gyro_z,cpu_percent,system_cpu_percent,light"
+            "cpu_percent,system_cpu_percent,light"
         )
         columns = r.split(",")
 

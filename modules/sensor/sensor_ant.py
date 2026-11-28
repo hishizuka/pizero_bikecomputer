@@ -47,6 +47,7 @@ class SensorANT(Sensor):
 
     def _init_runtime_state(self):
         self._start_task = None
+        self.on_wheel_event = None
 
     def _init_transport_disconnect_state(self):
         self.transport_disconnected = False
@@ -241,6 +242,7 @@ class SensorANT(Sensor):
 
     def _create_scan_search_devices(self):
         self.scanner = ant_device_multiscan.ANT_Device_MultiScan(self.node, self.config)
+        self.scanner.dummyPowerDevice.on_wheel_event = self._record_wheel_event
         self.searcher = ant_device_search.ANT_Device_Search(
             self.node, self.config, self.values
         )
@@ -488,6 +490,10 @@ class SensorANT(Sensor):
             app_logger.warning("ANT+ %s pairing failed: %s", antName, exc)
             return False
 
+    def _record_wheel_event(self, *event):
+        if self.on_wheel_event is not None:
+            self.on_wheel_event(*event)
+
     def _connect_ant_device(self, ant_name, ant_id_type, ant_type):
         if ant_id_type not in self.device:
             device_class = {
@@ -508,6 +514,8 @@ class SensorANT(Sensor):
                 ant_name,
                 auto_connect=False,
             )
+            self.device[ant_id_type].device_id = int.from_bytes(ant_id_type[:2], "little")
+            self.device[ant_id_type].on_wheel_event = self._record_wheel_event
         device = self.device[ant_id_type]
         if not device.connect(isCheck=False, isChange=False):
             raise RuntimeError("Sensor channel did not open")
