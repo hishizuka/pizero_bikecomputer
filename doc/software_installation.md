@@ -52,13 +52,13 @@ $ brew install python pyqt
 $ python3 -m venv .venv
 $ source .venv/bin/activate
 $ pip install -U pip setuptools
-$ pip install PyQt6 numpy cython pillow pyqtgraph fitparse oyaml polyline aiohttp qasync psutil requests
+$ pip install PyQt6 numpy cython pillow pyqtgraph fitparse oyaml polyline aiohttp qasync psutil requests pygeomag
 
 # or Linux (Debian/Ubuntu)
 $ python3 -m venv .venv
 $ source .venv/bin/activate
 $ pip install -U pip setuptools
-$ pip install PyQt6 numpy cython pillow pyqtgraph fitparse oyaml polyline aiohttp qasync psutil requests
+$ pip install PyQt6 numpy cython pillow pyqtgraph fitparse oyaml polyline aiohttp qasync psutil requests pygeomag
 $ sudo apt install sqlite3 libsqlite3-dev
 
 # optional: cloud upload / live track
@@ -109,7 +109,7 @@ $ python -m venv --system-site-packages ~/.venv
 $ source ~/.venv/bin/activate
 $ echo "source ~/.venv/bin/activate" >> ~/.bashrc
 
-$ pip install fitparse oyaml polyline qasync pyqtgraph requests
+$ pip install fitparse oyaml polyline qasync pyqtgraph requests pygeomag
 
 $ git clone https://github.com/hishizuka/pizero_bikecomputer.git
 $ cd pizero_bikecomputer
@@ -757,10 +757,10 @@ interrupted FIFO intervals and attempts recovery before publishing data again.
 *3 Install manually https://github.com/spacecraft-design-lab-2019/CircuitPython_BMX160
 
 
-If you want to get a more accurate direction with the geomagnetic sensor, install a package that corrects the geomagnetic declination.
+Install `pygeomag` for automatic local magnetic declination.
 
 ```
-$ pip install magnetic-field-calculator
+$ pip install pygeomag
 ```
 
 #### Button SHIM
@@ -1700,7 +1700,10 @@ Axis conversion is performed with the following variables.
 
 `mag_axis_swap_xy_status`, `mag_axis_conversion_status` and `mag_axis_conversion_coef` can be set if magnetometer axes are different from accelerometer and gyroscope. For example, [SparkFun 9DoF IMU Breakout - ISM330DHCX, MMC5983MA (Qwiic)](https://www.sparkfun.com/products/19895).
 
-`mag_declination` is automatically set by magnetic-field-calculator package.
+`mag_declination` supplies the initial correction. With `pygeomag`, the first
+valid 3D GPS fix with a date in the WMM2025 period sets the declination
+locally. The application keeps the configured value until it can compute
+the correction.
 
 #### DISPLAY_PARAM section
 

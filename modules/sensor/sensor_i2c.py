@@ -524,8 +524,6 @@ class SensorI2C(SensorIMU, Sensor):
 
     def quit(self):
         self.quit_status = True
-        if self._mag_declination_task is not None:
-            self._mag_declination_task.cancel()
         self.finish_mag_calibration("shutdown")
         gyro_sampler = self.sensor.get("gyro_sampler")
         if gyro_sampler is not None:

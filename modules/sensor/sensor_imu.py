@@ -13,9 +13,13 @@ from typing import Literal
 
 import numpy as np
 
+try:
+    from pygeomag import GeoMag, decimal_year_from_date
+    from pygeomag.wmm.wmm_2025 import WMM_2025
+except ModuleNotFoundError:
+    GeoMag = None
+
 from modules.app_logger import app_logger
-from modules.helper.network.http_client import get_json
-from modules.utils.geo import get_dist_on_earth
 from modules.logger.mag_calibration import MagCalibrationLog
 from modules.sensor.motion_state import MOTION_EVENT_WINDOW_MS, MotionState, MotionWindow
 from modules.utils.sensor_samples import AccelerationSample, MagneticSample, TemperatureSample
@@ -28,9 +32,7 @@ from modules.utils.synchronized_yaw import (
 
 X, Y, Z = 0, 1, 2
 _USE_ACCELERATION_TIMESTAMP = "wall"
-_MAG_DECLINATION_FETCH_TIMEOUT_SEC = 5.0
-_MAG_DECLINATION_CACHE_DISTANCE_CUTOFF_M = 50000.0
-_MAG_DECLINATION_API_URL = "https://geomag.bgs.ac.uk/web_service/GMModels/wmm/2025/"
+_WMM_EPOCH = 2025
 # The calibration log buffers every sample; 5 minutes is about 12 MB at 50 Hz.
 _MAG_CALIBRATION_TIMEOUT_S = 300.0
 G_MOTION_QUEUE_SIZE = 64
@@ -86,7 +88,6 @@ class SensorIMU:
     """Share IMU processing while each transport owns its observations."""
 
     MAG_CALIBRATION_MOTION_INTERVAL_S = 0.1
-    is_mag_declination_modified = False
     imu_db = None
     motion_source = None
     supports_gyro_intervals = False
@@ -152,10 +153,8 @@ class SensorIMU:
         self.values.update(fixed_pitch=0.0, fixed_roll=0.0)
         self.mag_calibration_log = None
         self._mag_calibration_writes = set()
-        self.is_mag_declination_modified = False
-        self._mag_declination_task = None
-        self._mag_declination_fetch_started = False
-        self._mag_declination_cache = self._load_mag_declination_cache()
+        self._mag_declination_pending = True
+        self._geomagnetic_model = None
 
     def restore_motion(self):
         self._restore_mag_calibration()
@@ -514,255 +513,51 @@ class SensorIMU:
         )
 
     @staticmethod
-    def _parse_datetime_value(value):
-        if value is None:
-            return None
-
-        if isinstance(value, datetime):
-            dt = value
-        else:
-            text = str(value).strip()
-            if not text:
+    def _mag_declination_date(value):
+        if not isinstance(value, datetime):
+            if not isinstance(value, str):
                 return None
-            if text.endswith("Z"):
-                text = f"{text[:-1]}+00:00"
             try:
-                dt = datetime.fromisoformat(text)
+                value = datetime.fromisoformat(value.strip().replace("/", "-"))
             except ValueError:
                 return None
+        if value.tzinfo is not None:
+            value = value.astimezone(timezone.utc)
+        return value.date()
 
-        if dt.tzinfo is None:
-            return dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc)
-
-    @staticmethod
-    def _is_valid_number(value):
-        if value is None:
-            return False
-        try:
-            return bool(np.isfinite(value))
-        except TypeError:
-            return False
-
-    def _load_mag_declination_cache(self):
-        state = self.config.state
-        if state is None:
-            return None
-
-        declination = state.get_value("mag_declination_deg", None)
-        updated_at = self._parse_datetime_value(
-            state.get_value("mag_declination_updated_at", None)
-        )
-        lat = state.get_value("mag_declination_lat", None)
-        lon = state.get_value("mag_declination_lon", None)
-
-        if (
-            not self._is_valid_number(declination)
-            or updated_at is None
-            or not self._is_valid_number(lat)
-            or not self._is_valid_number(lon)
-        ):
-            return None
-
-        return {
-            "deg": float(declination),
-            "updated_at": updated_at,
-            "lat": float(lat),
-            "lon": float(lon),
-        }
-
-    def _store_mag_declination_cache(self, declination, lat, lon, gps_time):
-        state = self.config.state
-        if state is None:
+    def _update_mag_declination(self):
+        if not self._mag_declination_pending:
             return
-
-        updated_at = gps_time.astimezone(timezone.utc).isoformat()
-        state.set_value("mag_declination_deg", float(declination))
-        state.set_value("mag_declination_updated_at", updated_at)
-        state.set_value("mag_declination_lat", float(lat))
-        state.set_value("mag_declination_lon", float(lon), force_apply=True)
-        self._mag_declination_cache = {
-            "deg": float(declination),
-            "updated_at": self._parse_datetime_value(updated_at),
-            "lat": float(lat),
-            "lon": float(lon),
-        }
-
-    def _is_mag_declination_position_valid(
-        self, gps_sensor, lat, lon, mode, status, dop, satellites
-    ):
-        if (
-            not self._is_valid_number(lat)
-            or not self._is_valid_number(lon)
-            or abs(float(lat)) > 90
-            or abs(float(lon)) > 180
-        ):
-            return False
-
-        try:
-            mode_value = int(mode)
-        except (TypeError, ValueError):
-            return False
-        if mode_value < 3:
-            return False
-
-        if len(dop) != 3:
-            return False
-        for value, value_cutoff in zip(dop, gps_sensor.valid_cutoff_dof):
-            if not self._is_valid_number(value) or float(value) >= value_cutoff:
-                return False
-
-        try:
-            used_sats = int(satellites[0])
-        except (TypeError, ValueError):
-            return False
-
-        if not gps_sensor.check_3DGPS_FIX_status(status) and used_sats <= 3:
-            return False
-
-        return True
-
-    def _get_mag_declination_context(self):
         logger = self.config.logger
         sensor_core = logger.sensor if logger is not None else None
         if sensor_core is None:
-            return None
+            return
+        gps = sensor_core.values["GPS"]
+        mode = gps["mode"]
+        if gps["position_basic_valid"] is not True or mode is None or not mode >= 3:
+            return
+        day = self._mag_declination_date(gps["time"])
+        if day is None or not _WMM_EPOCH <= day.year < _WMM_EPOCH + 5:
+            return
 
-        gps_sensor = sensor_core.sensor_gps
-        gps_values = sensor_core.values["GPS"]
+        self._mag_declination_pending = False
+        if GeoMag is None:
+            app_logger.warning("Install pygeomag for automatic magnetic declination")
+            return
 
-        lat = gps_values["lat"]
-        lon = gps_values["lon"]
-        dop = (
-            gps_values["pdop"],
-            gps_values["hdop"],
-            gps_values["vdop"],
-        )
-        satellites = (
-            gps_values["used_sats"],
-            gps_values["total_sats"],
-        )
-        if not self._is_mag_declination_position_valid(
-            gps_sensor,
-            lat,
-            lon,
-            gps_values["mode"],
-            gps_values["status"],
-            dop,
-            satellites,
-        ):
-            return None
-
-        gps_time = self._parse_datetime_value(gps_values["time"])
-        if gps_time is None or gps_time.year < 2000:
-            return None
-
-        return {
-            "lat": float(lat),
-            "lon": float(lon),
-            "gps_time": gps_time,
+        model = GeoMag(coefficients_data=WMM_2025)
+        field = model.calculate(gps["lat"], gps["lon"], 0.0, decimal_year_from_date(day))
+        self.config.G_IMU_MAG_DECLINATION = field.d
+        self._geomagnetic_model = {
+            "source": model.model,
+            "model_date": day.isoformat(),
+            "declination_deg": field.d,
+            "inclination_deg": field.i,
+            "total_intensity_ut": field.f / 1000,
+            "vertical_intensity_ut": field.z / 1000,
+            "horizontal_intensity_ut": field.h / 1000,
         }
-
-    def _is_mag_declination_cache_hit(self, cache, lat, lon, gps_time):
-        if cache is None:
-            return False
-
-        if gps_time.strftime("%Y-%m") != cache["updated_at"].strftime("%Y-%m"):
-            return False
-
-        distance = get_dist_on_earth(cache["lon"], cache["lat"], lon, lat)
-        return distance <= _MAG_DECLINATION_CACHE_DISTANCE_CUTOFF_M
-
-    def _apply_mag_declination(self, declination):
-        self.config.G_IMU_MAG_DECLINATION = float(declination)
-        self.is_mag_declination_modified = True
-
-    def _schedule_mag_declination_update(self):
-        if self.is_mag_declination_modified:
-            return
-
-        context = self._get_mag_declination_context()
-        if context is None:
-            return
-
-        cache = self._mag_declination_cache
-        if self._is_mag_declination_cache_hit(
-            cache, context["lat"], context["lon"], context["gps_time"]
-        ):
-            self._apply_mag_declination(cache["deg"])
-            app_logger.info("mag declination cache hit: %.3f deg", cache["deg"])
-            return
-
-        if self._mag_declination_fetch_started:
-            return
-
-        self._mag_declination_fetch_started = True
-        app_logger.info("mag declination cache miss")
-        self._mag_declination_task = asyncio.create_task(
-            self._update_mag_declination_async(
-                context["lat"], context["lon"], context["gps_time"]
-            )
-        )
-
-    async def _fetch_mag_declination_from_bgs(self, lat, lon, gps_time):
-        response = await get_json(
-            _MAG_DECLINATION_API_URL,
-            params={
-                "latitude": f"{lat:.8f}",
-                "longitude": f"{lon:.8f}",
-                "altitude": "0",
-                "date": gps_time.date().isoformat(),
-                "format": "json",
-            },
-            timeout=_MAG_DECLINATION_FETCH_TIMEOUT_SEC,
-        )
-        if response is None:
-            raise RuntimeError("failed to fetch magnetic declination")
-
-        try:
-            return float(
-                response["geomagnetic-field-model-result"]["field-value"][
-                    "declination"
-                ]["value"]
-            )
-        except (KeyError, TypeError, ValueError) as exc:
-            raise RuntimeError("invalid magnetic declination response") from exc
-
-    async def _update_mag_declination_async(self, lat, lon, gps_time):
-        cache = self._mag_declination_cache
-        app_logger.info("mag declination fetch started")
-
-        try:
-            async with self.config.network.bt_tethering_session(
-                self._update_mag_declination_async.__name__
-            ) as connected:
-                if not connected:
-                    raise RuntimeError("network unavailable")
-                declination = await self._fetch_mag_declination_from_bgs(
-                    lat,
-                    lon,
-                    gps_time,
-                )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            if cache is not None:
-                self._apply_mag_declination(cache["deg"])
-                app_logger.warning(
-                    "mag declination fetch timed out/failed; using stale cache: %s",
-                    exc,
-                )
-            else:
-                self.is_mag_declination_modified = True
-                app_logger.warning(
-                    "mag declination fetch timed out/failed: %s",
-                    exc,
-                )
-            return
-
-        self._apply_mag_declination(declination)
-        self._store_mag_declination_cache(declination, lat, lon, gps_time)
-        app_logger.info("mag declination fetch succeeded: %.3f deg", declination)
+        app_logger.info("mag declination (%s): %.3f deg", model.model, field.d)
 
     async def close_bhi3(self):
         if self.available_sensors["MOTION"].get("BHI3_S"):
@@ -800,6 +595,8 @@ class SensorIMU:
                 "signs": np.asarray(signs["COEF"]).tolist(),
                 "matrix": matrix.tolist(),
             }
+        if self._geomagnetic_model is not None:
+            metadata["geomagnetic_model"] = self._geomagnetic_model
         return metadata
 
     @staticmethod
@@ -1203,7 +1000,7 @@ class SensorIMU:
         raw = self.change_axis(vector, is_mag=True)
         self.values["mag_raw"] = raw
         if not self.do_mag_calibration:
-            self._schedule_mag_declination_update()
+            self._update_mag_declination()
 
         basis = self.magnetic_heading_calibration_epoch
         if (capture := self.mag_calibration_log) is not None:
@@ -1279,7 +1076,7 @@ class SensorIMU:
             and np.all(np.isfinite(quaternion))
             and np.any(quaternion)
         ):
-            self._schedule_mag_declination_update()
+            self._update_mag_declination()
             self._quaternion_observation = quaternion, datetime.now()
 
     def magnetic_heading_without_gyro(self, now, max_age):
