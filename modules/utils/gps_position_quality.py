@@ -84,7 +84,8 @@ class GPSPositionQuality:
         dt_s,
     ):
         if not self._is_wheel_source(distance_source):
-            self._clear_window()
+            # A wheel-specific rejection cannot remain latched without its input.
+            self.reset()
             return False
         if self._wheel_source not in (DistanceSource.NONE, distance_source):
             self._clear_window()

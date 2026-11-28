@@ -27,6 +27,7 @@ from modules.utils.wind import (
     get_wind_impact,
 )
 from .sensor.gps import get_sensor_gps_class
+from .sensor.ride_inputs import RideSensorInputs
 from .utils.gps_position_quality import (
     DistanceSource,
     GPSPositionQuality,
@@ -120,13 +121,6 @@ class SensorCore:
     average_secs = [3, 30, 60]
     average_values = {"heart_rate": {}, "power": {}}
     process = None
-    time_threshold = {
-        "HR": 15,
-        "SPD": 5,
-        "CDC": 3,
-        "PWR": 3,
-        "TEMP": 45,
-    }  # valid period of sensor [sec]
     grade_range = 9
     grade_window_size = 5
     brakelight_spd = []
@@ -256,6 +250,9 @@ class SensorCore:
 
         with timers[1]:
             self.sensor_ble = SensorBLE(config, self.values["BLE"])
+        self.ride_inputs = RideSensorInputs(
+            config, self.values, self.sensor_ant, self.sensor_ble
+        )
 
         with timers[2]:
             if bridge:
@@ -303,22 +300,10 @@ class SensorCore:
         return float(func(values, *args))
 
     @staticmethod
-    def _elapsed_since_timestamp(now_time, sensor_values, timestamp_key="timestamp"):
-        timestamp = sensor_values.get(timestamp_key)
-        if timestamp is None:
-            return None
-        return (now_time - timestamp).total_seconds()
-
-    def _update_delta_from_pages(self, now_time, source_values, pages, delta_target):
-        for page in pages:
-            elapsed = self._elapsed_since_timestamp(now_time, source_values[page])
-            if elapsed is None:
-                continue
-            if isinstance(delta_target, dict):
-                delta_target[page] = elapsed
-            else:
-                delta_target = elapsed
-        return delta_target
+    def _counter_increment(totals, source, value):
+        previous = totals[source]
+        totals[source] = value
+        return value - previous if previous < value else 0
 
     def _init_perf_sensor_metrics(self):
         self._perf_sensor_calls = 0
@@ -812,16 +797,17 @@ class SensorCore:
         return self._update_zero_window_brake_hint(self.brakelight_power, power)
 
     async def integrate(self):
-        pre_dst = {"ANT+": 0, "BLE": 0, "GPS": 0}
+        wheel_sources = (DistanceSource.ANT, DistanceSource.BLE)
+        pre_dst = dict.fromkeys((*wheel_sources, DistanceSource.GPS), 0)
         pre_ttlwork = {"ANT+": 0, "BLE": 0}
-        pre_alt = {"ANT+": np.nan, "BLE": np.nan, "GPS": np.nan}
-        pre_alt_spd = {"ANT+": np.nan, "BLE": np.nan}
+        pre_alt = np.nan
+        pre_alt_spd = dict.fromkeys(wheel_sources, np.nan)
         pre_grade = pre_grade_spd = pre_glide = self.config.G_SENSOR_NULLVALUE
         diff_sum = {"alt_diff": 0, "dst_diff": 0, "alt_diff_spd": 0, "dst_diff_spd": 0}
 
-        # for w_prime_balance
-        # alias for self.values
-        v = {"GPS": self.values["GPS"], "I2C": self.values["I2C"]}
+        gps = self.values["GPS"]
+        i2c = self.values["I2C"]
+        inputs = self.ride_inputs
         integrated = self.values["integrated"]
         # loop control
         self.wait_time = self.config.G_SENSOR_INTERVAL
@@ -839,16 +825,12 @@ class SensorCore:
             time_profile = [
                 start_time,
             ]
-            hr = spd = cdc = pwr = temperature = self.config.G_SENSOR_NULLVALUE
             grade = grade_spd = glide = self.config.G_SENSOR_NULLVALUE
             wind_force_delta = np.nan
             air_density = np.nan
             ttlwork_diff = 0
-            dst_diff = {"ANT+": 0, "BLE": 0, "GPS": 0, "USE": 0}
-            alt_diff = {"ANT+": 0, "BLE": 0, "GPS": 0, "USE": 0}
-            dst_diff_spd = {"ANT+": 0, "BLE": 0}
-            alt_diff_spd = {"ANT+": 0, "BLE": 0}
-            grade_use = {"SENSOR": False, "GPS": False}
+            dst_diff = dict.fromkeys(pre_dst, 0)
+            alt_step = alt_step_spd = 0
             time_profile.append(datetime.now())
             # self.sensor_i2c.update()
             # self.sensor_gps.update()
@@ -860,320 +842,84 @@ class SensorCore:
             self.sensor_ble.update()
             ble_update_elapsed_ms = (time.perf_counter() - ble_update_start) * 1000.0
             calc_start_perf = time.perf_counter()
-            ant_use = {
-                key: self.sensor_ant.is_sensor_available(key)
-                for key in ["HR", "SPD", "CDC", "PWR", "TEMP", "LGT"]
-            }
-            ble_hr_configured = self.sensor_ble.is_sensor_available("HR")
-            ble_spd_configured = self.sensor_ble.is_sensor_available("SPD")
-            ble_cdc_configured = self.sensor_ble.is_sensor_available("CDC")
-            ble_pwr_configured = self.sensor_ble.is_sensor_available("PWR")
-            power_sensor_configured = ant_use["PWR"] or ble_pwr_configured
-            power_sensor_live = False
-
             now_time = datetime.now()
             self._snapshot_heading_inputs()
             time_profile.append(now_time)
 
-            ant_id_type = {
-                role: self.config.get_ant_id_type(role)
-                for role in ("HR", "SPD", "CDC", "PWR", "TEMP")
-            }
-            ant_type = {
-                role: self.config.G_SENSORS[role]["TYPE"] for role in ("SPD", "CDC")
-            }
-            delta = {
-                "PWR": {0x10: float("inf"), 0x11: float("inf"), 0x12: float("inf")},
-                "CDC-PWR": {0x12: float("inf"), 0x10: float("inf")},
-            }
-            for key in ["HR", "SPD", "CDC", "TEMP"]:
-                delta[key] = float("inf")
-            # need for ANT+ ID update
-            for key in ["HR", "SPD", "CDC", "PWR", "TEMP"]:
-                if ant_use[key] and ant_id_type[key] in self.values["ANT+"]:
-                    v[key] = self.values["ANT+"][ant_id_type[key]]
+            hr = inputs.heart_rate(now_time)
+            cdc = inputs.cadence(now_time)
+            power_input = inputs.power(now_time)
+            pwr = power_input.value
+            if power_input.work is not None:
+                ttlwork_diff = self._counter_increment(
+                    pre_ttlwork, power_input.protocol, power_input.work
+                )
 
-            # make intervals from timestamp
-            for key in ["HR", "SPD", "CDC", "TEMP"]:
-                if not ant_use[key]:
-                    continue
-                elapsed = self._elapsed_since_timestamp(now_time, v[key])
-                if elapsed is not None:
-                    delta[key] = elapsed
-
-            # override/page-based deltas from power profile pages
-            page_delta_specs = (
-                (
-                    "CDC",
-                    "CDC-PWR",
-                    [0x12, 0x10],
-                    ant_use["CDC"] and ant_type["CDC"] == 0x0B,
-                ),
-                (
-                    "SPD",
-                    "SPD",
-                    [0x11],
-                    ant_use["SPD"] and ant_type["SPD"] == 0x0B,
-                ),
-                (
-                    "PWR",
-                    "PWR",
-                    [0x12, 0x11, 0x10],
-                    ant_use["PWR"],
-                ),
+            wheel = inputs.wheel(now_time)
+            spd, _ = inputs.speed(now_time, wheel, gps, i2c["m_stat"])
+            wheel_distance_source = (
+                DistanceSource.NONE if wheel is None else wheel.distance_source
             )
-            for sensor_key, delta_key, pages, enabled in page_delta_specs:
-                if not enabled:
-                    continue
-                if sensor_key not in v:
-                    continue
-                delta[delta_key] = self._update_delta_from_pages(
-                    now_time,
-                    v[sensor_key],
-                    pages,
-                    delta[delta_key],
+            if wheel_distance_source:
+                dst_diff[wheel_distance_source] = self._counter_increment(
+                    pre_dst, wheel_distance_source, wheel.data["distance"]
                 )
-            elapsed = self._elapsed_since_timestamp(now_time, v["GPS"])
-            if elapsed is not None:
-                delta["GPS"] = elapsed
-
-            # Heart rate: ANT+ or BLE HRS
-            if ant_use["HR"]:
-                if delta["HR"] < self.time_threshold["HR"]:
-                    hr = v["HR"]["heart_rate"]
-            elif ble_hr_configured:
-                ble_hr_data = self.values["BLE"]["HR"]
-                if self.sensor_ble.is_sensor_connected("HR") and not np.isnan(
-                    ble_hr_data["heart_rate"]
-                ):
-                    hr = ble_hr_data["heart_rate"]
-
-            # Cadence: ANT+ or BLE CSCS
-            if ant_use["CDC"]:
-                cdc = 0
-                # get from cadence or speed&cadence sensor
-                if ant_type["CDC"] in [0x79, 0x7A]:
-                    if delta["CDC"] < self.time_threshold["CDC"]:
-                        cdc = v["CDC"]["cadence"]
-                # get from powermeter
-                elif ant_type["CDC"] == 0x0B:
-                    if all(
-                        np.isnan(v["CDC"][page]["cadence"]) for page in (0x12, 0x10)
-                    ):
-                        cdc = self.config.G_SENSOR_NULLVALUE
-                    for page in [0x12, 0x10]:
-                        if not "timestamp" in v["CDC"][page]:
-                            continue
-                        if delta["CDC-PWR"][page] < self.time_threshold["CDC"]:
-                            cdc = v["CDC"][page]["cadence"]
-                            break
-            elif ble_cdc_configured:
-                ble_cdc_data = self.values["BLE"]["CDC"]
-                if self.sensor_ble.is_sensor_connected("CDC") and not np.isnan(
-                    ble_cdc_data["cadence"]
-                ):
-                    cdc = ble_cdc_data["cadence"]
-
-            # Power : ANT+(assumed crank type > wheel type)
-            if ant_use["PWR"]:
-                pwr = (
-                    self.config.G_SENSOR_NULLVALUE
-                    if all(
-                        np.isnan(v["PWR"][page]["power"]) for page in (0x12, 0x11, 0x10)
-                    )
-                    else 0
-                )
-                # page18 > 17 > 16, 16simple is not used
-                for page in [0x12, 0x11, 0x10]:
-                    if delta["PWR"][page] < self.time_threshold["PWR"]:
-                        pwr = v["PWR"][page]["power"]
-                        power_sensor_live = True
-                        break
-            elif ble_pwr_configured:
-                ble_pwr_data = self.values["BLE"]["PWR"]
-                if self.sensor_ble.is_sensor_connected("PWR") and not np.isnan(
-                    ble_pwr_data["power"]
-                ):
-                    pwr = ble_pwr_data["power"]
-                    power_sensor_live = True
-
-            # Speed: ANT+ or BLE CSCS > GPS
-            heading_wheel_speed = np.nan
-            heading_wheel_available = False
-            ant_spd_packet_received_recently = False
-            ble_spd_live = False
-            if ant_use["SPD"]:
-                spd_data = v["SPD"]
-                if ant_type["SPD"] == 0x0B:
-                    spd_data = v["SPD"][0x11]
-                ant_spd_packet_received_recently = (
-                    spd_data["on_data_timestamp"] is not None
-                    and (now_time - spd_data["on_data_timestamp"]).total_seconds()
-                    < self.time_threshold["SPD"]
+            if "timestamp" in gps:
+                dst_diff[DistanceSource.GPS] = self._counter_increment(
+                    pre_dst, DistanceSource.GPS, gps["distance"]
                 )
 
-                spd = 0
-                if delta["SPD"] < self.time_threshold["SPD"]:
-                    spd = spd_data["speed"]
-                # Keep zero speed while ANT+ speed packets continue during a wheel stop.
-                elif ant_spd_packet_received_recently:
-                    pass
-                # Complement from GPS speed when I2C acc sensor is available (using moving status).
-                elif v["I2C"]["m_stat"] == 1 and v["GPS"]["speed"] > 0:
-                    spd = v["GPS"]["speed"]
-                if ant_spd_packet_received_recently:
-                    heading_wheel_available = (
-                        spd_data["on_data_timestamp"] <= now_time
-                    )
-                    heading_wheel_speed = (
-                        spd_data["speed"]
-                        if delta["SPD"] < self.time_threshold["SPD"] else 0.0
-                    )
-            elif ble_spd_configured:
-                ble_spd_data = self.values["BLE"]["SPD"]
-                ble_spd_live = self.sensor_ble.is_sensor_connected(
-                    "SPD"
-                ) and not np.isnan(ble_spd_data["speed"])
-                if ble_spd_live:
-                    spd = ble_spd_data["speed"]
-                    received_at = ble_spd_data["received_at"]
-                    heading_wheel_available = (
-                        received_at is not None
-                        and 0 <= time.monotonic() - received_at
-                        < self.time_threshold["SPD"]
-                    )
-                    heading_wheel_speed = ble_spd_data["speed"]
-                elif not np.isnan(v["GPS"]["speed"]):
-                    spd = v["GPS"]["speed"]
-            elif not np.isnan(v["GPS"]["speed"]):
-                spd = v["GPS"]["speed"]
-
-            wheel_distance_source = None
-            distance_source = DistanceSource.NONE
-
-            # Distance: ANT+ or BLE CSCS > GPS
-            if ant_use["SPD"]:
-                # normal speed meter
-                if ant_type["SPD"] in [0x79, 0x7B]:
-                    if pre_dst["ANT+"] < v["SPD"]["distance"]:
-                        dst_diff["ANT+"] = v["SPD"]["distance"] - pre_dst["ANT+"]
-                    pre_dst["ANT+"] = v["SPD"]["distance"]
-                elif ant_type["SPD"] == 0x0B:
-                    if pre_dst["ANT+"] < v["SPD"][0x11]["distance"]:
-                        dst_diff["ANT+"] = v["SPD"][0x11]["distance"] - pre_dst["ANT+"]
-                    pre_dst["ANT+"] = v["SPD"][0x11]["distance"]
-                wheel_distance_source = "ANT+"
-            elif ble_spd_live:
-                ble_distance = self.values["BLE"]["SPD"]["distance"]
-                if pre_dst["BLE"] < ble_distance:
-                    dst_diff["BLE"] = ble_distance - pre_dst["BLE"]
-                pre_dst["BLE"] = ble_distance
-                wheel_distance_source = "BLE"
-
-            if wheel_distance_source is not None:
-                dst_diff["USE"] = dst_diff[wheel_distance_source]
-                grade_use["SENSOR"] = True
-                distance_source = (
-                    DistanceSource.ANT
-                    if wheel_distance_source == "ANT+"
-                    else DistanceSource.BLE
+            distance_source = wheel_distance_source
+            if dst_diff[DistanceSource.GPS] > 0 and (
+                not wheel_distance_source
+                or (
+                    wheel_distance_source == DistanceSource.ANT
+                    and not wheel.packet_recent
+                    and dst_diff[DistanceSource.ANT] == 0
                 )
-            if "timestamp" in v["GPS"]:
-                if pre_dst["GPS"] < v["GPS"]["distance"]:
-                    dst_diff["GPS"] = v["GPS"]["distance"] - pre_dst["GPS"]
-                pre_dst["GPS"] = v["GPS"]["distance"]
-                if wheel_distance_source is None and dst_diff["GPS"] > 0:
-                    dst_diff["USE"] = dst_diff["GPS"]
-                    grade_use["GPS"] = True
-                    distance_source = DistanceSource.GPS
-                # Fall back to GPS distance when ANT+ speed packets are unavailable.
-                elif ant_use["SPD"]:
-                    if (
-                        not ant_spd_packet_received_recently
-                        and dst_diff["ANT+"] == 0
-                        and dst_diff["GPS"] > 0
-                    ):
-                        dst_diff["USE"] = dst_diff["GPS"]
-                        grade_use["SENSOR"] = False
-                        grade_use["GPS"] = True
-                        distance_source = DistanceSource.GPS
-
-            wheel_step_m = (
-                dst_diff[wheel_distance_source]
-                if distance_source in (DistanceSource.ANT, DistanceSource.BLE)
-                else np.nan
-            )
+            ):
+                distance_source = DistanceSource.GPS
+            distance_step = dst_diff[distance_source] if distance_source else 0
+            wheel_step_m = distance_step if distance_source in wheel_sources else np.nan
             self._update_gps_position_quality(
-                dst_diff["GPS"],
-                wheel_step_m,
-                distance_source,
+                dst_diff[DistanceSource.GPS], wheel_step_m, distance_source
+            )
+            heading_wheel_available = (
+                wheel is not None and 0 <= wheel.packet_age and wheel.packet_recent
             )
             self._update_heading(
-                now_time, wheel_speed=heading_wheel_speed,
+                now_time,
+                wheel_speed=(
+                    wheel.data["speed"] if wheel.use_measured_speed else 0.0
+                ) if heading_wheel_available else np.nan,
                 wheel_available=heading_wheel_available,
             )
+            temperature = inputs.temperature(now_time, i2c)
 
-            # Total work: ANT+ or BLE
-            if ant_use["PWR"]:
-                # both type are not exist in same ID(0x12:crank, 0x11:wheel)
-                # if 0x12 or 0x11 exists, never take 0x10
-                for page in [0x12, 0x11, 0x10]:
-                    if "timestamp" in v["PWR"][page]:
-                        if pre_ttlwork["ANT+"] < v["PWR"][page]["accumulated_power"]:
-                            ttlwork_diff = (
-                                v["PWR"][page]["accumulated_power"]
-                                - pre_ttlwork["ANT+"]
-                            )
-                        pre_ttlwork["ANT+"] = v["PWR"][page]["accumulated_power"]
-                        # never take other powermeter
-                        break
-            elif ble_pwr_configured:
-                accumulated_power = self.values["BLE"]["PWR"]["accumulated_power"]
-                if accumulated_power < pre_ttlwork["BLE"]:
-                    pre_ttlwork["BLE"] = accumulated_power
-                elif pre_ttlwork["BLE"] < accumulated_power:
-                    ttlwork_diff = accumulated_power - pre_ttlwork["BLE"]
-                    pre_ttlwork["BLE"] = accumulated_power
-
-            # Temperature : ANT+
-            if ant_use["TEMP"]:
-                if delta["TEMP"] < self.time_threshold["TEMP"]:
-                    temperature = v["TEMP"]["temperature"]
-            elif not np.isnan(v["I2C"]["temperature"]):
-                temperature = v["I2C"]["temperature"]
-
-            # altitude
-            if not np.isnan(v["I2C"]["pre_altitude"]):
-                alt = v["I2C"]["altitude"]
-                # for grade (distance base)
-                for key in ["ANT+", "BLE", "GPS"]:
-                    if dst_diff[key] > 0:
-                        alt_diff[key] = alt - pre_alt[key]
-                    pre_alt[key] = alt
-                if wheel_distance_source is not None:
-                    alt_diff["USE"] = alt_diff[wheel_distance_source]
-                elif dst_diff["GPS"] > 0:
-                    alt_diff["USE"] = alt_diff["GPS"]
-                # for grade (speed base)
-                if wheel_distance_source is not None:
+            if not np.isnan(i2c["pre_altitude"]):
+                alt = i2c["altitude"]
+                # Use the wheel altitude step for grade while a wheel source is present.
+                altitude_source = wheel_distance_source or DistanceSource.GPS
+                if dst_diff[altitude_source] > 0:
+                    alt_step = alt - pre_alt
+                pre_alt = alt
+                if wheel_distance_source:
                     if dst_diff[wheel_distance_source] > 0:
-                        alt_diff_spd[wheel_distance_source] = (
-                            alt - pre_alt_spd[wheel_distance_source]
-                        )
+                        alt_step_spd = alt - pre_alt_spd[wheel_distance_source]
                     pre_alt_spd[wheel_distance_source] = alt
 
             # dem_altitude
             if self.config.G_USE_DEM_TILE:
                 api_alt_start = time.perf_counter()
                 integrated["dem_altitude"] = await self.config.api.get_altitude(
-                    [v["GPS"]["lon"], v["GPS"]["lat"]]
+                    [gps["lon"], gps["lat"]]
                 )
                 api_alt_elapsed_ms = (time.perf_counter() - api_alt_start) * 1000.0
 
             # wind
             if self.config.G_USE_WIND_DATA_SOURCE:
                 api_wind_start = time.perf_counter()
-                wind_pos = [v["GPS"]["lon"], v["GPS"]["lat"]]
+                wind_pos = [gps["lon"], gps["lat"]]
                 if self.config.G_WIND_DATA_SOURCE.startswith("jpn_scw"):
                     wind = await self.config.api.get_wind(wind_pos)
                 else:
@@ -1193,39 +939,26 @@ class SensorCore:
                     spd,
                     integrated["wind_speed"],
                     integrated["wind_direction"],
-                    v["GPS"]["heading_gps_deg"],
+                    gps["heading_gps_deg"],
                     temperature,
-                    v["I2C"]["pressure"],
+                    i2c["pressure"],
                     self.config.G_POWER_CDA,
                     self.config.G_POWER_TOTAL_WEIGHT,
                 )
                 api_wind_elapsed_ms = (time.perf_counter() - api_wind_start) * 1000.0
 
             # grade (distance base)
-            if dst_diff["USE"] > 0:
-                diff_sources = {
-                    "alt_diff": alt_diff,
-                    "dst_diff": dst_diff,
-                }
-                for key in ["alt_diff", "dst_diff"]:
-                    self._shift_window_and_append(
-                        integrated[key], diff_sources[key]["USE"]
-                    )
-                    # diff_sum[key] = np.mean(self.values['integrated'][key][-self.grade_window_size:])
-                    diff_sum[key] = np.nansum(
-                        integrated[key][-self.grade_window_size :]
-                    )
+            if distance_step > 0:
+                for key, step in (("alt_diff", alt_step), ("dst_diff", distance_step)):
+                    self._shift_window_and_append(integrated[key], step)
+                    diff_sum[key] = np.nansum(integrated[key][-self.grade_window_size :])
                 # set grade
                 gl = self.config.G_SENSOR_NULLVALUE
                 gr = self.config.G_SENSOR_NULLVALUE
-                x = self.config.G_SENSOR_NULLVALUE
+                x = diff_sum["dst_diff"]
                 y = diff_sum["alt_diff"]
-                if grade_use["SENSOR"]:
-                    x = math.sqrt(
-                        abs(diff_sum["dst_diff"] ** 2 - diff_sum["alt_diff"] ** 2)
-                    )
-                elif grade_use["GPS"]:
-                    x = diff_sum["dst_diff"]
+                if distance_source in wheel_sources:
+                    x = math.sqrt(abs(x**2 - y**2))
                 if x > 0:
                     # gr = int(round(100 * y / x))
                     gr = self.conv_grade(100 * y / x)
@@ -1234,24 +967,18 @@ class SensorCore:
                 grade = pre_grade = gr
                 glide = pre_glide = gl
             # for sometimes ANT+ distance is 0 although status is running
-            elif dst_diff["USE"] == 0 and self.config.G_STOPWATCH_STATUS == "START":
+            elif distance_step == 0 and self.config.G_STOPWATCH_STATUS == "START":
                 grade = pre_grade
                 glide = pre_glide
 
             # grade (speed base)
-            if wheel_distance_source is not None:
-                dst_diff_spd[wheel_distance_source] = spd * self.actual_loop_interval
-                diff_sources_spd = {
-                    "alt_diff_spd": alt_diff_spd,
-                    "dst_diff_spd": dst_diff_spd,
-                }
-                for key in ["alt_diff_spd", "dst_diff_spd"]:
-                    self._shift_window_and_append(
-                        integrated[key],
-                        diff_sources_spd[key][wheel_distance_source],
-                    )
+            if wheel_distance_source:
+                for key, step in (
+                    ("alt_diff_spd", alt_step_spd),
+                    ("dst_diff_spd", spd * self.actual_loop_interval),
+                ):
+                    self._shift_window_and_append(integrated[key], step)
                     diff_sum[key] = np.mean(integrated[key][-self.grade_window_size :])
-                    # diff_sum[key] = np.nansum(self.values['integrated'][key][-self.grade_window_size:])
                 # set grade
                 x = diff_sum["dst_diff_spd"] ** 2 - diff_sum["alt_diff_spd"] ** 2
                 y = diff_sum["alt_diff_spd"]
@@ -1261,10 +988,7 @@ class SensorCore:
                     gr = self.conv_grade(100 * y / x)
                 grade_spd = pre_grade_spd = gr
             # for sometimes speed sensor value is missing in running
-            elif (
-                all(value == 0 for value in dst_diff_spd.values())
-                and self.config.G_STOPWATCH_STATUS == "START"
-            ):
+            elif self.config.G_STOPWATCH_STATUS == "START":
                 grade_spd = pre_grade_spd
 
             model_grade = grade_spd if not np.isnan(grade_spd) else grade
@@ -1281,21 +1005,21 @@ class SensorCore:
             )
             integrated["speed_impact"] = speed_impact.delta
             wind_cost = get_wind_cost(
-                pwr if power_sensor_live else np.nan,
+                pwr if power_input.live else np.nan,
                 spd,
                 speed_impact.still_air_speed,
                 self.config.G_POWER_TOTAL_WEIGHT,
             )
             integrated["wind_cost_power"] = wind_cost.power
             integrated["wind_cost_grade"] = wind_cost.grade
-            integrated["wind_cost_available"] = power_sensor_configured
+            integrated["wind_cost_available"] = power_input.protocol is not None
 
             if (
                 self.config.G_STOPWATCH_STATUS == "START"
-                and dst_diff["USE"] > 0
+                and distance_step > 0
                 and not np.isnan(wind_force_delta)
             ):
-                distance = dst_diff["USE"]
+                distance = distance_step
                 integrated["wind_work"] += wind_force_delta * distance
                 integrated["wind_elevation"] = get_wind_elevation(
                     integrated["wind_work"], self.config.G_POWER_TOTAL_WEIGHT
@@ -1323,7 +1047,7 @@ class SensorCore:
             integrated["speed"] = spd
             integrated["cadence"] = cdc
             integrated["power"] = pwr
-            integrated["distance"] += dst_diff["USE"]
+            integrated["distance"] += distance_step
             integrated["accumulated_power"] += ttlwork_diff
             integrated["grade"] = grade
             integrated["grade_spd"] = grade_spd
@@ -1331,21 +1055,21 @@ class SensorCore:
             integrated["temperature"] = temperature
 
             # Update normalized power, W' balance, TSS and power averages.
-            if power_sensor_configured:
+            if power_input.protocol is not None:
                 self._update_power_metrics(pwr)
 
             graph_values = {
                 "hr_graph": hr,
                 "power_graph": pwr,
                 "w_bal_graph": integrated["w_prime_balance_normalized"],
-                "altitude_gps_graph": v["GPS"]["alt"],
-                "altitude_graph": v["I2C"]["altitude"],
+                "altitude_gps_graph": gps["alt"],
+                "altitude_graph": i2c["altitude"],
             }
             for key, value in graph_values.items():
                 self._shift_window_and_append(integrated[key], value)
 
             # average power, heart_rate
-            if (ant_use["HR"] or ble_hr_configured) and not np.isnan(hr):
+            if not np.isnan(hr):
                 self.get_ave_values("heart_rate", hr)
 
             time_profile.append(datetime.now())
@@ -1363,16 +1087,15 @@ class SensorCore:
 
                     # use moving status of accelerometer because of excluding erroneous speed values when stopping
                     flag_moving = False
-                    if v["I2C"]["m_stat"] == 1:
+                    if i2c["m_stat"] == 1:
                         flag_moving = True
 
                     # flag_moving is not considered (set True) as follows,
                     # accelerometer is not available (nan)
                     # ANT+ speed sensor is available
                     if (
-                        np.isnan(v["I2C"]["m_stat"])
-                        or ant_use["SPD"]
-                        or ble_spd_live
+                        np.isnan(i2c["m_stat"])
+                        or wheel_distance_source in wheel_sources
                         or self.config.G_DUMMY_OUTPUT
                     ):
                         flag_moving = True
@@ -1396,9 +1119,9 @@ class SensorCore:
                     # stop recording if speed is broken
                     if (
                         (
-                            ant_use["SPD"]
-                            or ble_spd_configured
-                            or "timestamp" in v["GPS"]
+                            wheel is not None
+                            or self.sensor_ble.is_sensor_available("SPD")
+                            or "timestamp" in gps
                         )
                         and self.config.G_STOPWATCH_STATUS == "START"
                         and self.config.logger is not None
@@ -1407,9 +1130,9 @@ class SensorCore:
 
             # Ambient light is shared by independent display and ANT+ light controls.
             is_dark = False
-            if not np.isnan(v["I2C"]["light"]):
+            if not np.isnan(i2c["light"]):
                 self._shift_window_and_append(
-                    self.auto_backlight_brightness, v["I2C"]["light"]
+                    self.auto_backlight_brightness, i2c["light"]
                 )
                 brightness = int(np.mean(self.auto_backlight_brightness))
                 is_dark = brightness <= self.config.G_AUTO_BACKLIGHT_CUTOFF
