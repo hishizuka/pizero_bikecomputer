@@ -15,6 +15,7 @@ from modules.utils.cycling_sensor import (
     MetricReading,
     SensorConnectionStatus,
     counter_delta,
+    event_stop_cutoff,
     revolution_rate,
 )
 
@@ -23,6 +24,7 @@ from .health import BleMeasurementProcessor, BleSessionHealth
 CSC_SERVICE_UUID = "00001816-0000-1000-8000-00805f9b34fb"
 WHEEL_EVENT_TIME_MODULUS = 1 << 16
 WHEEL_REVOLUTION_MODULUS = 1 << 32
+WHEEL_REVOLUTION_WRAP_MIN = 0xF0000000
 CRANK_EVENT_TIME_MODULUS = 1 << 16
 CRANK_REVOLUTION_MODULUS = 1 << 16
 CSC_EVENT_TIME_HZ = 1024.0
@@ -101,20 +103,13 @@ class CscSpeedProcessor(BleMeasurementProcessor):
 
         self.status = SensorConnectionStatus.CONNECTED
         previous = self._previous_wheel
-        if previous is None:
+        # A decrease below the rollover range is a sensor reset.
+        if previous is None or wheel_revs < previous[0] < WHEEL_REVOLUTION_WRAP_MIN:
             self._set_baseline(wheel_revs, wheel_event_time, timestamp)
             self.speed = MetricReading(0.0, timestamp, timestamp)
             return
 
         previous_revs, previous_event_time = previous
-
-        # A normal UINT32 rollover starts near the upper limit. Other decreases
-        # are treated as a sensor reset to avoid a multi-billion-revolution jump.
-        if wheel_revs < previous_revs and previous_revs < 0xF0000000:
-            self._set_baseline(wheel_revs, wheel_event_time, timestamp)
-            self.speed = MetricReading(0.0, timestamp, timestamp)
-            return
-
         revolution_delta = counter_delta(
             wheel_revs, previous_revs, WHEEL_REVOLUTION_MODULUS
         )
@@ -159,10 +154,11 @@ class CscSpeedProcessor(BleMeasurementProcessor):
         if self._last_wheel_change_received_at is None:
             return
         timestamp = time.monotonic() if now is None else now
-        event_interval = self._last_event_interval
-        if event_interval is None:
+        stop_cutoff = event_stop_cutoff(
+            self._last_event_interval, self.notification_interval, missing_events=2
+        )
+        if stop_cutoff is None:
             return
-        stop_cutoff = event_interval * 2 + self.notification_interval * 2
         if timestamp - self._last_wheel_change_received_at < stop_cutoff:
             return
         if not self._stopped:
@@ -291,10 +287,11 @@ class CscCadenceProcessor(BleMeasurementProcessor):
         if self._last_crank_change_received_at is None:
             return
         timestamp = time.monotonic() if now is None else now
-        event_interval = self._last_event_interval
-        if event_interval is None:
+        stop_cutoff = event_stop_cutoff(
+            self._last_event_interval, self.notification_interval, missing_events=2
+        )
+        if stop_cutoff is None:
             return
-        stop_cutoff = event_interval * 2 + self.notification_interval * 2
         if timestamp - self._last_crank_change_received_at < stop_cutoff:
             return
         if not self._stopped:

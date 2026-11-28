@@ -9,6 +9,7 @@ from modules.utils.cycling_sensor import (
     MAX_CADENCE_RPM,
     POWER_SPIKE_THRESHOLD,
     SPEED_SPIKE_THRESHOLD,
+    event_stop_cutoff,
 )
 
 from . import ant_code
@@ -190,17 +191,6 @@ class ANT_Device:
             / self.ant_time_base
         )
 
-    def get_stop_cutoff(
-        self, last_event_interval, margin_periods=None, missing_events=None
-    ):
-        if last_event_interval is None or last_event_interval <= 0:
-            return None
-        if margin_periods is None:
-            margin_periods = self.stop_margin_periods
-        if missing_events is None:
-            missing_events = self.stop_missing_events
-        return last_event_interval * missing_events + margin_periods * self.interval
-
     def is_stopped_by_event_age(
         self,
         t,
@@ -209,8 +199,15 @@ class ANT_Device:
         margin_periods=None,
         missing_events=None,
     ):
-        cutoff = self.get_stop_cutoff(
-            last_event_interval, margin_periods, missing_events
+        if margin_periods is None:
+            margin_periods = self.stop_margin_periods
+        if missing_events is None:
+            missing_events = self.stop_missing_events
+        cutoff = event_stop_cutoff(
+            last_event_interval,
+            self.interval,
+            missing_events=missing_events,
+            margin_periods=margin_periods,
         )
         if last_event_timestamp is None or cutoff is None:
             return False

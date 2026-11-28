@@ -41,6 +41,19 @@ def counter_delta(current: int, previous: int, modulus: int) -> int:
     return (current - previous) % modulus
 
 
+def event_stop_cutoff(
+    event_interval: float | None,
+    notification_interval: float,
+    *,
+    missing_events: int = 1,
+    margin_periods: int = 2,
+) -> float | None:
+    """Return the stop delay from revolution and notification periods."""
+    if event_interval is None or event_interval <= 0:
+        return None
+    return event_interval * missing_events + notification_interval * margin_periods
+
+
 @dataclass(frozen=True, slots=True)
 class MetricReading:
     """Protocol-neutral value with separate measurement and reception times."""
