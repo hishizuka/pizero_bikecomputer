@@ -2,28 +2,36 @@ import time
 
 # Prefer a prebuilt extension if present, otherwise build in-place.
 try:
-    from i2c_helper import BMM150_C, BMI270_C, BMM350_C, BMP5_C
+    from i2c_helper import BMI270_C, BMM150_C, BMM350_C, BMP3_C, BMP5_C
 except Exception:
     import pyximport
     pyximport.install(inplace=True, language_level=3)
-    from i2c_helper import BMM150_C, BMI270_C, BMM350_C, BMP5_C
+    from i2c_helper import BMI270_C, BMM150_C, BMM350_C, BMP3_C, BMP5_C
 
-bmm150 = BMM150_C(1)
-bmm350 = BMM350_C(1)
-bmi270 = BMI270_C(1)
-bmp5   = BMP5_C(1)
+sensors = (
+    (BMM150_C(1), ("magnetic",)),
+    (BMM350_C(1), ("magnetic",)),
+    (BMI270_C(1), ("acceleration", "gyro")),
+    (BMP5_C(1), ("pressure", "temperature")),
+    (BMP3_C(1), ("pressure", "temperature")),
+)
 
-print(f"{bmm150.status=}, {bmm350.status=}, {bmi270.status=}, {bmp5.status=}")
+for sensor, _ in sensors:
+    print(f"{type(sensor).__name__}: {sensor.status=}")
 
-while True:
-    try:
-        print(f"BMM150 mag: {bmm150.magnetic}")
-        print(f"BMM350 mag: {bmm350.magnetic}")
-        print(f"BMI270 acc: {bmi270.acceleration}")
-        print(f"BMI270 gyr: {bmi270.gyro}")
-        print(f"BMP5      : {bmp5.pressure}, {bmp5.temperature}")
+try:
+    while True:
+        for sensor, fields in sensors:
+            if not sensor.status:
+                continue
+            try:
+                if isinstance(sensor, BMP3_C):
+                    sensor.read()
+                readings = [getattr(sensor, field) for field in fields]
+                print(type(sensor).__name__, *readings)
+            except OSError as error:
+                print(f"{type(sensor).__name__}: {error}")
         print()
         time.sleep(1)
-    except KeyboardInterrupt:
-        print()
-        break
+except KeyboardInterrupt:
+    print()

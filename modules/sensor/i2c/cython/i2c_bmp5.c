@@ -2,29 +2,29 @@
 
 
 #ifdef USE_BMP5
+
+#include "common.h"
+#include "bmp5.h"
+
+#define BMP5_I2C_ADDR_PRIMARY 0x46
+#define BMP5_I2C_ADDR_SECONDARY 0x47
 static struct bmp5_dev dev;
 static struct bmp5_osr_odr_press_config osr_odr_press_cfg = { 0 };
-static struct bmp5_iir_config set_iir_cfg;
-static struct bmp5_sensor_data sensor_data = { 0 };
 static int fd = -1;
 
-void i2c_bmp5_read_data(float* value) {
-    int8_t rslt;
-
-    rslt = bmp5_get_sensor_data(&sensor_data, &osr_odr_press_cfg, &dev);
+int8_t i2c_bmp5_read_data(float* value) {
+    struct bmp5_sensor_data sensor_data;
+    int8_t rslt = bmp5_get_sensor_data(&sensor_data, &osr_odr_press_cfg, &dev);
     if (rslt == BMP5_OK) {
         value[0] = sensor_data.pressure/100;
         value[1] = sensor_data.temperature;
     }
-};
+    return rslt;
+}
 
-static int8_t i2c_bmp5_init_at(uint8_t addr) {
+static int8_t configure(void) {
     int8_t rslt;
-
-    fd = i2c_open(I2C_DEVICE, addr);
-    if (fd < 0) {
-        return -1;
-    }
+    struct bmp5_iir_config set_iir_cfg = { 0 };
 
     dev.intf_ptr = &fd;
     dev.read = i2c_read;
@@ -34,21 +34,16 @@ static int8_t i2c_bmp5_init_at(uint8_t addr) {
 
     rslt = bmp5_soft_reset(&dev);
     if (rslt != BMP5_OK) {
-        i2c_bmp5_close();
         return rslt;
     }
 
     rslt = bmp5_init(&dev);
     if (rslt != BMP5_OK) {
-        i2c_bmp5_close();
         return rslt;
     }
 
     rslt = bmp5_set_power_mode(BMP5_POWERMODE_STANDBY, &dev);
-    //printf("bmp5_set_power_mode [%d]\n", rslt);
-
-    rslt = bmp5_get_osr_odr_press_config(&osr_odr_press_cfg, &dev);
-    //printf("bmp5_set_performance [%d]\n", rslt);
+    if (rslt != BMP5_OK) return rslt;
 
     osr_odr_press_cfg.odr = BMP5_ODR_45_HZ;
     osr_odr_press_cfg.press_en = BMP5_ENABLE;
@@ -56,7 +51,7 @@ static int8_t i2c_bmp5_init_at(uint8_t addr) {
     osr_odr_press_cfg.osr_p = BMP5_OVERSAMPLING_32X;
 
     rslt = bmp5_set_osr_odr_press_config(&osr_odr_press_cfg, &dev);
-    //printf("bmp5_set_osr_odr_press_config [%d]\n", rslt);
+    if (rslt != BMP5_OK) return rslt;
 
     set_iir_cfg.set_iir_t = BMP5_IIR_FILTER_COEFF_1;
     set_iir_cfg.set_iir_p = BMP5_IIR_FILTER_COEFF_63;
@@ -64,10 +59,9 @@ static int8_t i2c_bmp5_init_at(uint8_t addr) {
     set_iir_cfg.shdw_set_iir_p = BMP5_ENABLE;
 
     rslt = bmp5_set_iir_config(&set_iir_cfg, &dev);
-    //printf("bmp5_set_iir_config [%d]\n", rslt);
+    if (rslt != BMP5_OK) return rslt;
 
     rslt = bmp5_set_power_mode(BMP5_POWERMODE_NORMAL, &dev);
-    //printf("bmp5_set_power_mode [%d]\n", rslt);
     if (rslt == BMP5_OK) {
         float warmup_value[2];
 
@@ -76,58 +70,18 @@ static int8_t i2c_bmp5_init_at(uint8_t addr) {
     }
 
     return rslt;
-};
+}
 
-int8_t i2c_bmp5_init() {
-    int8_t rslt;
+int8_t i2c_bmp5_init(void) {
+    const uint8_t addresses[] = {
+        BMP5_I2C_ADDR_PRIMARY,
+        BMP5_I2C_ADDR_SECONDARY,
+    };
+    return i2c_init_first(&fd, addresses, sizeof(addresses), configure);
+}
 
-    rslt = i2c_bmp5_init_at(BMP5_I2C_ADDR_PRIMARY);
-    if (rslt == BMP5_OK) {
-        return rslt;
-    }
-
-    if (BMP5_I2C_ADDR_SECONDARY != BMP5_I2C_ADDR_PRIMARY) {
-        rslt = i2c_bmp5_init_at(BMP5_I2C_ADDR_SECONDARY);
-    }
-
-    if (rslt != BMP5_OK) {
-        printf("bmp5 initialization failed [%d]\n", rslt);
-    }
-
-    return rslt;
-};
-
-void i2c_bmp5_close() {
-    if (fd >= 0) {
-        i2c_close(fd);
-        fd = -1;
-    }
-};
-
-#ifndef NOUSE_MAIN
-int main() {
-    float value[2];
-    int8_t rslt;
-    rslt = i2c_bmp5_init();
-    if (rslt != BMP5_OK) {
-        return rslt;
-    }
-    
-    while(1) {
-        i2c_bmp5_read_data(&value[0]);
-        printf("%.3f, %.3f\n", value[0], value[1]);
-        sleep(1);
-    }
-
-    i2c_bmp5_close();
-    return 0;
-};
-#endif
-
-#else
-
-#ifndef NOUSE_MAIN
-int main() {};
-#endif
+void i2c_bmp5_close(void) {
+    i2c_close_device(&fd);
+}
 
 #endif

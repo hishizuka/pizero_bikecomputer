@@ -1,70 +1,29 @@
 def make_ext(modname, pyxfilename):
-    from distutils.extension import Extension
     import os
-    
-    i2c_sensors = {
-        'bmm150': {
-            'src': 'i2c_bmm150.c',
-            'lib': 'libbmm150.so',
-            'extra_lib': [],
-            'macro': ('USE_BMM150', '1'),
-        },
-        'bmm350': {
-            'src': 'i2c_bmm350.c',
-            'lib': 'libbmm350.so',
-            'extra_lib': [],
-            'macro': ('USE_BMM350', '1'),
-        },
-        'bmi270': {
-            'src': 'i2c_bmi270.c',
-            'lib': 'libbmi270.so',
-            'extra_lib': ['-lm'],
-            'macro': ('USE_BMI270', '1'),
-        },
-        'bmp581': {
-            'src': 'i2c_bmp5.c',
-            'lib': 'libbmp5.so',
-            'extra_lib': [],
-            'macro': ('USE_BMP5', '1'),
-        },
-    }
-    
-    base_path = os.getcwd()
-    include_dirs = ['modules/sensor/i2c/cython']
-    if base_path.endswith(include_dirs[0]):
-        base_path = '../../../../'
-        include_dirs = ['.']
-    define_macros = [('NOUSE_MAIN', '1')]
-    extra_link_args = []
-    lib_paths = os.environ.get("LD_LIBRARY_PATH", "").split(":") + ["/usr/lib", "/usr/local/lib", include_dirs[0]]
+    from pathlib import Path
 
-    def check_lib(lib, lib_paths):
-        for path in lib_paths:
-            if os.path.exists(os.path.join(path, lib)):
-                return True
-        return False
-    
-    sources = []
-    for s in i2c_sensors:
-        if check_lib(i2c_sensors[s]['lib'], lib_paths):
-            sources.append(i2c_sensors[s]['src'])
-            extra_link_args.append('-l' + os.path.splitext(i2c_sensors[s]['lib'])[0][3:])
-            extra_link_args.extend(i2c_sensors[s]['extra_lib'])
-            define_macros.append(i2c_sensors[s]['macro'])
-    if len(sources) > 0:
-        sources = [pyxfilename, 'common.c'] + sources
-    else:
-        return None
+    from setuptools import Extension
 
-    ext = Extension(
-        name = modname,
-        sources=sources,
-        include_dirs=include_dirs,
-        extra_link_args=extra_link_args,
-        define_macros=define_macros,
+    base = Path(pyxfilename).resolve().parent
+    drivers = ("bmm150", "bmm350", "bmi270", "bmp5", "bmp3")
+    library_dirs = [
+        directory for directory in os.environ.get("LD_LIBRARY_PATH", "").split(":")
+        if directory
+    ] + ["/usr/lib", "/usr/local/lib", str(base)]
+    enabled = [
+        name for name in drivers
+        if any((Path(directory) / f"lib{name}.so").is_file() for directory in library_dirs)
+    ]
+    if not enabled:
+        raise ImportError("Bosch SensorAPI libraries are unavailable")
+
+    return Extension(
+        name=modname,
+        sources=[pyxfilename, str(base / "common.c")]
+        + [str(base / f"i2c_{name}.c") for name in enabled],
+        include_dirs=[str(base)],
+        library_dirs=library_dirs,
+        libraries=enabled,
+        define_macros=[(f"USE_{name.upper()}", "1") for name in enabled],
+        depends=[str(header) for header in base.glob("*.h")],
     )
-    return ext
-
-#for print
-def make_setup_args():
-    return dict(script_args=['--verbose'])

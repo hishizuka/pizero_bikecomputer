@@ -1,7 +1,16 @@
 #include "common.h"
 
-int8_t i2c_open(const char *device, uint8_t addr) {
-    int fd = open(device, O_RDWR);
+#include <fcntl.h>
+#include <linux/i2c-dev.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+#define I2C_DEVICE "/dev/i2c-1"
+
+static int i2c_open(uint8_t addr) {
+    int fd = open(I2C_DEVICE, O_RDWR);
     if (fd < 0) {
         perror("Failed to open the i2c bus");
         return -1;
@@ -16,8 +25,24 @@ int8_t i2c_open(const char *device, uint8_t addr) {
     return fd;
 }
 
-void i2c_close(int fd) {
-    close(fd);
+int8_t i2c_init_first(int *fd, const uint8_t *addresses, size_t count,
+                      int8_t (*configure)(void)) {
+    int8_t result = -1;
+    for (size_t i = 0; i < count; i++) {
+        *fd = i2c_open(addresses[i]);
+        if (*fd < 0) continue;
+        result = configure();
+        if (result == 0) return 0;
+        i2c_close_device(fd);
+    }
+    return result;
+}
+
+void i2c_close_device(int *fd) {
+    if (*fd >= 0) {
+        close(*fd);
+        *fd = -1;
+    }
 }
 
 int8_t i2c_read(uint8_t reg_addr, uint8_t *data, uint32_t len, void *intf_ptr) {

@@ -1,36 +1,23 @@
-#ifndef __I2C_BMM350
-#define __I2C_BMM350
+#ifndef I2C_BMM350_H
+#define I2C_BMM350_H
+
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#include <stdio.h>
-#include <stdint.h>
-
 #ifdef USE_BMM350
-
-#include "common.h"
-
-#include "bmm350.h"
-
-#define I2C_DEVICE "/dev/i2c-1"
-//#define I2C_BUS 1
-#define BMM350_I2C_ADDR 0x14
-
-int8_t i2c_bmm350_init();
-void i2c_bmm350_read_mag(float* mag);
-void i2c_bmm350_close();
-
+int8_t i2c_bmm350_init(void);
+int8_t i2c_bmm350_read_mag(float *mag);
+void i2c_bmm350_close(void);
 #else
-
-int8_t i2c_bmm350_init() {
-    //printf("no sensor bmm350\n");
+static inline int8_t i2c_bmm350_init(void) { return -1; }
+static inline int8_t i2c_bmm350_read_mag(float *mag) {
+    (void)mag;
     return -1;
 }
-void i2c_bmm350_read_mag(float* mag) {};
-void i2c_bmm350_close() {};
-
+static inline void i2c_bmm350_close(void) {}
 #endif
 
 #ifdef __cplusplus

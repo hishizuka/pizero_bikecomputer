@@ -2,6 +2,8 @@ import time
 import struct
 import math
 
+from smbus2 import i2c_msg
+
 try:
     # run from top directory (pizero_bikecomputer)
     from . import i2c
@@ -15,18 +17,47 @@ except:
 # (c) 2023 MIT License Kevin Sommler
 
 INTERNAL_STATUS = 0x21
+ERROR_REG       = 0x02
+STATUS          = 0x03
+TEMPERATURE     = 0x22
+FIFO_LENGTH     = 0x24
+FIFO_DATA       = 0x26
 ACC_CONF        = 0x40
 ACC_RANGE       = 0x41
 GYR_CONF        = 0x42
 GYR_RANGE       = 0x43
+FIFO_DOWNS      = 0x45
+FIFO_CONFIG_0   = 0x48
 FIFO_CONFIG_1   = 0x49
+SATURATION      = 0x4A
 INIT_CTRL       = 0x59
 INIT_ADDR_0     = 0x5B
 INIT_ADDR_1     = 0x5C
 INIT_DATA       = 0x5E
+OFFSET_3        = 0x74
 PWR_CONF        = 0x7C
 PWR_CTRL        = 0x7D
+CMD             = 0x7E
 #DATA            = 0x0C
+
+FIFO_FLUSH = 0xB0
+FIFO_ERROR_MASK = 0x40
+GYRO_SATURATION_MASK = 0x38
+FIFO_GYRO_SATURATION_TAG = 0x01
+FIFO_GYRO_ACC_FRAME = 0x8C
+FIFO_TIME_FRAME = 0x44
+FIFO_CONFIG_FRAME = 0x48
+FIFO_GYRO_ACC = struct.Struct("<6h")
+FIFO_PAYLOAD_LENGTHS = {
+    FIFO_GYRO_ACC_FRAME: FIFO_GYRO_ACC.size,
+    FIFO_TIME_FRAME: 3,
+    FIFO_CONFIG_FRAME: 4,
+}
+FIFO_MAX_FRAMES = 64
+FIFO_READ_MARGIN = 48
+SENSOR_TICK_MASK = 0xFFFFFF
+SENSOR_TICKS_PER_SAMPLE = 512
+SENSOR_SAMPLE_US = SENSOR_TICKS_PER_SAMPLE * 625 // 16
 
 ACC_RANGE_2G    = 0x00      # +/- 2g
 ACC_RANGE_4G    = 0x01      # +/- 4g
@@ -503,8 +534,8 @@ class BMI270(i2c.i2c):
     SENSOR_ADDRESS = SENSOR_ADDRESSES[0]  # Assuming SA0 grounded
 
     # for reset (#soft reset)
-    RESET_ADDRESS = 0x00 #0x7E
-    RESET_VALUE = 0x00 #0xB6
+    RESET_ADDRESS = CMD
+    RESET_VALUE = 0xB6
 
     # for reading value
     VALUE_ADDRESS = 0x0C
@@ -551,14 +582,14 @@ class BMI270(i2c.i2c):
         self.bus.write_byte_data(self.SENSOR_ADDRESS, INIT_CTRL, 0x01)
         time.sleep(0.02)
 
-        #if self.bus.read_byte_data(self.SENSOR_ADDRESS, INTERNAL_STATUS) != 0x01:
-        #    print(f"BMI270 init error: status={self.bus.read_byte_data(self.SENSOR_ADDRESS, INTERNAL_STATUS)}")
+        if self.bus.read_byte_data(self.SENSOR_ADDRESS, INTERNAL_STATUS) & 0x0F != 0x01:
+            raise OSError("BMI270 configuration did not initialize")
 
         # set mode
         # normal & performance: 0b1110 (temp=1/acc=1/gyro=1/aux=0)
         # lowpower: 0b0100 (temp=0/acc=1/gyro=0/aux=0)
         self.bus.write_byte_data(self.SENSOR_ADDRESS, PWR_CTRL, 0b00001110)
-        
+
         # acc conf
         self.bus.write_byte_data(
             self.SENSOR_ADDRESS,
@@ -575,29 +606,148 @@ class BMI270(i2c.i2c):
             (1 << 7) | (0 << 6) | (GYR_BWP_OSR4 << 4) | GYR_ODR_50 # normal
             #(1 << 7) | (1 << 6) | (GYR_BWP_NORMAL << 4) | GYR_ODR_50 # performance
         )
-        
+
         # power conf
         # normal, performance: 0b010 (fast power up=0/fifo self wake up=1/adv power save=0)
         # low_power: 0b011 (fast power up=0/fifo self wake up=1/adv power save=1)
         self.bus.write_byte_data(self.SENSOR_ADDRESS, PWR_CONF, 0b10)
-        
+
         # if lowpower mode, then VALUE_BYTES = 6
 
         # set range
         self.bus.write_byte_data(self.SENSOR_ADDRESS, ACC_RANGE, self.acc_range)
         self.bus.write_byte_data(self.SENSOR_ADDRESS, GYR_RANGE, self.gyro_range)
 
-        # FIFO config
-        #  fifo_gyro_en: 1 (ON)
-        #  fifo_acc_en: 1 (ON)
-        #  fifo_aux_en: 0 (OFF)
-        #  fifo_header_en: 0 (OFF)
-        #  fifo_tag_int2_en: 00
-        #  fifo_tag_int1_en: 00
-        self.bus.write_byte_data(
-            self.SENSOR_ADDRESS,
-            FIFO_CONFIG_1,
-            0b11000000
+        time.sleep(0.1)
+        # Filtered 50 Hz data without downsampling, stop on full, append sensor time.
+        self.bus.write_byte_data(self.SENSOR_ADDRESS, FIFO_DOWNS, 0x88)
+        self.bus.write_byte_data(self.SENSOR_ADDRESS, FIFO_CONFIG_0, 0x03)
+        # Accelerometer and gyro in header mode, with INT1 tagging gyro saturation.
+        self.bus.write_byte_data(self.SENSOR_ADDRESS, FIFO_CONFIG_1, 0xD3)
+        self.bus.write_byte_data(self.SENSOR_ADDRESS, CMD, FIFO_FLUSH)
+        self._fifo_endpoint = None
+        self._fifo_delivered = False
+        self._fifo_needs_flush = False
+
+    @staticmethod
+    def _offsets(raw):
+        return tuple(
+            ((value | (((raw[3] >> (2 * axis)) & 3) << 8)) ^ 512) - 512
+            for axis, value in enumerate(raw[:3])
+        )
+
+    def read_gyro_diagnostics(self):
+        address = self.SENSOR_ADDRESS
+        (raw_temp,) = struct.unpack("<h", bytes(self.bus.read_i2c_block_data(address, TEMPERATURE, 2)))
+        temperature = math.nan if raw_temp == -32768 else 23.0 + raw_temp / 512.0
+        raw = self.bus.read_i2c_block_data(address, OFFSET_3, 4)
+        return temperature, self._offsets(raw)
+
+    def _read_fifo_batch(self):
+        frames = []
+        frame_bytes = FIFO_GYRO_ACC.size + 1
+        for burst in range(8):
+            length = self.bus.read_word_data(self.SENSOR_ADDRESS, FIFO_LENGTH) & 0x3FFF
+            if burst == 0 and not length:
+                return None
+            if length + len(frames) * frame_bytes > FIFO_MAX_FRAMES * frame_bytes:
+                raise OSError("BMI270 FIFO backlog")
+
+            # Read the batch and the sensor-time frame beyond the reported fill level.
+            register = i2c_msg.write(self.SENSOR_ADDRESS, [FIFO_DATA])
+            payload = i2c_msg.read(self.SENSOR_ADDRESS, length + FIFO_READ_MARGIN)
+            self.bus.i2c_rdwr(register, payload)
+            data = bytes(payload)
+            if (
+                self.bus.read_byte_data(self.SENSOR_ADDRESS, ERROR_REG) & FIFO_ERROR_MASK
+                or self.bus.read_byte_data(self.SENSOR_ADDRESS, SATURATION)
+                & GYRO_SATURATION_MASK
+            ):
+                raise OSError("BMI270 FIFO error or gyro saturation")
+
+            offset = 0
+            while offset < len(data):
+                tag = data[offset]
+                header = tag & 0xFC
+                size = FIFO_PAYLOAD_LENGTHS.get(header)
+                if size is None:
+                    raise OSError(f"Unexpected BMI270 FIFO frame 0x{header:02x}")
+                start = offset + 1
+                offset = start + size
+                if offset > len(data):
+                    # The sensor repeats a partial frame in the next burst.
+                    break
+                if header == FIFO_TIME_FRAME:
+                    tick = int.from_bytes(data[start:offset], "little")
+                    return frames, tick & ~(SENSOR_TICKS_PER_SAMPLE - 1)
+                if header == FIFO_CONFIG_FRAME:
+                    if data[start]:
+                        raise OSError("BMI270 FIFO configuration changed")
+                    continue
+                frame = FIFO_GYRO_ACC.unpack_from(data, start)
+                if tag & FIFO_GYRO_SATURATION_TAG or max(map(abs, frame[:3])) >= 32760:
+                    raise OSError("BMI270 FIFO gyro saturated")
+                frames.append(frame)
+                if len(frames) > FIFO_MAX_FRAMES:
+                    raise OSError("BMI270 FIFO backlog")
+        raise OSError("BMI270 FIFO sensor time missing")
+
+    def read_gyro_interval(self, samples=None):
+        if self._fifo_needs_flush:
+            self.bus.write_byte_data(self.SENSOR_ADDRESS, CMD, FIFO_FLUSH)
+            self._fifo_needs_flush = False
+            return None
+
+        try:
+            batch = self._read_fifo_batch()
+            if batch is None:
+                return None
+            frames, end_tick = batch
+            if not frames:
+                return None
+            rates = [frame[:3] for frame in frames]
+            if self._fifo_endpoint is None:
+                end_tick += SENSOR_TICK_MASK + 1
+            else:
+                previous_tick, previous_rate = self._fifo_endpoint
+                tick_delta = (end_tick - previous_tick) & SENSOR_TICK_MASK
+                if tick_delta != len(frames) * SENSOR_TICKS_PER_SAMPLE:
+                    raise OSError("BMI270 FIFO timestamp discontinuity")
+                end_tick = previous_tick + tick_delta
+                rates.insert(0, previous_rate)
+        except OSError:
+            self._fifo_endpoint = None
+            self._fifo_delivered = False
+            self._fifo_needs_flush = True
+            raise
+
+        self._fifo_endpoint = end_tick, rates[-1]
+        if samples is not None:
+            start_tick = end_tick - (len(frames) - 1) * SENSOR_TICKS_PER_SAMPLE
+            for index, frame in enumerate(frames):
+                tick = start_tick + index * SENSOR_TICKS_PER_SAMPLE
+                samples.append(
+                    (
+                        tick * 625 // 16,
+                        tuple(value * self.acc_factor for value in frame[3:]),
+                        tuple(value * self.gyro_factor for value in frame[:3]),
+                    )
+                )
+        steps = len(rates) - 1
+        if not steps:
+            return None
+
+        # Samples share endpoints on the 50 Hz grid, so trapezoidal weights are fixed.
+        angular_velocity = tuple(
+            (sum(axis) - (axis[0] + axis[-1]) / 2) * self.gyro_factor / steps
+            for axis in zip(*rates, strict=True)
+        )
+        acceleration = tuple(value * self.acc_factor for value in frames[-1][3:])
+        continuous = self._fifo_delivered
+        self._fifo_delivered = True
+        return (
+            acceleration, angular_velocity, steps * SENSOR_SAMPLE_US,
+            end_tick * 625 // 16, continuous,
         )
 
     def read(self):
@@ -614,7 +764,7 @@ class BMI270(i2c.i2c):
                 list(self.struct_pattern.unpack(data[0:6])),
             )
         )
-        # gyro: deg/sec
+        # Angular velocity in rad/s.
         self.values["gyro"] = list(
             map(
                 lambda x: x * self.gyro_factor,

@@ -1,38 +1,46 @@
-#ifndef __I2C_BMI270
-#define __I2C_BMI270
+#ifndef I2C_BMI270_H
+#define I2C_BMI270_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include "gyro_window.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#include <stdio.h>
-#include <stdint.h>
+#define BMI270_FIFO_MAX_FRAMES 64U
 
+struct bmi270_fifo_sample {
+    uint64_t timestamp_us;
+    float acceleration[3];
+    float angular_velocity[3];
+};
+
+struct bmi270_fifo_samples {
+    uint16_t count;
+    struct bmi270_fifo_sample samples[BMI270_FIFO_MAX_FRAMES];
+};
+
+/* 1: valid interval, 0: no complete interval, -1: discontinuity or I/O error. */
 #ifdef USE_BMI270
-#include <math.h>
-
-#include "common.h"
-
-#include "bmi270.h"
-
-#define I2C_DEVICE "/dev/i2c-1"
-//#define I2C_BUS 1
-#define BMI270_I2C_ADDR_PRIMARY 0x68
-#define BMI270_I2C_ADDR_SECONDARY 0x69
-#define BMI270_I2C_ADDR BMI270_I2C_ADDR_PRIMARY
-
-int8_t i2c_bmi270_init();
-void i2c_bmi270_read_data(float* acc, float* gyro);
-void i2c_bmi270_close();
-
+int8_t i2c_bmi270_init(void);
+int8_t i2c_bmi270_read_interval(struct gyro_interval *sample, struct bmi270_fifo_samples *samples);
+int8_t i2c_bmi270_read_gyro_diagnostics(float *temperature, int16_t offsets[3]);
+void i2c_bmi270_close(void);
 #else
-int8_t i2c_bmi270_init() {
-    //printf("no sensor bmi270\n");
+static inline int8_t i2c_bmi270_init(void) { return -1; }
+static inline int8_t i2c_bmi270_read_interval(struct gyro_interval *sample, struct bmi270_fifo_samples *samples) {
+    (void)sample;
+    (void)samples;
     return -1;
 }
-void i2c_bmi270_read_data(float* acc, float* gyro) {};
-void i2c_bmi270_close() {};
-
+static inline int8_t i2c_bmi270_read_gyro_diagnostics(float *temperature, int16_t offsets[3]) {
+    (void)temperature;
+    (void)offsets;
+    return -1;
+}
+static inline void i2c_bmi270_close(void) {}
 #endif
 
 #ifdef __cplusplus

@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 import math
 import time
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -12,6 +13,9 @@ from modules.app_logger import app_logger
 from modules.utils.synchronized_yaw import HeadingMotionResult, SynchronizedYaw
 
 from ..sensor_i2c import SensorI2C
+
+if TYPE_CHECKING:
+    from .bridge_uart import UARTBridge
 
 G_MOTION_QUEUE_SIZE = 64
 
@@ -27,6 +31,7 @@ class GyroInterval:
     acceleration: tuple[float, float, float] | None = None
     received_at: float = math.nan
 
+
 class SensorUARTBridge(SensorI2C):
     @property
     def supports_gyro_intervals(self):
@@ -37,7 +42,7 @@ class SensorUARTBridge(SensorI2C):
             sample is not None and sample.dt_us is not None
         )
 
-    def __init__(self, config, values, bridge):
+    def __init__(self, config, values, bridge: "UARTBridge"):
         self.bridge = bridge
         self._epoch = bridge.epoch
         self._last_seq = {}
@@ -47,8 +52,21 @@ class SensorUARTBridge(SensorI2C):
         self._magnetic_observations = deque(maxlen=G_MOTION_QUEUE_SIZE)
         self._gyro_calibration_task = None
         self._gyro_calibration_ready = False
+        imu_axis = config.board_preset.imu_axis
+        self._heading_yaw = SynchronizedYaw(
+            acc_rest_z_sign=imu_axis.acc_rest_z_sign if imu_axis is not None else 1
+        )
         super().__init__(config, values)
-        self._heading_yaw = SynchronizedYaw(acc_rest_z_sign=self._acc_rest_z_sign)
+
+    def reset(self, *, discard_pending=True):
+        if self._gyro_calibration_task is not None:
+            self._gyro_calibration_task.cancel()
+            self._gyro_calibration_task = None
+        super().reset()
+        self._last_seq.clear()
+        self._imu_dt_us = None
+        self._gyro_calibration_ready = False
+        self._discard_motion_observations(discard_pending=discard_pending)
 
     def sensor_init(self):
         super().sensor_init()
@@ -72,15 +90,9 @@ class SensorUARTBridge(SensorI2C):
                 "fixed_roll",
             )
         }
-        self.reset()
+        # The bridge already removed the old epoch; retain its newly arrived data.
+        self.reset(discard_pending=False)
         self.values.update(preserved)
-        self.values["heading_magnetic_timestamp"] = None
-        self._last_seq.clear()
-        self._previous_imu = None
-        self._gyro_intervals.clear()
-        self._magnetic_observations.clear()
-        self._gyro_calibration_ready = False
-        self._heading_yaw.reset()
 
     def _new_sample(self, sample):
         if sample is None or self._last_seq.get(sample.sensor) == sample.seq:
@@ -88,15 +100,20 @@ class SensorUARTBridge(SensorI2C):
         self._last_seq[sample.sensor] = sample.seq
         return sample
 
-    async def update(self):
+    def _check_epoch(self):
         if self._epoch != self.bridge.epoch:
             self._epoch = self.bridge.epoch
             self._invalidate_readings()
 
-        self.values["timestamp"] = datetime.now()
-        self.timestamp_array[0:-1] = self.timestamp_array[1:]
-        self.timestamp_array[-1] = self.values["timestamp"]
+    async def update_motion(self):
+        self._check_epoch()
         self._update_motion()
+
+    async def update_environment(self):
+        self._check_epoch()
+        self.values["timestamp"] = datetime.now()
+        self.timestamp_array[:-1] = self.timestamp_array[1:]
+        self.timestamp_array[-1] = self.values["timestamp"]
         self._update_baro()
         self._update_light()
 
@@ -113,7 +130,7 @@ class SensorUARTBridge(SensorI2C):
             imu_samples.clear()
         if mag_recent is None:
             mag_samples.clear()
-        # ControlUART has already rejected duplicate and out-of-order samples.
+        # UARTBridge has already rejected duplicate and out-of-order samples.
         for imu in imu_samples:
             values = imu.values
             self.sensor["i2c_imu"].acceleration = (
@@ -126,6 +143,11 @@ class SensorUARTBridge(SensorI2C):
                 values["gy_rads"],
                 values["gz_rads"],
             )
+            dt_s = (
+                imu.dt_us / 1_000_000 if imu.dt_us is not None
+                else self.motion_interval
+            )
+            self._set_motion_dt(dt_s)
             self.read_acc()
             self._heading_yaw.observe_clock(imu)
             self._imu_dt_us = imu.dt_us
@@ -158,6 +180,17 @@ class SensorUARTBridge(SensorI2C):
                     )
                 )
             self._previous_imu = imu
+            # Histories follow real IMU packets, including a batch received late.
+            self.values["pitch"], self.values["roll"] = self.get_pitch_roll(
+                self.values["acc_mod"], acc_rest_z_sign=self._acc_rest_z_sign
+            )
+            basis = self.magnetic_heading_calibration_epoch
+            self.detect_motion()
+            self.modified_acc()
+            if basis != self.magnetic_heading_calibration_epoch:
+                # The remaining batch was measured before the mounting change.
+                mag_samples.clear()
+                break
 
         for mag in mag_samples:
             values = mag.values
@@ -172,7 +205,8 @@ class SensorUARTBridge(SensorI2C):
 
         if (imu_samples or mag_samples) and imu_recent and mag_recent:
             previous_heading_time = self.values["heading_magnetic_timestamp"]
-            self.calc_motion()
+            self.get_pitch_roll_yaw()
+            self.calc_magnetic_heading(self.values["yaw_for_magnetic_heading"])
             if mag_samples:
                 # Preserve source age; recalculating with a new IMU is not a new mag.
                 self.values["heading_magnetic_timestamp"] = datetime.now() - timedelta(
@@ -201,6 +235,20 @@ class SensorUARTBridge(SensorI2C):
             self._gyro_intervals.clear()
             self._magnetic_observations.clear()
             self._heading_yaw.reset()
+
+    def _discard_motion_observations(self, *, physical=False, discard_pending=True):
+        if discard_pending:
+            self.bridge.drain("bmi270")
+            self.bridge.drain("bmm150")
+        self._previous_imu = None
+        self._gyro_intervals.clear()
+        self._magnetic_observations.clear()
+        self._heading_yaw.reset(physical=physical)
+        self.values["heading_magnetic_timestamp"] = None
+
+    def invalidate_motion_basis(self):
+        super().invalidate_motion_basis()
+        self._discard_motion_observations(physical=True)
 
     def take_gyro_intervals(self):
         intervals = list(self._gyro_intervals)
@@ -255,15 +303,7 @@ class SensorUARTBridge(SensorI2C):
         if return_raw:
             return
         self.values["gyro_mod"] = self.values["gyro_raw"].copy()
-        acc_angle = self._get_tilt_difference()
-        self.values["gyro"] = (
-            0.9
-            * (
-                self.values["gyro"]
-                + self.values["gyro_mod"] * self._imu_dt_us / 1_000_000
-            )
-            + 0.1 * acc_angle
-        )
+        self.integrate_gyro(self._imu_dt_us / 1_000_000)
 
     def update_pitch_roll_calibration_state(self, show_popup=True):
         super().update_pitch_roll_calibration_state(show_popup=show_popup)
@@ -283,8 +323,7 @@ class SensorUARTBridge(SensorI2C):
         try:
             await self.bridge.calibrate_gyro()
             self._gyro_calibration_ready = True
-            self._previous_imu = None
-            self._gyro_intervals.clear()
+            self._discard_motion_observations()
             # Require fresh mounting observations after the gyro-only calibration gap.
             self.moving[:] = 1
             self.acc_raw_hist[:] = np.nan

@@ -78,6 +78,7 @@ MAG_SCALE_8 = 0x40  # +/- 8 Gauss
 MAG_SCALE_12 = 0x60  # +/- 12 Gauss
 
 ACCEL_SCALE = 2  # +/- 2g
+MAG_UT_PER_LSB = 0.008  # +/-2 gauss sensitivity: 0.080 mgauss/LSB.
 
 
 class LSM303D(i2c.i2c):
@@ -122,7 +123,7 @@ class LSM303D(i2c.i2c):
         self.bus.write_byte_data(
             self.SENSOR_ADDRESS, CTRL_REG5, 0x80
         )  # 0x80|(4<<2): 50Hz
-        # Magnetic Scale +/1 1.3 Gauss
+        # Magnetic full scale: +/-2 gauss.
         self.bus.write_byte_data(self.SENSOR_ADDRESS, CTRL_REG6, MAG_SCALE_2)
         # 0x00 continuous conversion mode
         self.bus.write_byte_data(self.SENSOR_ADDRESS, CTRL_REG7, 0x00)
@@ -142,9 +143,22 @@ class LSM303D(i2c.i2c):
         )
 
     def read_mag(self):
-        # Read the magnetomter and return the raw x, y and z magnetic readings as a vector.
         mag_raw = self.bus.read_i2c_block_data(self.SENSOR_ADDRESS, OUT_X_L_M | 0x80, 6)
-        self.values["mag"] = list(struct.unpack("<hhh", bytearray(mag_raw)))
+        self.values["mag"] = [
+            value * MAG_UT_PER_LSB for value in struct.unpack("<hhh", bytes(mag_raw))
+        ]
+
+    @property
+    def temperature(self):
+        data = self.bus.read_i2c_block_data(self.SENSOR_ADDRESS, TEMP_OUT_L | 0x80, 2)
+        # The sensor provides a signed 12-bit relative temperature at 8 LSB/°C.
+        raw = int.from_bytes(bytes(data), "little") & 0xFFF
+        return ((raw ^ 0x800) - 0x800) / 8.0
+
+    @property
+    def acceleration(self):
+        self.read_acc()
+        return self.values["acc"]
 
     @property
     def magnetic(self):
