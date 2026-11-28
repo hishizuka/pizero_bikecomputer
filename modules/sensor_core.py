@@ -8,6 +8,7 @@ import numpy as np
 import psutil
 
 from modules.app_logger import app_logger
+from modules.board_config import BridgeType
 from modules.utils.geo import get_heading_str
 from modules.utils.performance_metrics import (
     NP_WINDOW_SIZE_DEFAULT,
@@ -53,7 +54,6 @@ class SensorCore:
     sensor_ant = None
     sensor_ble = None
     sensor_i2c = None
-    control_uart = None
     sensor_gpio = None
     values = {}
     heading_value_defaults = {
@@ -235,7 +235,7 @@ class SensorCore:
                 integrated[f"ave_{v}_{s}s"] = np.nan
         self.process = psutil.Process()
 
-        bridge = config.board_preset.uart_sensor_bridge
+        bridge = config.board_preset.bridge == BridgeType.UART
         sensor_gps_class = get_sensor_gps_class(
             dummy=config.G_DUMMY_OUTPUT, bridge=bridge
         )
@@ -258,21 +258,11 @@ class SensorCore:
 
         with timers[2]:
             if bridge:
-                from .sensor.control_uart import ControlUART
-                from .sensor.sensor_uart_bridge import SensorUARTBridge
+                from .sensor.bridge.sensor_uart import SensorUARTBridge
 
-                self.control_uart = ControlUART(
-                    period_ms=int(config.G_I2C_INTERVAL * 1000),
-                    expected_profile=config.board_preset.control_profile,
-                    rtscts=config.board_preset.control_uart_rtscts,
-                    nrf_reset_gpiochip=config.board_preset.nrf_reset_gpiochip,
-                    nrf_reset_gpio=config.board_preset.nrf_reset_gpio,
-                    reset_allowed=lambda: os.path.exists("/dev/ttyANT")
-                    and os.path.exists("/dev/ttyGPS"),
-                    on_configured=self._schedule_bridge_recovery,
-                )
+                config.bridge.on_configured = self._schedule_bridge_recovery
                 self.sensor_i2c = SensorUARTBridge(
-                    config, self.values["I2C"], self.control_uart
+                    config, self.values["I2C"], config.bridge
                 )
             else:
                 self.sensor_i2c = SensorI2C(config, self.values["I2C"])
@@ -391,8 +381,6 @@ class SensorCore:
 
     def start_coroutine(self):
         asyncio.create_task(self.integrate())
-        if self.control_uart is not None:
-            self.control_uart.start_coroutine()
         self.sensor_ant.start_coroutine()
         self.sensor_ble.start_coroutine()
         self.sensor_gps.start_coroutine()
@@ -435,6 +423,8 @@ class SensorCore:
 
     async def quit(self):
         self.status_quit = True
+        if self.config.board_preset.bridge == BridgeType.UART:
+            self.config.bridge.on_configured = None
         self.heading_diagnostics.flush()
         if self._openmeteo_wind_task is not None:
             self._openmeteo_wind_task.cancel()
@@ -443,8 +433,6 @@ class SensorCore:
             self._bridge_recovery_task.cancel()
             await asyncio.gather(self._bridge_recovery_task, return_exceptions=True)
         self.sensor_i2c.quit()
-        if self.control_uart is not None:
-            await self.control_uart.quit()
         self.sensor_ant.quit()
         await self.sensor_ble.close()
         await self.sensor_gps.quit()

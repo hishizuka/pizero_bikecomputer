@@ -47,6 +47,7 @@ class Config:
     G_SENSOR_INTERVAL = 1.0  # [s] for sensor_core
     G_ANT_INTERVAL = 0.25  # 1.0  # [s] for ANT+. 0.25, 0.5, 1.0 only.
     G_I2C_INTERVAL = 1.0  # 0.2 #[s] for I2C (altitude, accelerometer, etc)
+    G_SENSOR_REPORT_INTERVAL_MS = 250  # [ms] UART sensor report period
     G_GPS_INTERVAL = 1.0  # [s] for GPS
     G_DRAW_INTERVAL = 1000  # [ms] for GUI (QtCore.QTimer)
     G_LOGGING_INTERVAL = 1.0  # [s] for logger_core (log interval)

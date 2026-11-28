@@ -13,6 +13,7 @@ if __name__ == "__main__" and __package__ is None:
     sys.path.append(str(Path(__file__).resolve().parents[3]))
 
 from modules.app_logger import app_logger
+from modules.board_config import BridgeType
 from modules.sensor.gps.qzss.receiver import QzssDcrSupport
 
 if __name__ == "__main__" and __package__ is None:
@@ -170,7 +171,7 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
                 f"{_UBLOX_IMPORT_ERROR.name}"
             ) from _UBLOX_IMPORT_ERROR
         self.uart_device = self.detected_uart_device
-        self._bridge_gps = self.config.board_preset.uart_sensor_bridge
+        self._bridge_gps = self.config.board_preset.bridge == BridgeType.UART
         self._bridge_needs_detect = self._bridge_gps
         self.transport = None
         self.transport_type = None

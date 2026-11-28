@@ -1,8 +1,9 @@
 """Shared connections for devices used by sensors, displays and controls."""
 
+import os
 from typing import TYPE_CHECKING
 
-from modules.board_config import BoardType
+from modules.board_config import BridgeType
 
 from .bridge_core import Bridge
 
@@ -11,8 +12,21 @@ if TYPE_CHECKING:
 
 
 def create_bridge(config: "Config") -> Bridge | None:
+    preset = config.board_preset
+    if preset.bridge == BridgeType.UART:
+        from .bridge_uart import UARTBridge
+
+        return UARTBridge(
+            period_ms=config.G_SENSOR_REPORT_INTERVAL_MS,
+            expected_profile=preset.control_profile,
+            rtscts=preset.control_uart_rtscts,
+            nrf_reset_gpiochip=preset.nrf_reset_gpiochip,
+            nrf_reset_gpio=preset.nrf_reset_gpio,
+            reset_allowed=lambda: os.path.exists("/dev/ttyANT")
+            and os.path.exists("/dev/ttyGPS"),
+        )
     # Keep display-only CardputerZero configurations working.
-    if config.G_BOARD_TYPE == BoardType.CARDPUTERZERO or config.G_DISPLAY == "CardputerZero":
+    if preset.bridge == BridgeType.CARDPUTERZERO or config.G_DISPLAY == "CardputerZero":
         from .bridge_cardputerzero import CardputerZeroBridge
 
         return CardputerZeroBridge(config)

@@ -9,7 +9,7 @@ import time
 import numpy as np
 
 from modules.app_logger import app_logger
-from modules.board_config import I2CDevice, get_bhi3_s_heading_corr
+from modules.board_config import BridgeType, I2CDevice, get_bhi3_s_heading_corr
 from modules.helper.network.http_client import get_json
 from modules.utils.altitude import TOTAL_ASCENT_THRESHOLD, update_altitude_reference
 from modules.utils.geo import get_dist_on_earth
@@ -278,7 +278,7 @@ class SensorI2C(Sensor):
         self._mag_declination_fetch_started = False
         self._mag_declination_cache = self._load_mag_declination_cache()
 
-        if self.config.board_preset.uart_sensor_bridge:
+        if self.config.board_preset.bridge == BridgeType.UART:
             self.sensor_label["MAG"] = "BMM150"
         elif not _SENSOR_I2C:
             return

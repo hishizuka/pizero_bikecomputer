@@ -21,6 +21,11 @@ class ButtonTemplate(StrEnum):
     TWO_BUTTON = "2_BUTTON"
 
 
+class BridgeType(StrEnum):
+    UART = "uart"
+    CARDPUTERZERO = "cardputerzero"
+
+
 class I2CDevice(StrEnum):
     BHI3 = "bhi3"
     VCNL4040 = "vcnl4040"
@@ -71,7 +76,7 @@ class BoardPreset:
     display: DisplayPreset | None = None
     use_buzzer: bool = False
     dual_display_mode: bool = False
-    uart_sensor_bridge: bool = False
+    bridge: BridgeType | None = None
     control_profile: str | None = None
     control_uart_rtscts: bool = False
     nrf_reset_gpio: int | None = None
@@ -91,6 +96,7 @@ _BACKLIT_DISPLAY = DisplayPreset(use_backlight=True, auto_backlight_cutoff=2)
 BOARD_PRESETS: dict[BoardType, BoardPreset] = {
     BoardType.AUTO: BoardPreset(i2c_sensors=None),
     BoardType.CARDPUTERZERO: BoardPreset(
+        bridge=BridgeType.CARDPUTERZERO,
         i2c_sensors=(I2CSensorChoice((I2CDevice.LSM6DS3TRC,)),),
         keyboard_device="/dev/input/cardputer-zero-internal",
         display=DisplayPreset(use_backlight=True, name="CardputerZero"),
@@ -138,7 +144,7 @@ BOARD_PRESETS: dict[BoardType, BoardPreset] = {
     ),
     BoardType.BRYTON_RIDER_S800_BRIDGE: BoardPreset(
         i2c_sensors=(),
-        uart_sensor_bridge=True,
+        bridge=BridgeType.UART,
         control_profile="s800",
         nrf_reset_gpio=26,
         gpio_buttons=GPIOButtonPreset(

@@ -6,6 +6,7 @@ import asyncio
 import numpy as np
 
 from modules.app_logger import app_logger
+from modules.board_config import BridgeType
 from .sensor import Sensor
 from .ant import ant_device_heartrate
 from .ant import ant_device_speed_cadence
@@ -222,7 +223,7 @@ class SensorANT(Sensor):
             return False
         try:
             self.node = Node()
-            if self.config.board_preset.uart_sensor_bridge:
+            if self.config.board_preset.bridge == BridgeType.UART:
                 self.node.ant.reset_system()
             self._register_transport_disconnect_callback()
             self.node.set_network_key(self.NETWORK_NUM, list(network_key))
@@ -451,7 +452,7 @@ class SensorANT(Sensor):
                 dv.ant_state = "quit"
                 dv.disconnect(isCheck=True, isChange=False)  # USE: True -> True
             self.searcher.stop_search(resetWait=False)
-        if self.config.board_preset.uart_sensor_bridge:
+        if self.config.board_preset.bridge == BridgeType.UART:
             try:
                 self.node.ant.reset_system()
             except Exception as exc:

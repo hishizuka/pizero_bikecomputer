@@ -11,7 +11,7 @@ import numpy as np
 from modules.app_logger import app_logger
 from modules.utils.synchronized_yaw import HeadingMotionResult, SynchronizedYaw
 
-from .sensor_i2c import SensorI2C
+from ..sensor_i2c import SensorI2C
 
 G_MOTION_QUEUE_SIZE = 64
 
@@ -30,16 +30,16 @@ class GyroInterval:
 class SensorUARTBridge(SensorI2C):
     @property
     def supports_gyro_intervals(self):
-        if not self.control_uart.connected:
+        if not self.bridge.connected:
             return False
-        sample = self.control_uart.samples.get("bmi270")
-        return self.control_uart.sensor_protocol == "sensors/2" or (
+        sample = self.bridge.samples.get("bmi270")
+        return self.bridge.sensor_protocol == "sensors/2" or (
             sample is not None and sample.dt_us is not None
         )
 
-    def __init__(self, config, values, control_uart):
-        self.control_uart = control_uart
-        self._epoch = control_uart.epoch
+    def __init__(self, config, values, bridge):
+        self.bridge = bridge
+        self._epoch = bridge.epoch
         self._last_seq = {}
         self._imu_dt_us = None
         self._previous_imu = None
@@ -89,8 +89,8 @@ class SensorUARTBridge(SensorI2C):
         return sample
 
     async def update(self):
-        if self._epoch != self.control_uart.epoch:
-            self._epoch = self.control_uart.epoch
+        if self._epoch != self.bridge.epoch:
+            self._epoch = self.bridge.epoch
             self._invalidate_readings()
 
         self.values["timestamp"] = datetime.now()
@@ -101,14 +101,14 @@ class SensorUARTBridge(SensorI2C):
         self._update_light()
 
     def _update_motion(self):
-        imu_recent = self.control_uart.latest("bmi270")
-        mag_recent = self.control_uart.latest("bmm150")
+        imu_recent = self.bridge.latest("bmi270")
+        mag_recent = self.bridge.latest("bmm150")
         self.motion_sensor["ACC"] = imu_recent is not None
         self.motion_sensor["GYRO"] = imu_recent is not None
         self.motion_sensor["MAG"] = mag_recent is not None
 
-        imu_samples = self.control_uart.drain("bmi270")
-        mag_samples = self.control_uart.drain("bmm150")
+        imu_samples = self.bridge.drain("bmi270")
+        mag_samples = self.bridge.drain("bmm150")
         if imu_recent is None:
             imu_samples.clear()
         if mag_recent is None:
@@ -281,7 +281,7 @@ class SensorUARTBridge(SensorI2C):
 
     async def _calibrate_gyro(self):
         try:
-            await self.control_uart.calibrate_gyro()
+            await self.bridge.calibrate_gyro()
             self._gyro_calibration_ready = True
             self._previous_imu = None
             self._gyro_intervals.clear()
@@ -309,7 +309,7 @@ class SensorUARTBridge(SensorI2C):
         super().quit()
 
     def _update_baro(self):
-        baro = self.control_uart.latest("bmp580")
+        baro = self.bridge.latest("bmp580")
         if self._new_sample(baro) is not None:
             self.sensor["i2c_baro_temp"].pressure = baro.values["pressure_hpa"]
             self.sensor["i2c_baro_temp"].temperature = baro.values["temperature_c"]
@@ -328,7 +328,7 @@ class SensorUARTBridge(SensorI2C):
                 self.values[key] = np.nan
 
     def _update_light(self):
-        light = self.control_uart.latest("ltr308als")
+        light = self.bridge.latest("ltr308als")
         if self._new_sample(light) is not None:
             self.sensor["lux"].lux = light.values["lux"]
             self.read_light()
