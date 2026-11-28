@@ -316,8 +316,14 @@ If you just added the group memberships, log out and back in before continuing.
 
 Connect the GNSS module's I2C and interrupt signals according to its voltage
 requirements. The default connections on Raspberry Pi are `/dev/i2c-1` at
-address `0x24` and BCM GPIO 17 for the interrupt. From the repository root, use
-the application's GPIO detector to select the chip for the package build.
+address `0x24` and BCM GPIO 17 for the interrupt.
+
+When you select Sony CXD56xx in `./install.sh`, the installer uses the
+application's GPIO detector and rebuilds `rpi-cxd56xx-gnss` with the detected
+chip path. Export `CXD56XX_GPIO_CHIP` before running the installer to select a
+specific chip.
+
+For manual installation, run the detector from the repository root.
 
 ```sh
 CXD56XX_GPIO_CHIP=$(
@@ -332,7 +338,6 @@ PY
 ) && export CXD56XX_GPIO_CHIP
 ```
 
-The installer inherits `CXD56XX_GPIO_CHIP` when run from the same shell.
 The package compiles this path into the driver. If the path changes after
 installation, run the pip command below again with `--force-reinstall`.
 For other wiring settings, follow the package's
@@ -345,7 +350,6 @@ CXD56XX_GPIO_CHIP="${CXD56XX_GPIO_CHIP:?Resolve the GPIO chip first}" \
     python -m pip install --no-cache-dir rpi-cxd56xx-gnss
 ```
 
-`./install.sh` installs the same PyPI package when Sony CXD56xx is selected.
 The pip package does not modify `config.txt`.
 The installer automatically enables I2C at 400kHz without asking
 `Configure I2C at 400kHz?`, reusing an existing baudrate setting without adding

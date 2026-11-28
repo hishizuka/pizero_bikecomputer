@@ -474,11 +474,31 @@ if [[ "$gps_backend" != "none" ]]; then
         echo "🔧 Installing Sony CXD56xx GNSS packages..."
         install_i2c_support_packages
         sudo apt install -y build-essential python3-dev gpiod
-        pip install --no-cache-dir rpi-cxd56xx-gnss azarashi
         sudo usermod -aG i2c,gpio "$TARGET_USER"
+        cxd56xx_gpio_chip="${CXD56XX_GPIO_CHIP:-}"
+        if [[ -z "$cxd56xx_gpio_chip" ]]; then
+            # Use the GPIO group immediately, including after a group membership change.
+            if ! cxd56xx_gpio_chip=$(
+                cd -- "$pgm_dir" &&
+                    sudo -u "$TARGET_USER" -g gpio -- /usr/bin/python3 - <<'PY'
+from modules.helper.gpio import detect_gpio
+
+line = detect_gpio().resolve(17)
+if line is None:
+    raise SystemExit(1)
+print(line[0])
+PY
+            ); then
+                echo "Could not resolve BCM GPIO 17 for Sony CXD56xx. Check gpiodetect and gpioinfo, or set CXD56XX_GPIO_CHIP." >&2
+                exit 1
+            fi
+        fi
+        echo "ℹ️ Sony CXD56xx interrupt GPIO chip: $cxd56xx_gpio_chip"
+        CXD56XX_GPIO_CHIP="$cxd56xx_gpio_chip" pip install --no-cache-dir \
+            --no-binary=rpi-cxd56xx-gnss --force-reinstall rpi-cxd56xx-gnss
+        pip install --no-cache-dir azarashi
         enable_i2c_interface
         echo "✅ Sony CXD56xx GNSS packages installed successfully."
-        echo "ℹ️ Check the GPIO settings before starting the application."
         echo "   See the Sony CXD56xx section in doc/software_installation.md, then reboot."
     fi
 
