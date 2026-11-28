@@ -1,320 +1,258 @@
+"""Select the display heading from synchronized gyro and magnetic observations."""
+
 import math
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
-from numbers import Real
+from statistics import median
 
 from .geo import get_angle_difference
-from .magnetic_heading_confirmation import MagneticHeadingConfirmation
 
 
 @dataclass(frozen=True)
 class HeadingFusionResult:
-    heading_gps_quality: float
     heading_deg: float
     heading_source: str
-    heading_selection_reason: str = "LEGACY"
-    heading_magnetic_state: str = "UNVERIFIED"
+    heading_selection_reason: str
+    heading_magnetic_state: str
+
+
+@dataclass
+class _YawReference:
+    offset: float
+    observed_at: float
 
 
 class HeadingFusion:
-    G_FALLBACK_MIN_QUALITY = 0.2
-    G_FALLBACK_MIN_SPEED_MPS = 2.0
-    G_WHEEL_MIN_SPEED_MPS = 1.0
-    G_WHEEL_SPEED_ERROR_MPS = 1.0
-    G_WHEEL_SPEED_ERROR_FRACTION = 0.15
-    G_LEARNING_MIN_SPEED_MPS = 5.0
-    G_REANCHOR_SAMPLES = 5
-    G_REANCHOR_ERROR_DEG = 5.0
-    G_REANCHOR_TURN_DEG_S = 1.5
-    G_REANCHOR_MAX_AGE_S = 1.5
-    GPS_FULL_QUALITY_SPEED_MPS = 5.0
-    GPS_GOOD_ERROR_M = 3.0
-    GPS_MAX_ERROR_M = 20.0
-    SOURCE_MIN_QUALITY = 0.05
-    MAX_AGE_S = 3.0
+    G_MAX_MAG_AGE_S = 1.5
+    G_MAGNETIC_WINDOW_S = 2.0
+    G_MAGNETIC_HISTORY_S = 3.0
+    G_FIELD_HISTORY_S = 30.0
+    G_MAGNETIC_TIME_CONSTANT_S = 20.0
+    G_MAGNETIC_STEP_DEG_S = 0.15
+    G_MAX_TURN_DEG_S = 15.0
+    G_MAX_TILT_DEG = 8.0
+    G_FIELD_CHANGE_UT = 6.0
+    G_REJECT_DEG = 20.0
+    G_MAGNETIC_JUMP_DEG = 30.0
+    G_RECOVER_DEG = 8.0
 
-    def __init__(self, gps_speed_cutoff, *, magnetic_primary=False):
-        self.gps_speed_cutoff = gps_speed_cutoff
-        self.magnetic_primary = magnetic_primary
-        self.magnetic_confirmation = MagneticHeadingConfirmation()
-        self._reanchor_history = deque(maxlen=self.G_REANCHOR_SAMPLES)
+    def __init__(self):
+        self.reset()
 
     def reset(self):
-        self.magnetic_confirmation.reset()
-        self._reanchor_history.clear()
+        self._segment = None
+        self._reference = None
+        self._checked = None
+        self._window = deque()
+        self._fields = deque()
+        self._turn = deque()
+        self._last_sample = None
+        self._fault_phase = None
+        self._heading_before_gap = math.nan
+        self.magnetic_rejected = False
+        self.magnetic_state = "UNVERIFIED"
+        self.magnetic_residual = math.nan
+        self.yaw_diagnostics = ("NO_REFERENCE", None)
 
-    def acknowledge_magnetic_recovery(self):
-        # The synchronized gate already required distinct consistent observations.
-        self.magnetic_confirmation.externally_rejected = False
+    def _field_normal(self, field):
+        return (
+            math.isfinite(field)
+            and field > 0
+            and (
+                not self._fields
+                or abs(field - median(value for _, value in self._fields))
+                <= self.G_FIELD_CHANGE_UT
+            )
+        )
 
-    def confirm_magnetic_reanchor(
-        self,
-        *,
-        eligible,
-        inputs,
-        heading_deg,
-        observation_id,
-        wheel_speed,
-        wheel_available,
-        position_state,
-        now,
-    ):
-        timestamp = inputs["heading_gps_timestamp"]
-        age = (
-            (now - timestamp).total_seconds()
-            if isinstance(timestamp, datetime)
-            else math.inf
-        )
-        error = get_angle_difference(heading_deg, inputs["heading_gps_deg"])
-        valid = (
-            eligible
-            and wheel_available
-            and self.wheel_speed_matches(wheel_speed, inputs["gps_speed"])
-            and wheel_speed >= self.G_LEARNING_MIN_SPEED_MPS
-            and inputs["gps_speed"] >= self.G_LEARNING_MIN_SPEED_MPS
-            and inputs["gps_mode"] >= 3
-            and position_state == 1
-            and inputs["heading_gps_quality"] >= 0.8
-            and 0 <= age <= self.G_REANCHOR_MAX_AGE_S
-            and self._finite(error)
-            and abs(error) <= self.G_REANCHOR_ERROR_DEG
-        )
-        if not valid:
-            self._reanchor_history.clear()
+    def _observe(self, sample, now_s, correct_phase):
+        key = (sample.checked_epoch, sample.checked_seq)
+        if key == self._checked:
             return False
-        if self._reanchor_history:
-            previous_time, previous_heading, previous_id = self._reanchor_history[-1]
-            if timestamp == previous_time or observation_id == previous_id:
-                return False
-            dt = (timestamp - previous_time).total_seconds()
-            turn = abs(
-                get_angle_difference(inputs["heading_gps_deg"], previous_heading)
-            )
-            if (
-                not 0 < dt <= self.G_REANCHOR_MAX_AGE_S
-                or turn > self.G_REANCHOR_TURN_DEG_S * dt
-            ):
-                self._reanchor_history.clear()
-        self._reanchor_history.append(
-            (timestamp, inputs["heading_gps_deg"], observation_id)
-        )
-        return len(self._reanchor_history) == self.G_REANCHOR_SAMPLES
-
-    def wheel_speed_matches(self, wheel_speed, gps_speed):
-        return (
-            self._finite(wheel_speed)
-            and self._finite(gps_speed)
-            and abs(wheel_speed - gps_speed)
-            <= max(
-                self.G_WHEEL_SPEED_ERROR_MPS,
-                self.G_WHEEL_SPEED_ERROR_FRACTION * wheel_speed,
-            )
-        )
-
-    def learning_allowed(self, *, wheel_speed, wheel_available, gps_speed):
-        return (
-            wheel_available
-            and self.wheel_speed_matches(wheel_speed, gps_speed)
-            and wheel_speed >= self.G_LEARNING_MIN_SPEED_MPS
-            and gps_speed >= self.G_LEARNING_MIN_SPEED_MPS
-            and not self.magnetic_confirmation.externally_rejected
-        )
-
-    @staticmethod
-    def _finite(value):
-        return isinstance(value, Real) and math.isfinite(value)
-
-    @staticmethod
-    def _clamp(value):
-        return min(1.0, max(0.0, value))
-
-    def _age_quality(self, timestamp, now):
-        if not isinstance(timestamp, datetime):
-            return 0.0
-        age_s = (now - timestamp).total_seconds()
-        if age_s < 0:
-            return 0.0
-        return self._clamp(1.0 - age_s / self.MAX_AGE_S)
-
-    def gps_quality(
-        self,
-        heading_gps_deg,
-        heading_gps_timestamp,
-        gps_speed,
-        gps_mode,
-        gps_epx,
-        gps_epy,
-        now,
-    ):
-        if (
-            not self._finite(heading_gps_deg)
-            or not self._finite(gps_mode)
-            or gps_mode < 3
+        if sample.magnetic_observed_at is None or not (
+            math.isfinite(sample.magnetic_phase_deg)
+            and math.isfinite(sample.magnetic_yaw_deg)
         ):
-            return 0.0
-
-        if self._finite(gps_speed):
-            if gps_speed <= self.gps_speed_cutoff:
-                return 0.0
-            speed_range = self.GPS_FULL_QUALITY_SPEED_MPS - self.gps_speed_cutoff
-            speed_quality = self._clamp(
-                (gps_speed - self.gps_speed_cutoff) / speed_range
-            )
-        else:
-            # The timestamp proves this retained heading was produced while moving.
-            speed_quality = 1.0
-
-        errors = [value for value in (gps_epx, gps_epy) if self._finite(value)]
-        if errors:
-            horizontal_error = max(errors)
-            error_range = self.GPS_MAX_ERROR_M - self.GPS_GOOD_ERROR_M
-            error_quality = self._clamp(
-                (self.GPS_MAX_ERROR_M - horizontal_error) / error_range
-            )
-        else:
-            error_quality = 0.5
-
-        return (
-            speed_quality
-            * error_quality
-            * self._age_quality(heading_gps_timestamp, now)
+            return False
+        at = sample.magnetic_observed_at.timestamp()
+        if (
+            not 0 <= now_s - at <= self.G_MAX_MAG_AGE_S
+            or sample.magnetic_segment != self._segment
+        ):
+            return False
+        previous = self._last_sample
+        if previous is not None and at <= previous[0]:
+            return False
+        self._checked = key
+        self._last_sample = (at, sample.magnetic_phase_deg, sample.magnetic_yaw_deg)
+        if previous is not None and at - previous[0] > self.G_MAX_MAG_AGE_S:
+            self._window.clear()
+            self._turn.clear()
+            previous = None
+        heading = correct_phase(sample.magnetic_phase_deg)
+        reference = self._reference
+        offset = (heading - sample.magnetic_yaw_deg) % 360
+        residual = (
+            get_angle_difference(offset, reference.offset)
+            if reference is not None
+            else get_angle_difference(heading, self._heading_before_gap)
         )
+        self.magnetic_residual = residual
+        if previous is not None and reference is not None:
+            previous_offset = correct_phase(previous[1]) - previous[2]
+            jump = abs(get_angle_difference(offset, previous_offset))
+            if jump > self.G_MAGNETIC_JUMP_DEG and abs(residual) > self.G_REJECT_DEG:
+                self._fault_phase = sample.magnetic_phase_deg
+                self.magnetic_rejected = True
+                self._window.clear()
+                self.magnetic_state = "REJECTED"
+                return False
+        while self._fields and at - self._fields[0][0] > self.G_FIELD_HISTORY_S:
+            self._fields.popleft()
+        normal_field = self._field_normal(sample.magnetic_field_ut)
+        if math.isfinite(sample.magnetic_field_ut) and sample.magnetic_field_ut > 0:
+            self._fields.append((at, sample.magnetic_field_ut))
+
+        while len(self._turn) > 1 and at - self._turn[1][0] >= 1.0:
+            self._turn.popleft()
+        self._turn.append((at, sample.magnetic_yaw_deg))
+        span = at - self._turn[0][0]
+        if span >= 0.8:
+            yaws = [yaw for _, yaw in self._turn]
+            turning = max(yaws) - min(yaws) > self.G_MAX_TURN_DEG_S * span
+        else:
+            turning = (
+                sample.delta_time_s > 0
+                and abs(sample.delta_heading_deg)
+                > self.G_MAX_TURN_DEG_S * sample.delta_time_s
+            )
+        if turning or abs(sample.tilt_correction_deg) > self.G_MAX_TILT_DEG:
+            self._window.clear()
+            self.magnetic_state = "TURN_HOLD"
+            return False
+
+        limit = self.G_REJECT_DEG
+        if self.magnetic_rejected:
+            elapsed = at - reference.observed_at if reference is not None else 0.0
+            limit = min(limit, self.G_RECOVER_DEG + 0.06 * elapsed)
+        still_faulty = (
+            reference is None
+            and self._fault_phase is not None
+            and abs(get_angle_difference(sample.magnetic_phase_deg, self._fault_phase))
+            < self.G_MAGNETIC_JUMP_DEG
+        )
+        if (reference is not None or still_faulty) and abs(residual) > limit:
+            self._window.clear()
+            self.magnetic_rejected = True
+            self.magnetic_state = "REJECTED"
+            return False
+        if not normal_field:
+            self.magnetic_state = "FIELD_OUTLIER"
+            return False
+
+        self._window.append((at, sample.magnetic_phase_deg, sample.magnetic_yaw_deg))
+        while self._window and at - self._window[0][0] > self.G_MAGNETIC_HISTORY_S:
+            self._window.popleft()
+        while (
+            len(self._window) > 1
+            and at - self._window[1][0] >= self.G_MAGNETIC_WINDOW_S
+        ):
+            self._window.popleft()
+        if len(self._window) < 3 or at - self._window[0][0] < self.G_MAGNETIC_WINDOW_S:
+            self.magnetic_state = "CHECKING"
+            return False
+        offsets = [
+            get_angle_difference(correct_phase(phase) - yaw, offset)
+            for _, phase, yaw in self._window
+        ]
+        centre = median(offsets)
+        if median(abs(value - centre) for value in offsets) > self.G_RECOVER_DEG / 2:
+            self.magnetic_state = "INCONSISTENT"
+            return False
+        candidate = (offset + centre) % 360
+        if reference is not None:
+            # A stable observation can still drift. Bound the magnetic adjustment.
+            dt = min(at - reference.observed_at, 1.0)
+            correction = get_angle_difference(candidate, reference.offset)
+            gain = -math.expm1(-dt / self.G_MAGNETIC_TIME_CONSTANT_S)
+            slew = self.G_MAGNETIC_STEP_DEG_S * dt
+            candidate = (
+                reference.offset + max(-slew, min(slew, gain * correction))
+            ) % 360
+        self._reference = _YawReference(candidate, at)
+        self.magnetic_state = "RECOVERED" if self.magnetic_rejected else "ACCEPTED"
+        self.magnetic_rejected = False
+        self._fault_phase = None
+        return True
 
     def update(
         self,
         *,
-        heading_gps_deg,
-        heading_gps_timestamp,
-        gps_speed,
-        gps_mode,
-        gps_epx,
-        gps_epy,
-        heading_magnetic_deg,
-        heading_magnetic_timestamp,
-        now=None,
-        gps_position_quality_state=0,
-        wheel_speed=math.nan,
-        wheel_available=False,
-        magnetic_model_used="NONE",
-        magnetic_model_generation=0,
-        magnetic_teachers=(),
-        physical_ready=True,
-        magnetic_allowed=None,
-    ):
-        if now is None:
-            now = datetime.now()
-
-        gps_quality = self.gps_quality(
-            heading_gps_deg,
-            heading_gps_timestamp,
-            gps_speed,
-            gps_mode,
-            gps_epx,
-            gps_epy,
-            now,
-        )
-        magnetic_available = (
-            self._finite(heading_magnetic_deg)
-            and self._age_quality(heading_magnetic_timestamp, now)
-            >= self.SOURCE_MIN_QUALITY
-        )
-
-        if self.magnetic_primary:
-            return self._select_magnetic_primary(
-                gps_quality=gps_quality,
-                gps_heading=heading_gps_deg,
-                gps_speed=gps_speed,
-                position_state=gps_position_quality_state,
-                wheel_speed=wheel_speed,
-                wheel_available=wheel_available,
-                magnetic_heading=heading_magnetic_deg,
-                magnetic_available=magnetic_available,
-                now=now,
-                model_used=magnetic_model_used,
-                generation=magnetic_model_generation,
-                teachers=magnetic_teachers,
-                physical_ready=physical_ready,
-                magnetic_allowed=magnetic_allowed,
-            )
-
-        if gps_quality >= self.SOURCE_MIN_QUALITY:
-            return HeadingFusionResult(
-                gps_quality,
-                heading_gps_deg % 360.0,
-                "GPS",
-            )
-        if magnetic_available:
-            return HeadingFusionResult(
-                gps_quality,
-                heading_magnetic_deg % 360.0,
-                "MAGNETIC",
-            )
-        return HeadingFusionResult(
-            gps_quality,
-            math.nan,
-            "INVALID",
-        )
-
-    def _select_magnetic_primary(
-        self,
-        *,
-        gps_quality,
-        gps_heading,
-        gps_speed,
-        position_state,
-        wheel_speed,
-        wheel_available,
-        magnetic_heading,
-        magnetic_available,
         now,
-        model_used,
-        generation,
-        teachers,
+        motion,
+        correct_phase,
+        magnetic_heading,
+        magnetic_at,
+        magnetic_field,
+        model_ready,
         physical_ready,
-        magnetic_allowed,
     ):
-        magnetic = self.magnetic_confirmation.update(
-            now_s=now.timestamp(),
-            generation=generation,
-            model_used=model_used,
-            teachers=teachers,
-            magnetic_available=magnetic_available,
-            physical_ready=physical_ready,
-            external_allowed=magnetic_allowed,
-        )
-        if magnetic.allowed:
+        if not physical_ready:
+            self.reset()
+            self.yaw_diagnostics = ("CALIBRATING", None)
             return HeadingFusionResult(
-                gps_quality,
-                magnetic_heading % 360.0,
+                math.nan, "INVALID", "CALIBRATING", "CALIBRATING"
+            )
+
+        now_s = now.timestamp()
+        while self._fields and now_s - self._fields[0][0] > self.G_FIELD_HISTORY_S:
+            self._fields.popleft()
+        reason = "NO_GYRO"
+        if motion is not None and motion.gyro_segment != self._segment:
+            self._segment = motion.gyro_segment
+            self._reference = None
+            self._window.clear()
+            self._turn.clear()
+            self._last_sample = None
+            self._checked = None
+            # An accumulated offset discrepancy loses its reference in a new
+            # segment. Keep a confirmed magnetic jump quarantined across it.
+            self.magnetic_rejected = self._fault_phase is not None
+            self.magnetic_state = "REJECTED" if self.magnetic_rejected else "UNVERIFIED"
+        if motion is not None and math.isfinite(motion.gyro_yaw_deg):
+            used = False
+            for sample in motion.magnetic_updates or (motion,):
+                if math.isfinite(sample.tilt_correction_deg):
+                    used |= self._observe(sample, now_s, correct_phase)
+            reference = self._reference
+            if reference is not None:
+                heading = (motion.gyro_yaw_deg + reference.offset) % 360
+                self._heading_before_gap = heading
+                self.yaw_diagnostics = ("FUSED", max(0.0, now_s - reference.observed_at))
+                return HeadingFusionResult(
+                    heading,
+                    "FUSED",
+                    "SYNC_MAGNETIC" if used else "SYNC_GYRO",
+                    self.magnetic_state,
+                )
+            reason = "NO_REFERENCE"
+        elif motion is not None and motion.gyro_segment is not None:
+            reason = "GYRO_STALE"
+        self.yaw_diagnostics = (reason, None)
+
+        if (
+            not self.magnetic_rejected
+            and isinstance(magnetic_at, datetime)
+            and 0 <= now_s - magnetic_at.timestamp() <= self.G_MAX_MAG_AGE_S
+            and math.isfinite(magnetic_heading)
+            and self._field_normal(magnetic_field)
+        ):
+            source = "MAGNETIC_F1_FALLBACK" if model_ready else "MAGNETIC_RAW_FALLBACK"
+            return HeadingFusionResult(
+                magnetic_heading,
                 "MAGNETIC",
-                "MAGNETIC_PRIMARY",
-                magnetic.reason,
+                source,
+                self.magnetic_state,
             )
-        if not wheel_available or not self._finite(wheel_speed):
-            gps_reason = "WHEEL_UNAVAILABLE"
-        elif wheel_speed < self.G_WHEEL_MIN_SPEED_MPS:
-            gps_reason = "WHEEL_STOPPED"
-        elif position_state != 1:
-            gps_reason = "GPS_POSITION_UNACCEPTED"
-        elif not self._finite(gps_speed) or gps_speed < self.G_FALLBACK_MIN_SPEED_MPS:
-            gps_reason = "GPS_SLOW_OR_HELD"
-        elif gps_quality < self.G_FALLBACK_MIN_QUALITY:
-            gps_reason = "GPS_QUALITY_LOW"
-        elif not self.wheel_speed_matches(wheel_speed, gps_speed):
-            gps_reason = "GPS_WHEEL_SPEED_MISMATCH"
-        else:
-            return HeadingFusionResult(
-                gps_quality,
-                gps_heading % 360.0,
-                "GPS",
-                "GPS_FALLBACK",
-                magnetic.reason,
-            )
-        return HeadingFusionResult(
-            gps_quality,
-            math.nan,
-            "INVALID",
-            gps_reason,
-            magnetic.reason,
-        )
+        return HeadingFusionResult(math.nan, "INVALID", reason, self.magnetic_state)

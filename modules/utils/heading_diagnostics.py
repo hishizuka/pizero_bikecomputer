@@ -1,15 +1,15 @@
-"""Batch heading evidence around events without writing a sample every second."""
+"""Record heading observations and decisions for offline diagnosis."""
 
-from collections import Counter, deque
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
-import json
 import math
-from numbers import Real
 import time
 
-from modules.app_logger import app_logger
+from modules.logger.imu_db import utc_seconds
+from .gps_position_quality import GPSPositionQuality
 from .geo import get_angle_difference
+
 
 @dataclass(frozen=True)
 class _HeadingChange:
@@ -48,7 +48,6 @@ class HeadingChangeMonitor:
     G_HISTORY_S = 6.0
     G_MAX_SAMPLES = 64
     G_MIN_GPS_SPEED_MPS = 5.0
-    G_MIN_GPS_QUALITY = 0.8
     G_ALIGNMENT_S = 0.05
     G_COLUMNS = (
         "state",
@@ -137,18 +136,12 @@ class HeadingChangeMonitor:
                 history.clear()
         self._generation, self._last_clock = generation, clock
         gps_usable = (
-            all(
-                math.isfinite(inputs[key])
-                for key in (
-                    "gps_mode",
-                    "gps_speed",
-                    "heading_gps_quality",
-                )
-            )
+            all(math.isfinite(inputs[key]) for key in ("gps_mode", "gps_speed"))
             and inputs["gps_mode"] >= 3
             and inputs["gps_speed"] >= self.G_MIN_GPS_SPEED_MPS
-            and inputs["heading_gps_quality"] >= self.G_MIN_GPS_QUALITY
-            and position_state == 1
+            and GPSPositionQuality.allows_heading_reference(
+                position_state, wheel_available
+            )
         )
         gps = self._observe(
             "gps",
@@ -208,112 +201,33 @@ class HeadingChangeMonitor:
 
 
 class HeadingEventLogger:
-    G_RELATIVE_COLUMNS = {
-        "gps": HeadingChangeMonitor.G_COLUMNS,
-        "mag": HeadingChangeMonitor.G_COLUMNS,
-        "comparison": HeadingChangeMonitor.G_COMPARISON_COLUMNS,
-    }
-    G_PRE_SECONDS = 10.0
-    G_POST_SECONDS = 8.0
-    G_MAX_EVENT_SECONDS = 60.0
-    G_MIN_EMIT_SECONDS = 15.0
-    G_SUMMARY_SECONDS = 60.0
-    G_MAX_SAMPLES = 96
-    G_TURN_DEG = 5.0
-    G_CANDIDATE_TURN_DEG_S = 8.0
-    G_MIN_WHEEL_SPEED = 1.0
-    G_COLUMNS = (
-        "time",
-        "monotonic",
-        "gps_time",
-        "mag_time",
-        "gps_deg",
-        "mag_deg",
-        "f1_deg",
-        "final_deg",
-        "source",
-        "reason",
-        "mag_state",
-        "gps_quality",
-        "position_state",
-        "gps_speed",
-        "gps_mode",
-        "gps_epx",
-        "gps_epy",
-        "wheel_speed",
-        "wheel_available",
-        "learning",
-        "model",
-        "model_samples",
-        "model_generation",
-        "declination",
-        "gyro_state",
-        "gyro_allowed",
-        "gyro_epoch",
-        "gyro_seq",
-        "gyro_ts_ms",
-        "gyro_delta_deg",
-        "gyro_prediction_deg",
-        "gyro_residual_deg",
-        "pending",
-        "recovered",
-        "attitude",
-        "gyro_intervals_supported",
-        "relative",
-    )
-
-    def __init__(self):
-        self._buffer = deque(maxlen=self.G_MAX_SAMPLES)
-        self._rows = None
-        self._events = []
-        self._event_started = self._last_trigger = -math.inf
-        self._last_emit = -math.inf
-        self._last_summary = None
-        self._counts = Counter()
-        self._previous = None
-        self._active = False
-        self._event_id = 0
+    def __init__(self, imu_db=None):
+        self.imu_db = imu_db
         self._changes = HeadingChangeMonitor()
+        self._session = None
+        self._previous = None
+        self._before_start = deque(maxlen=32)
 
-    @classmethod
-    def _value(cls, value):
-        if isinstance(value, datetime):
-            return value.isoformat(timespec="milliseconds")
-        if isinstance(value, bool) or value is None:
-            return value
-        if isinstance(value, Real):
-            if not math.isfinite(value):
-                return None
-            return int(value) if isinstance(value, int) else round(float(value), 4)
-        if isinstance(value, (tuple, list)):
-            return [cls._value(item) for item in value]
-        return value
-
-    @staticmethod
-    def _json(value):
-        return json.dumps(value, separators=(",", ":"), allow_nan=False)
-
-    def _turning(self, sample):
-        previous = self._previous
-        if (
-            previous is None
-            or not sample["wheel_available"]
-            or sample["wheel_speed"] is None
-            or sample["wheel_speed"] < self.G_MIN_WHEEL_SPEED
-            or not 0 < sample["monotonic"] - previous["monotonic"] <= 2.5
-        ):
-            return False
-        if (
-            sample["gyro_delta_deg"] is not None
-            and (sample["gyro_epoch"], sample["gyro_seq"])
-            != (previous["gyro_epoch"], previous["gyro_seq"])
-            and abs(sample["gyro_delta_deg"]) >= self.G_TURN_DEG
-        ):
-            return True
-        for change in sample["relative"][:2]:
-            if change[0] == "UPDATED" and abs(change[3]) >= self.G_CANDIDATE_TURN_DEG_S:
-                return True
-        return False
+    def _record_before_start(
+        self, now, inputs, integrated, wheel_speed, wheel_available, yaw_diagnostics
+    ):
+        source = integrated["heading_source"]
+        if self._before_start and self._before_start[-1][1]["source"] == source:
+            return
+        self._before_start.append((
+            time.monotonic(),
+            dict(
+                utc_s=now.timestamp(),
+                source=source,
+                heading_deg=integrated["heading_deg"],
+                reason=integrated["heading_selection_reason"],
+                gyro_state=integrated["heading_gyro_state"],
+                fusion_reason=yaw_diagnostics[0],
+                wheel_speed=wheel_speed,
+                wheel_available=bool(wheel_available),
+                gps_speed=inputs["gps_speed"],
+            ),
+        ))
 
     def record(
         self,
@@ -331,12 +245,36 @@ class HeadingEventLogger:
         supports_gyro_intervals=False,
         physical_ready=True,
         transform_heading=None,
+        yaw_diagnostics=(None, None),
+        magnetic_rejected=False,
+        magnetic_residual=None,
+        magnetic_at=None,
     ):
+        db = self.imu_db
+        if db is None:
+            return
+        if not db.active:
+            self._record_before_start(
+                now, inputs, integrated, wheel_speed, wheel_available, yaw_diagnostics
+            )
+            return
+        if not recording:
+            return
+        if db.session != self._session:
+            for stamp, details in self._before_start:
+                db.put("event", stamp, "heading_before_start", details)
+            self._before_start.clear()
+            self._changes = HeadingChangeMonitor()
+            self._previous = None
+            self._session = db.session
         clock = time.monotonic()
-        wheel_available, learning = bool(wheel_available), bool(learning)
         relative = self._changes.update(
             now=now,
-            inputs=inputs,
+            inputs=inputs | {
+                "heading_magnetic_deg": integrated["heading_magnetic_raw_deg"],
+                "heading_magnetic_timestamp": magnetic_at,
+                "heading_magnetic_declination_deg": integrated["heading_magnetic_declination_deg"],
+            },
             position_state=integrated["gps_position_quality_state"],
             wheel_speed=wheel_speed,
             wheel_available=wheel_available,
@@ -344,152 +282,83 @@ class HeadingEventLogger:
             physical_ready=physical_ready,
             transform_heading=transform_heading,
         )
-        gyro_values = (
-            (
-                motion.magnetic_allowed,
-                motion.checked_epoch,
-                motion.checked_seq,
-                motion.checked_ts_ms,
-                motion.delta_heading_deg,
-                motion.predicted_heading_deg,
-                motion.residual_deg,
-                motion.pending_observations,
-                motion.recovered,
-            )
-            if motion is not None
-            else (None,) * 7 + (0, False)
+        source = integrated["heading_source"]
+        mag_state = integrated["heading_magnetic_state"]
+        gyro_state = integrated["heading_gyro_state"]
+        allowed = False if magnetic_rejected else (
+            True if mag_state in ("ACCEPTED", "RECOVERED") else None
         )
-        values = (
-            now,
+        prev_mag = None
+        if self._previous is not None:
+            prev_source, prev_mag, prev_allowed, prev_generation = self._previous
+            if source != prev_source:
+                db.event("source_change", previous=prev_source, current=source)
+            if allowed is False and prev_allowed is not False:
+                db.event("magnetic_rejection")
+            if generation != prev_generation:
+                db.event("calibration_reset", generation=generation)
+        self._previous = (source, mag_state, allowed, generation)
+        if mag_state == "RECOVERED" and prev_mag != mag_state:
+            db.event("magnetic_recovery")
+        estimate_at = (
+            now.timestamp() - motion.gyro_age_s
+            if source == "FUSED" and motion is not None else None
+        )
+        db.put(
+            "heading",
+            now.timestamp(),
             clock,
-            inputs["heading_gps_timestamp"],
-            inputs["heading_magnetic_timestamp"],
+            utc_seconds(inputs["heading_gps_timestamp"]),
             inputs["heading_gps_deg"],
-            inputs["heading_magnetic_deg"],
-            integrated["heading_magnetic_corrected_deg"],
+            None,
+            utc_seconds(magnetic_at),
+            integrated["heading_magnetic_raw_deg"],
+            integrated["heading_magnetic_deg"],
             integrated["heading_deg"],
-            integrated["heading_source"],
+            source,
             integrated["heading_selection_reason"],
-            integrated["heading_magnetic_state"],
-            integrated["heading_gps_quality"],
-            integrated["gps_position_quality_state"],
+            mag_state,
+            gyro_state,
+            *yaw_diagnostics,
+            None,  # Legacy error estimate.
+            None,  # The selected heading is already logged in final_deg.
+            estimate_at,
+            None,
+            None,
+            motion.gravity_residual_deg if motion is not None else None,
             inputs["gps_speed"],
             inputs["gps_mode"],
-            inputs["gps_epx"],
-            inputs["gps_epy"],
+            inputs["gps_hdop"],
+            inputs["gps_pdop"],
+            integrated["gps_position_quality_state"],
             wheel_speed,
-            wheel_available,
-            learning,
+            bool(wheel_available),
+            bool(learning),
             integrated["heading_magnetic_model_used"],
             integrated["heading_magnetic_model_samples"],
+            integrated.get("heading_magnetic_current_bin_samples"),
             generation,
-            inputs["heading_magnetic_declination_deg"],
-            integrated["heading_gyro_state"],
-            *gyro_values,
-            attitude,
+            integrated["heading_magnetic_declination_deg"],
             bool(supports_gyro_intervals),
-            relative,
-        )
-        row = [self._value(value) for value in values]
-        sample = dict(zip(self.G_COLUMNS, row, strict=True))
-        if not recording:
-            if self._active:
-                self.flush("ride_end")
-            self._active = False
-            self._last_summary = None
-            self._counts.clear()
-            self._previous = sample
-            self._buffer.append(row)
-            return
-
-        reasons = []
-        previous = self._previous
-        if not self._active:
-            reasons.append("ride_start")
-            self._last_summary = clock
-        else:
-            if sample["source"] != previous["source"]:
-                reasons.append("source_change")
-            if (
-                sample["gyro_allowed"] is False
-                and previous["gyro_allowed"] is not False
-            ):
-                reasons.append("magnetic_rejection")
-            if sample["recovered"]:
-                reasons.append("magnetic_recovery")
-            if sample["gyro_state"] == "REANCHORED_GPS":
-                reasons.append("gps_reanchor")
-            if sample["mag_state"] == "ABSOLUTE_HOLD" != previous["mag_state"]:
-                reasons.append("absolute_hold")
-            if sample["model_generation"] != previous["model_generation"]:
-                reasons.append("calibration_reset")
-        if self._turning(sample):
-            reasons.append("turn")
-        self._active = True
-        self._previous = sample
-        self._counts["samples"] += 1
-        self._counts["source:" + sample["source"]] += 1
-        self._counts["gyro:" + sample["gyro_state"]] += 1
-        self._counts["learning"] += int(learning)
-        while self._buffer and clock - self._buffer[0][1] > self.G_PRE_SECONDS:
-            self._buffer.popleft()
-        if reasons:
-            if self._rows is None:
-                self._rows = deque(self._buffer, maxlen=self.G_MAX_SAMPLES)
-                self._event_started = clock
-            # Consecutive turn samples extend the window, not the event list.
-            if reasons != ["turn"] or not self._events:
-                self._events.append([sample["time"], reasons])
-            self._last_trigger = clock
-        if self._rows is not None:
-            self._rows.append(row)
-            if clock - self._last_emit >= self.G_MIN_EMIT_SECONDS and (
-                clock - self._last_trigger >= self.G_POST_SECONDS
-                or clock - self._event_started >= self.G_MAX_EVENT_SECONDS
-            ):
-                self.flush("window_end")
-        self._buffer.append(row)
-        if clock - self._last_summary >= self.G_SUMMARY_SECONDS:
-            self._summary(sample)
-            self._last_summary = clock
-
-    def _summary(self, sample):
-        app_logger.info(
-            "[HEADING-STATS] %s",
-            self._json(
-                {
-                    "time": sample["time"],
-                    "counts": dict(self._counts),
-                    "latest": sample,
-                    "relative_columns": self.G_RELATIVE_COLUMNS,
-                }
+            allowed,
+            *(attitude or (None,) * 7),
+            *(
+                (
+                    motion.checked_epoch,
+                    motion.checked_seq,
+                    motion.checked_ts_ms,
+                    motion.delta_heading_deg,
+                    motion.delta_time_s,
+                    None,  # Legacy magnetic gate prediction column.
+                    magnetic_residual,
+                    motion.pending_observations,
+                    motion.magnetic_field_ut,
+                    motion.tilt_correction_deg,
+                    motion.gravity_correction_deg,
+                    *(motion.gyro_bias_rad_s or (None, None, None)),
+                )
+                if motion is not None
+                else (None,) * 14
             ),
+            *relative,
         )
-        self._counts.clear()
-
-    def flush(self, reason="shutdown"):
-        if self._rows is None:
-            return
-        self._event_id += 1
-        payload = {
-            "version": 2,
-            "id": self._event_id,
-            "end": reason,
-            "events": self._events,
-            "columns": self.G_COLUMNS,
-            "attitude_columns": (
-                "fixed_pitch_rad",
-                "fixed_roll_rad",
-                "pitch_rad",
-                "roll_rad",
-                "acc_mod_g",
-                "gyro_mod_rad_s",
-                "mag_corrected_axes_uT",
-            ),
-            "samples": list(self._rows),
-            "relative_columns": self.G_RELATIVE_COLUMNS,
-        }
-        app_logger.info("[HEADING-EVENT] %s", self._json(payload))
-        self._rows = None
-        self._events = []
-        self._last_emit = time.monotonic()

@@ -2,7 +2,8 @@ import math
 from collections import deque
 from dataclasses import dataclass
 from enum import IntEnum
-from numbers import Real
+
+from modules.utils import is_finite_number
 
 
 class DistanceSource(IntEnum):
@@ -58,12 +59,23 @@ class GPSPositionQuality:
         self._recovery_samples = 0
 
     @staticmethod
-    def _finite(value):
-        return isinstance(value, Real) and math.isfinite(value)
+    def allows_heading_reference(state, wheel_available):
+        return state == GPSPositionQualityState.ACCEPTED or (
+            not wheel_available and state == GPSPositionQualityState.UNVERIFIED
+        )
 
     @staticmethod
     def _is_wheel_source(distance_source):
         return distance_source in (DistanceSource.ANT, DistanceSource.BLE)
+
+    @classmethod
+    def distances_consistent(cls, distance_error, distance_ratio):
+        return (
+            is_finite_number(distance_error)
+            and is_finite_number(distance_ratio)
+            and abs(distance_error) <= cls.RECOVERY_MAX_ERROR_M
+            and cls.RECOVERY_LOW_RATIO <= distance_ratio <= cls.RECOVERY_HIGH_RATIO
+        )
 
     def reset(self):
         self._samples.clear()
@@ -91,9 +103,9 @@ class GPSPositionQuality:
             self._clear_window()
         self._wheel_source = distance_source
         if (
-            not self._finite(wheel_step_m)
-            or not self._finite(gps_step_m)
-            or not self._finite(dt_s)
+            not is_finite_number(wheel_step_m)
+            or not is_finite_number(gps_step_m)
+            or not is_finite_number(dt_s)
             or wheel_step_m < 0
             or wheel_step_m > self.MAX_WHEEL_STEP_M
             or gps_step_m < 0
@@ -150,12 +162,7 @@ class GPSPositionQuality:
                 distance_error >= self.REJECT_MIN_ERROR_M
                 and distance_ratio >= self.REJECT_HIGH_RATIO
             )
-            recovery_stable = (
-                abs(distance_error) <= self.RECOVERY_MAX_ERROR_M
-                and self.RECOVERY_LOW_RATIO
-                <= distance_ratio
-                <= self.RECOVERY_HIGH_RATIO
-            )
+            recovery_stable = self.distances_consistent(distance_error, distance_ratio)
 
         if trigger:
             self._rejected = True

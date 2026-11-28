@@ -154,9 +154,6 @@ class UARTBridge(Bridge):
         self.queue_drops = {name: 0 for name in self._sample_queues}
         self.motion_control_boundary = None
         self.sensor_protocol = None
-        self.gyro_status = {}
-        self._gyro_calibration_event = asyncio.Event()
-        self._gyro_calibration_started = False
 
     def _start(self) -> None:
         self.task = asyncio.create_task(self.run())
@@ -181,9 +178,7 @@ class UARTBridge(Bridge):
         for samples in self._sample_queues.values():
             samples.clear()
         self.motion_control_boundary = None
-        self.gyro_status.clear()
         self.sensor_protocol = None
-        self._gyro_calibration_event.set()
 
     def drain(self, sensor):
         samples = self._sample_queues[sensor]
@@ -255,15 +250,6 @@ class UARTBridge(Bridge):
     def _handle_status(self, fields):
         if fields.get("svc") == "imu":
             app_logger.debug("control UART imu status: %s", fields)
-        elif fields.get("svc") == "gyro":
-            self.gyro_status = fields
-            if fields.get("state") == "running":
-                self._gyro_calibration_started = True
-            if self._gyro_calibration_started and fields.get("state") in {
-                "done",
-                "failed",
-            }:
-                self._gyro_calibration_event.set()
         elif fields.get("svc") == "sensors":
             self.sensor_protocol = fields.get("proto")
         elif fields.get("svc") == "sensor" and "sensor" in fields:
@@ -367,24 +353,6 @@ class UARTBridge(Bridge):
                 # A concurrent write failure may bypass awaiting a receive error.
                 if future.done() and not future.cancelled():
                     future.exception()
-
-    async def calibrate_gyro(self):
-        self._gyro_calibration_event.clear()
-        self._gyro_calibration_started = False
-        self.gyro_status.clear()
-        epoch = self.epoch
-        try:
-            await self._request("sensors gyro calibrate", "OK", "gyro", "calibrate")
-            await asyncio.wait_for(self._gyro_calibration_event.wait(), 35.0)
-            if self.epoch != epoch or self.gyro_status.get("state") != "done":
-                raise RuntimeError("gyro calibration did not complete")
-        except (asyncio.CancelledError, TimeoutError):
-            if self.connected and self.epoch == epoch:
-                try:
-                    await self._request("sensors gyro cancel", "OK", "gyro", "cancel")
-                except (TimeoutError, ConnectionError, RuntimeError):
-                    pass
-            raise
 
     async def set_sensor_period(self, period_ms):
         await self._request(f"sensors period {period_ms}", "OK", "sensors", "period")

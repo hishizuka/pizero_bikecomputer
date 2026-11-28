@@ -13,7 +13,6 @@ import numpy as np
 
 from modules.app_logger import app_logger
 from modules.helper.state import WHEEL_CIRCUMFERENCE_AUTO_STATUS
-from modules.logger import G_MAGNETIC_HEADING_COLUMNS
 from modules.logger.imu_db import ImuDB
 from modules.utils.crdp import rdp
 from modules.utils.cmd import exec_cmd
@@ -303,7 +302,12 @@ class LoggerCore:
                 self._SQL_COMMIT_INTERVAL_SEC,
             )
         self.sensor = sensor_core.SensorCore(self.config)
+        self.sensor.imu_db = self.imu_db
         self.sensor.sensor_gps.imu_db = self.imu_db
+        self.sensor.heading_diagnostics.imu_db = self.imu_db
+        self.sensor.sensor_i2c.imu_db = self.imu_db
+        self.sensor.sensor_i2c._heading_yaw.imu_db = self.imu_db
+        self.sensor.magnetic_heading_correction.imu_db = self.imu_db
         self.course = Course(self.config)
         self.logger_csv = logger_csv.LoggerCsv(self.config)
         self.logger_fit = logger_fit.LoggerFit(self.config)
@@ -430,10 +434,7 @@ class LoggerCore:
             self._maybe_log_perf_sql_worker_window()
 
     def init_db(self):
-        heading_columns = ",\n      ".join(
-            f"{name} {sql_type}" for name, sql_type in G_MAGNETIC_HEADING_COLUMNS
-        )
-        self.create_table_sql = f"""CREATE TABLE BIKECOMPUTER_LOG(
+        self.create_table_sql = """CREATE TABLE BIKECOMPUTER_LOG(
       timestamp DATETIME,
       lap INTEGER,
       timer INTEGER,
@@ -456,7 +457,6 @@ class LoggerCore:
       gps_position_distance_error FLOAT,
       distance_source INTEGER,
       heading_gps_deg INTEGER,
-      heading_gps_quality FLOAT,
       gps_epx FLOAT,
       gps_epy FLOAT,
       gps_epv FLOAT,
@@ -517,8 +517,7 @@ class LoggerCore:
       lap_power_count INTEGER,
       lap_power_sum INTEGER,
       avg_power_count INTEGER,
-      avg_power_sum INTEGER,
-      {heading_columns}
+      avg_power_sum INTEGER
     )"""
         declarations = (
             self.create_table_sql.split("(", 1)[1].rsplit(")", 1)[0].split(",")
@@ -1007,7 +1006,6 @@ class LoggerCore:
             value["gps_position_distance_error"],
             value["distance_source"],
             value["heading_gps_deg"],
-            value["heading_gps_quality"],
             self.sensor.values["GPS"]["epx"],
             self.sensor.values["GPS"]["epy"],
             self.sensor.values["GPS"]["epv"],
@@ -1077,7 +1075,6 @@ class LoggerCore:
             self.average["lap"]["power"]["sum"],
             self.average["entire"]["power"]["count"],
             self.average["entire"]["power"]["sum"],
-            *(value[name] for name, _ in G_MAGNETIC_HEADING_COLUMNS),
         )
         placeholders = ",".join(["?"] * len(sql_values))
         sql = (f"INSERT INTO BIKECOMPUTER_LOG VALUES({placeholders})", sql_values)

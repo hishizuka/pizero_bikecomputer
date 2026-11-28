@@ -1,5 +1,4 @@
-from datetime import datetime
-from importlib import import_module
+from datetime import datetime, timedelta
 import asyncio
 import math
 import time
@@ -7,46 +6,52 @@ import time
 import numpy as np
 
 from modules.app_logger import app_logger
-from modules.board_config import BridgeType, I2CDevice
+from modules.board_config import BridgeType
 from modules.utils.altitude import TOTAL_ASCENT_THRESHOLD, update_altitude_reference
 from .sensor import Sensor
-from .sensor_imu import G, SensorIMU
-from modules.utils.sensor_samples import AccelerationSample, MagneticSample
-from .i2c.detection import detect_bhi3, i2c_addr_present as _i2c_addr_present
+from modules.utils.sensor_samples import AccelerationSample, TemperatureSample
+from .sensor_imu import G as G
+from .sensor_imu import GyroInterval, MotionUpdate, SensorIMU
+from .i2c.detection import detect_sensors
+from .i2c.polled_gyro import PolledGyro
+
+_BMI270_OFFSET_RAD_S = math.radians(0.061)
 
 # I2C
+_BAROMETER_SETTINGS = {
+    "BMP581": {
+        "odr_hz": 45,
+        "pressure_oversampling": 32,
+        "temperature_oversampling": 2,
+        "pressure_iir": 63,
+        "temperature_iir": 1,
+    },
+    "BMP3XX": {
+        "odr_hz": 12.5,
+        "pressure_oversampling": 32,
+        "temperature_oversampling": 2,
+        "pressure_iir": 15,
+    },
+}
 _SENSOR_I2C = False
 try:
-    import smbus2
-    _SENSOR_I2C = True
+    import smbus2  # noqa: F401
 except ImportError:
     pass
-if _SENSOR_I2C:
+else:
+    _SENSOR_I2C = True
     app_logger.info("  I2C")
 
-# I2C addresses for Cython-based helpers (keep in sync with corresponding C headers).
-BMP5_I2C_ADDRS = (0x46, 0x47)
-BMP5_I2C_ADDR = BMP5_I2C_ADDRS[0]
-BMI270_I2C_ADDRS = (0x68, 0x69)
-BMI270_I2C_ADDR = BMI270_I2C_ADDRS[0]
-BMM150_I2C_ADDRS = (0x10, 0x11, 0x12, 0x13)
-BMM150_I2C_ADDR = BMM150_I2C_ADDRS[0]
-BMM350_I2C_ADDR = 0x14
+
+def _next_due(due, interval):
+    return due + (math.floor((time.monotonic() - due) / interval) + 1) * interval
 
 
 class SensorI2C(SensorIMU, Sensor):
-    sensor = {}
-    available_sensors = {
-        "PRESSURE": {},
-        "MOTION": {},  # includes acc, gyro and mag
-        "LIGHT": {},
-        "UV": {},
-        "GAS": {},
-        "BUTTON": {},
-        "BATTERY": {},
-    }
     elements = (
         "temperature",
+        "baro_temperature",
+        "imu_temperature",
         "pressure_raw",
         "pressure_mod",
         "pressure",
@@ -96,6 +101,8 @@ class SensorI2C(SensorIMU, Sensor):
         self.median_val = {}
         self.average_val = {}
         self.sensor = {}
+        self._i2c_imu_name = None
+        self._i2c_baro_name = None
         self.available_sensors = {
             "PRESSURE": {},
             "MOTION": {},
@@ -111,13 +118,8 @@ class SensorI2C(SensorIMU, Sensor):
             self.sensor_label["MAG"] = "BMM150"
         elif not _SENSOR_I2C:
             return
-        elif self.config.board_preset.i2c_sensors is None:
-            self.detect_sensors()
-            self.set_sensors()
         else:
-            self._init_configured_sensors()
-
-        # self.reset()
+            self._init_i2c_sensors()
 
         restored_sealevel_pa = self.config.state.get_value("sealevel_pa", None)
         if restored_sealevel_pa is not None:
@@ -132,291 +134,134 @@ class SensorI2C(SensorIMU, Sensor):
 
         self.restore_motion()
 
-    def _init_configured_sensors(self):
-        initializers = {
-            I2CDevice.BHI3: self._enable_bhi3,
-            I2CDevice.VCNL4040: self._enable_vcnl4040,
-            I2CDevice.LTR308ALS: self._enable_ltr308als,
-            I2CDevice.BMP581: self._enable_bmp581,
-            I2CDevice.BMI270: self._enable_bmi270,
-            I2CDevice.BMM150: self._enable_bmm150,
-            I2CDevice.LSM6DS3TRC: self._enable_lsm6ds3trc,
-        }
-
-        for choice in self.config.board_preset.i2c_sensors:
-            detected = False
-            for device in choice.candidates:
-                if initializers[device]():
-                    detected = True
-                    break
-            if choice.required and not detected:
-                names = ", ".join(device.value for device in choice.candidates)
-                app_logger.warning(f"Required I2C sensor not detected: {names}")
-
-        self.set_sensors()
-        self.print_sensors()
-
-    def _enable_bhi3(self):
-        self.set_bhi3_s()
-        return self.available_sensors["MOTION"].get("BHI3_S", False)
-
-    def _enable_vcnl4040(self):
-        detected = self.detect_light_vncl4040()
-        self.available_sensors["LIGHT"]["VCNL4040"] = detected
-        return detected
-
-    def _enable_ltr308als(self):
-        detected = self.detect_light_ltr308als()
-        self.available_sensors["LIGHT"]["LTR308ALS"] = detected
-        return detected
-
-    def _enable_bmp581(self):
-        detected = self.detect_pressure_bmp581()
-        self.available_sensors["PRESSURE"]["BMP581"] = detected
-        return detected
-
-    def _enable_bmi270(self):
-        detected = self.detect_motion_bmi270()
-        self.available_sensors["MOTION"]["BMI270"] = detected
-        if detected:
-            self.motion_sensor["ACC"] = True
-            self.motion_sensor["GYRO"] = True
-        return detected
-
-    def _enable_bmm150(self):
-        detected = self.detect_motion_bmm150()
-        self.available_sensors["MOTION"]["BMM150"] = detected
-        if detected:
-            self.motion_sensor["MAG"] = True
-            self.sensor_label["MAG"] = "BMM150"
-        return detected
-
-    def _enable_lsm6ds3trc(self):
-        detected = self.detect_motion_lsm6ds3trc()
-        self.available_sensors["MOTION"]["LSM6DS3TRC"] = detected
-        if detected:
-            self.motion_sensor["ACC"] = True
-            self.motion_sensor["GYRO"] = True
-        return detected
-
-    def detect_sensors(self):
-        # pressure sensors
-        self.available_sensors["PRESSURE"]["LPS3XHW"] = self.detect_pressure_lps3xhw()
-        if not self.available_sensors["PRESSURE"]["LPS3XHW"]:
-            self.available_sensors["PRESSURE"][
-                "LPS3XHW_ORIG"
-            ] = self.detect_pressure_lps3xhw_orig()
-        self.available_sensors["PRESSURE"]["BMP280"] = self.detect_pressure_bmp280()
-        if not self.available_sensors["PRESSURE"]["BMP280"]:
-            self.available_sensors["PRESSURE"][
-                "BMP280_ORIG"
-            ] = self.detect_pressure_bmp280_orig()
-        self.available_sensors["PRESSURE"]["BMP3XX"] = self.detect_pressure_bmp3xx()
-        self.available_sensors["PRESSURE"]["MS5637"] = self.detect_pressure_ms5637()
-        self.available_sensors["PRESSURE"]["BME280"] = self.detect_pressure_bme280()
-        self.available_sensors["PRESSURE"]["BMP581"] = self.detect_pressure_bmp581()
-
-        # motion sensors
-        # assume accelerometer range is 2g. moving_threshold is affected.
-        self.available_sensors["MOTION"][
-            "LSM303_ORIG"
-        ] = self.detect_motion_lsm303_orig()
-        self.available_sensors["MOTION"]["LIS3MDL"] = self.detect_motion_lis3mdl()
-        self.available_sensors["MOTION"]["LSM6DS"] = self.detect_motion_lsm6ds()
-        self.available_sensors["MOTION"]["ISM330DHCX"] = self.detect_motion_ism330dhcx()
-        self.available_sensors["MOTION"]["MMC5983MA"] = self.detect_motion_mmc5983ma()
-        self.available_sensors["MOTION"]["LSM9DS1"] = self.detect_motion_lsm9ds1()
-        self.available_sensors["MOTION"]["BMX160"] = self.detect_motion_bmx160()
-        self.available_sensors["MOTION"]["BNO055"] = self.detect_motion_bno055()
-        self.available_sensors["MOTION"]["ICM20948"] = self.detect_motion_icm20948()
-        self.available_sensors["MOTION"]["BMI270"] = self.detect_motion_bmi270()
-        self.available_sensors["MOTION"]["BMM150"] = self.detect_motion_bmm150()
-        self.available_sensors["MOTION"]["BMM350"] = self.detect_motion_bmm350()
-
-        if self.available_sensors["MOTION"]["LSM303_ORIG"]:
-            self.motion_sensor["ACC"] = True
-            self.motion_sensor["MAG"] = True
-            self.sensor_label["MAG"] = "LSM303"
-        if self.available_sensors["MOTION"]["LIS3MDL"]:
-            self.motion_sensor["MAG"] = True
-            self.sensor_label["MAG"] = "LIS3MDL"
-        if self.available_sensors["MOTION"]["LSM6DS"]:
-            self.motion_sensor["ACC"] = True
-            self.motion_sensor["GYRO"] = True
-        if self.available_sensors["MOTION"]["ISM330DHCX"]:
-            self.motion_sensor["ACC"] = True
-            self.motion_sensor["GYRO"] = True
-        if self.available_sensors["MOTION"]["MMC5983MA"]:
-            self.motion_sensor["MAG"] = True
-            self.sensor_label["MAG"] = "MMC5983MA"
-        if self.available_sensors["MOTION"]["LSM9DS1"]:
-            self.motion_sensor["ACC"] = True
-            self.motion_sensor["GYRO"] = True
-            self.motion_sensor["MAG"] = True
-            self.sensor_label["MAG"] = "LSM9DS1"
-        if self.available_sensors["MOTION"]["BMX160"]:
-            self.motion_sensor["ACC"] = True
-            self.motion_sensor["GYRO"] = True
-            self.motion_sensor["MAG"] = True
-            self.sensor_label["MAG"] = "BMX160"
-        if self.available_sensors["MOTION"]["BNO055"]:
-            self.motion_sensor["ACC"] = True
-            # self.motion_sensor['GYRO'] = True
-            self.motion_sensor["MAG"] = True
-            # self.motion_sensor['EULER'] = True
-            self.motion_sensor["QUATERNION"] = True
-            self.sensor_label["MAG"] = "BNO055"
-        if self.available_sensors["MOTION"]["ICM20948"]:
-            self.motion_sensor["ACC"] = True
-            self.motion_sensor["GYRO"] = True
-            self.motion_sensor["MAG"] = True
-            self.sensor_label["MAG"] = "ICM20948"
-        if self.available_sensors["MOTION"]["BMI270"]:
-            self.motion_sensor["ACC"] = True
-            self.motion_sensor["GYRO"] = True
-        if self.available_sensors["MOTION"]["BMM150"]:
-            self.motion_sensor["MAG"] = True
-            self.sensor_label["MAG"] = "BMM150"
-        if self.available_sensors["MOTION"]["BMM350"]:
-            self.motion_sensor["MAG"] = True
-            self.sensor_label["MAG"] = "BMM350"
-
-        # light sensors
-        self.available_sensors["LIGHT"]["TCS3472"] = self.detect_light_tcs3472()
-        self.available_sensors["LIGHT"]["VCNL4040"] = self.detect_light_vncl4040()
-        self.available_sensors["LIGHT"]["LTR308ALS"] = self.detect_light_ltr308als()
-        self.available_sensors["LIGHT"]["TSL2591"] = self.detect_light_tsl2591()
-
-        # uv sensor
-        self.available_sensors["UV"]["LTR390"] = self.detect_light_ltr390()
-
-        # gas
-        self.available_sensors["GAS"]["SGP40"] = self.detect_gas_sgp40()
-
-        # button
-        self.available_sensors["BUTTON"][
-            "BUTTON_SHIM"
-        ] = self.detect_button_button_shim()
-        self.available_sensors["BUTTON"]["MCP23008"] = self.detect_button_mcp230xx()
-
-        # battery
-        self.available_sensors["BATTERY"]["PIJUICE"] = self.detect_battery_pijuice()
-        self.available_sensors["BATTERY"]["PISUGAR3"] = self.detect_battery_pisugar3()
-
-        # BHI3 Shuttle Board 3.0
-        self.set_bhi3_s()
-
-        # print
+    def _init_i2c_sensors(self):
+        self.set_sensors(detect_sensors(self.config, self.available_sensors))
         self.print_sensors()
 
     def print_sensors(self):
         app_logger.info("detected I2C sensors:")
-        for k in self.available_sensors.keys():
-            for kk in self.available_sensors[k]:
-                if self.available_sensors[k][kk]:
-                    app_logger.info(f"  {k}: {self._sensor_log_name(kk)}")
+        for group, sensors in self.available_sensors.items():
+            for name, present in sensors.items():
+                if present:
+                    if name == "BHI3_S":
+                        name = (
+                            "BHI385" if self.sensor["i2c_imu"].is_bhi385 else "BHI360"
+                        )
+                    app_logger.info(f"  {group}: {name}")
 
-    def _sensor_log_name(self, sensor_name):
-        if sensor_name == "BHI3_S":
-            return self._bhi3_s_log_name()
-        return sensor_name
+    def set_sensors(self, devices):
+        barometers = (
+            "BHI3_S",
+            "BMP280",
+            "BMP280_ORIG",
+            "BME280",
+            "LPS3XHW",
+            "LPS3XHW_ORIG",
+            "BMP3XX",
+            "MS5637",
+            "BMP581",
+        )
+        for role, candidates in (
+            ("i2c_baro_temp", barometers),
+            ("lux", ("VCNL4040", "LTR308ALS", "TCS3472", "TSL2591")),
+            ("uv", ("LTR390",)),
+            ("gas", ("SGP40",)),
+            ("battery", ("PIJUICE", "PISUGAR3")),
+            ("button_shim", ("BUTTON_SHIM",)),
+            ("mcp23008", ("MCP23008",)),
+        ):
+            for name in candidates:
+                if name in devices:
+                    self.sensor[role] = devices[name]
+                    break
+            else:
+                self.sensor.pop(role, None)
 
-    def _bhi3_s_log_name(self):
-        return "BHI385" if self.sensor_bhi3_s.is_bhi385 else "BHI360"
+        self._i2c_baro_name = next(
+            (name for name in barometers if name in devices),
+            None,
+        )
+        imu_name = next(
+            (
+                name
+                for name in (
+                    "BHI3_S",
+                    "BNO055",
+                    "BMX160",
+                    "LSM9DS1",
+                    "ICM20948",
+                    "ISM330DHCX",
+                    "LSM303_ORIG",
+                    "BMI270",
+                    "LSM6DS3TRC",
+                    "LSM6DS",
+                )
+                if name in devices
+            ),
+            None,
+        )
+        self._i2c_imu_name = imu_name
+        imu = devices.get(imu_name)
+        self.sensor.pop("i2c_imu", None)
+        self.sensor.pop("gyro_sampler", None)
+        if imu is not None:
+            self.sensor["i2c_imu"] = imu
 
-    def set_bhi3_s(self):
-        try:
-            sensor = detect_bhi3(self.config.G_BHI3_FIFO_LATENCY_MS)
-        except (ImportError, OSError) as error:
-            app_logger.debug("BHI3 probe failed: %s", error)
-            return
-        if sensor is None:
-            return
-        self.sensor_bhi3_s = sensor
-        self.available_sensors["MOTION"]["BHI3_S"] = True
-        self.available_sensors["PRESSURE"]["BHI3_S"] = True
-        self.sensor["i2c_imu"] = self.sensor["i2c_baro_temp"] = sensor
-        self.motion_sensor.update(ACC=True, GYRO=True, MAG=True)
-        self.sensor_label["MAG"] = "BHI3_S_RAW"
+        if imu_name == "BMX160":
+            self.sensor["gyro_sampler"] = PolledGyro(
+                imu, acceleration_attr="accel", gyro_scale=math.pi / 180
+            )
+        elif imu_name in ("LSM6DS", "ISM330DHCX", "LSM9DS1", "ICM20948"):
+            self.sensor["gyro_sampler"] = PolledGyro(imu)
 
-    def set_sensors(self):
-        # barometic pressure & temperature sensor
-        if self.available_sensors["PRESSURE"].get("BMP280"):
-            self.sensor["i2c_baro_temp"] = self.sensor_bmp280
-        elif self.available_sensors["PRESSURE"].get("BMP280_ORIG"):
-            self.sensor["i2c_baro_temp"] = self.sensor_bmp280
-        elif self.available_sensors["PRESSURE"].get("BME280"):
-            self.sensor["i2c_baro_temp"] = self.sensor_bme280
-        elif self.available_sensors["PRESSURE"].get("LPS3XHW"):
-            self.sensor["i2c_baro_temp"] = self.sensor_lps35hw
-        elif self.available_sensors["PRESSURE"].get("LPS3XHW_ORIG"):
-            self.sensor["i2c_baro_temp"] = self.sensor_lps33hw
-        elif self.available_sensors["PRESSURE"].get("BMP3XX"):
-            self.sensor["i2c_baro_temp"] = self.sensor_bmp3xx
-        elif self.available_sensors["PRESSURE"].get("MS5637"):
-            self.sensor["i2c_baro_temp"] = self.sensor_ms5637
-        elif self.available_sensors["PRESSURE"].get("BMP581"):
-            self.sensor["i2c_baro_temp"] = self.sensor_bmp581
+        has_gyro_intervals = self.supports_gyro_intervals
+        self.sensor_label["GYRO"] = imu_name if has_gyro_intervals else ""
+        self.host_gyro_bias = (
+            (0.0, 0.0, 0.0)
+            if "gyro_sampler" in self.sensor or (
+                imu_name in ("BHI3_S", "BMI270", "LSM6DS3TRC") and has_gyro_intervals
+            )
+            else None
+        )
 
-        # accelerometer & magnetometer sensor
-        # acc + gyro
-        if self.available_sensors["MOTION"].get("BMI270"):
-            self.sensor["i2c_imu"] = self.sensor_bmi270
-        elif self.available_sensors["MOTION"].get("LSM6DS3TRC"):
-            self.sensor["i2c_imu"] = self.sensor_lsm6ds3trc
-        elif self.available_sensors["MOTION"].get("LSM6DS"):
-            self.sensor["i2c_imu"] = self.sensor_lsm6ds
-        # acc + mag
-        if self.available_sensors["MOTION"].get("ISM330DHCX"):
-            self.sensor["i2c_imu"] = self.sensor_ism330dhcx
-        elif self.available_sensors["MOTION"].get("LSM303_ORIG"):
-            self.sensor["i2c_imu"] = self.sensor_lsm303
-        # mag
-        if self.available_sensors["MOTION"].get("BMM150"):
-            self.sensor["i2c_mag"] = self.sensor_bmm150
-        elif self.available_sensors["MOTION"].get("BMM350"):
-            self.sensor["i2c_mag"] = self.sensor_bmm350
-        elif self.available_sensors["MOTION"].get("MMC5983MA"):
-            self.sensor["i2c_mag"] = self.sensor_mmc5983ma
-        elif self.available_sensors["MOTION"].get("LIS3MDL"):
-            self.sensor["i2c_mag"] = self.sensor_lis3mdl
-        # acc + gyro + mag
-        if self.available_sensors["MOTION"].get("BMX160"):
-            self.sensor["i2c_imu"] = self.sensor_bmx160
-        elif self.available_sensors["MOTION"].get("LSM9DS1"):
-            self.sensor["i2c_imu"] = self.sensor_lsm9ds1
-        elif self.available_sensors["MOTION"].get("ICM20948"):
-            self.sensor["i2c_imu"] = self.sensor_icm20948
-        # euler and quaternion
-        if self.available_sensors["MOTION"].get("BNO055"):
-            self.sensor["i2c_imu"] = self.sensor_bno055
+        self.sensor.pop("i2c_mag", None)
+        self.sensor_label["MAG"] = ""
+        if imu_name == "BHI3_S":
+            self.sensor_label.update(GYRO="BHI3_S_RAW", MAG="BHI3_S_RAW")
+        else:
+            for name in ("BMM150", "BMM350", "MMC5983MA", "LIS3MDL"):
+                if name in devices:
+                    self.sensor["i2c_mag"] = devices[name]
+                    self.sensor_label["MAG"] = name
+                    break
+            else:
+                mag_labels = {
+                    "BNO055": "BNO055",
+                    "BMX160": "BMX160",
+                    "LSM9DS1": "LSM9DS1_uT",
+                    "ICM20948": "ICM20948",
+                    "LSM303_ORIG": "LSM303D_uT",
+                }
+                if imu_name in mag_labels:
+                    self.sensor["i2c_mag"] = imu
+                    self.sensor_label["MAG"] = mag_labels[imu_name]
 
-        # light sensor
-        if self.available_sensors["LIGHT"].get("VCNL4040"):
-            self.sensor["lux"] = self.sensor_vcnl4040
-        elif self.available_sensors["LIGHT"].get("LTR308ALS"):
-            self.sensor["lux"] = self.sensor_ltr308als
-        elif self.available_sensors["LIGHT"].get("TCS3472"):
-            self.sensor["lux"] = self.sensor_tcs3472
-        elif self.available_sensors["LIGHT"].get("TSL2591"):
-            self.sensor["lux"] = self.sensor_tsl2591
-
-        # uv sensor
-        if self.available_sensors["UV"].get("LTR390"):
-            self.sensor["uv"] = self.sensor_ltr390
-
-        # gas sensor
-        if self.available_sensors["GAS"].get("SGP40"):
-            self.sensor["gas"] = self.sensor_sgp40
-
-        if self.available_sensors["MOTION"].get("BHI3_S"):
-            self.sensor["i2c_imu"] = self.sensor_bhi3_s
-        if self.available_sensors["PRESSURE"].get("BHI3_S"):
-            self.sensor["i2c_baro_temp"] = self.sensor_bhi3_s
+        self.motion_sensor.update(
+            ACC=imu is not None,
+            GYRO=has_gyro_intervals,
+            MAG="i2c_mag" in self.sensor,
+            QUATERNION=imu_name == "BNO055",
+        )
 
     def reset(self):
+        self.finish_mag_calibration("interrupted")
+        self._acc_clock_offset = None
+        self._imu_temperature = self._baro_temperature = None
+        self._bhi3_temperature = None
+        self.values.update(temperature_source=None, imu_temperature_source=None)
         for key in self.elements:
             self.values[key] = np.nan
+        self.values["battery_charge_state"] = "unknown"
         self.reset_motion()
         for key in self.median_keys:
             self.pre_values_array[key] = np.full(self.pre_value_window_size, np.nan)
@@ -435,77 +280,228 @@ class SensorI2C(SensorIMU, Sensor):
 
     @property
     def _gyro_interval_reader(self):
-        if not self.motion_sensor["GYRO"]:
-            return None
-        return getattr(self.sensor["i2c_imu"], "read_gyro_interval", None)
+        imu = self.sensor.get("gyro_sampler", self.sensor.get("i2c_imu"))
+        return getattr(imu, "read_gyro_interval", None)
+
+    @property
+    def supports_gyro_intervals(self):
+        return self._gyro_interval_reader is not None
+
+    @property
+    def magnetometer_present(self) -> bool | None:
+        """Report hardware presence, or None when the bridge has not reported it."""
+        if self._i2c_imu_name == "BHI3_S":
+            return self.sensor["i2c_imu"].motion_samples[1][1] != 0
+        return "i2c_mag" in self.sensor
 
     @property
     def motion_interval(self):
         if not self.do_mag_calibration and self._gyro_interval_reader is not None:
-            return self.config.G_IMU_INTERVAL
+            return self.config.G_SENSOR_REPORT_INTERVAL_MS / 1000
         return super().motion_interval
 
-    async def update_motion(self):
-        reader = self._gyro_interval_reader
-        if self.available_sensors["MOTION"].get("BHI3_S"):
-            await self._update_bhi3_motion(reader)
-            return
-        if reader is None or self.do_mag_calibration:
-            await super().update_motion()
-            return
-        self._set_motion_dt(self.motion_interval)
+    @property
+    def motion_observation_interval(self):
+        interval = super().motion_observation_interval
+        if self._i2c_imu_name == "BHI3_S":
+            interval = max(interval, self.config.G_BHI3_FIFO_LATENCY_MS / 1000)
+        return interval
+
+    @property
+    def can_calibrate_mag(self):
+        if self._i2c_imu_name == "BHI3_S":
+            return self.magnetometer_present
+        return super().can_calibrate_mag
+
+    def mag_calibration_metadata(self):
+        metadata = super().mag_calibration_metadata()
+        imu = self._i2c_imu_name
+        mag = self.sensor_label["MAG"]
+        baro = self._i2c_baro_name
+        bhi3 = imu == "BHI3_S"
+        fifo = imu in ("BMI270", "LSM6DS3TRC") and self.supports_gyro_intervals
+        sensors = {}
+        if imu is not None:
+            frame = "bhi3_virtual" if bhi3 else f"{imu.lower()}_chip"
+            for sensor in ("acc", "gyro"):
+                if sensor == "gyro" and not (
+                    bhi3
+                    or self.supports_gyro_intervals
+                    or self.motion_sensor["QUATERNION"]
+                ):
+                    continue
+                sensors[sensor] = {"name": imu, "frame": frame}
+                if fifo:
+                    sensors[sensor]["odr_hz"] = 50 if imu == "BMI270" else 52
+        sensors["mag"] = {
+            "name": mag,
+            "frame": (
+                "bhi3_virtual" if bhi3 else f"{mag.removesuffix('_uT').lower()}_chip"
+            ),
+        }
+        if mag == "MMC5983MA":
+            sensors["mag"]["driver_z_inverted"] = True
+        if baro is not None:
+            sensors["baro"] = {"name": baro, **_BAROMETER_SETTINGS.get(baro, {})}
+        if (sampler := self.sensor.get("gyro_sampler")) is not None:
+            sensors["gyro"]["poll_interval_ms"] = sampler.SAMPLE_INTERVAL * 1000
+        metadata.update(
+            connection="bhi3" if bhi3 else "i2c",
+            sensors=sensors,
+            motion_poll_interval_ms=self.MAG_CALIBRATION_MOTION_INTERVAL_S * 1000,
+            sensor_clocks={
+                sensor: (
+                    "bhi3_unix"
+                    if bhi3
+                    else (
+                        f"{imu.lower()}_fifo_unwrapped"
+                        if fifo and sensor in ("acc", "gyro")
+                        else "host_monotonic"
+                    )
+                )
+                for sensor in sensors
+            },
+        )
+        return metadata
+
+    def mag_calibration_started(self):
+        if (sampler := self.sensor.get("gyro_sampler")) is not None:
+            sampler.calibration_log = self.mag_calibration_log
+
+    def mag_calibration_stopped(self):
+        if (sampler := self.sensor.get("gyro_sampler")) is not None:
+            sampler.calibration_log = None
+
+    def _read_calibration_inputs(self, capture, read_interval):
+        imu = self.sensor.get("i2c_imu")
+        if read_interval is None:
+            if self.motion_sensor["ACC"]:
+                vector = self._read_acc_sample(imu)
+                now_ns = time.monotonic_ns()
+                capture.record("acc", "sample", now_ns, now_ns / 1e9, vector)
+            if self.motion_sensor["GYRO"] or self.motion_sensor["QUATERNION"]:
+                vector = imu.gyro
+                now_ns = time.monotonic_ns()
+                capture.record("gyro", "sample", now_ns, now_ns / 1e9, vector)
+        elif self._i2c_imu_name in ("BMI270", "LSM6DS3TRC"):
+            samples = []
+            read_interval(samples)
+            received_s = time.monotonic()
+            for end_us, acceleration, rate in samples:
+                capture.record("acc", "sample", end_us * 1000, received_s, acceleration)
+                capture.record("gyro", "sample", end_us * 1000, received_s, rate)
+        else:
+            read_interval()
+
+    def _read_mag_calibration(self, capture, read_interval):
         try:
-            interval = await asyncio.to_thread(reader)
+            self._read_calibration_inputs(capture, read_interval)
+        except (OSError, TypeError, ValueError) as error:
+            app_logger.debug("Calibration motion read: %s", error)
+        if self.mag_calibration_log is not capture:
+            return None
+        if self._i2c_baro_name not in (None, "BHI3_S"):
+            self._read_calibration_barometer(capture)
+        return self._read_mag_sample(capture)
+
+    async def _update_mag_calibration(self, capture, read_interval):
+        if self._i2c_imu_name == "BHI3_S":
+            self.read_bhi3_s()
+            if self.mag_calibration_log is not capture:
+                return
+        try:
+            magnetic = await asyncio.to_thread(
+                self._read_mag_calibration, capture, read_interval
+            )
+        except OSError as error:
+            app_logger.warning("Calibration magnetometer disconnected: %s", error)
+            if self.mag_calibration_log is capture:
+                self.finish_mag_calibration("disconnected")
+            return
+        if self.mag_calibration_log is capture and magnetic is not None:
+            self._process_mag(magnetic)
+
+    async def update_motion(self):
+        read_interval = self._gyro_interval_reader
+        if (capture := self.mag_calibration_log) is not None:
+            await self._update_mag_calibration(capture, read_interval)
+        elif read_interval is None:
+            await super().update_motion()
+        elif (update := await self._read_motion_update(read_interval)) is not None:
+            self._update_interval_motion((update,))
+
+    async def _read_motion_update(self, read_interval):
+        acceleration, magnetic = self._read_bhi3_samples()
+
+        def read_interval_with_time():
+            interval = read_interval()
+            return interval, time.monotonic(), datetime.now()
+
+        try:
+            interval, received_at, read_at = await asyncio.to_thread(read_interval_with_time)
         except OSError as error:
             app_logger.debug("Native gyro: %s", error)
+            self.values["gyro_raw"][:] = np.nan
+            self.values["gyro_mod"][:] = np.nan
+            self._reset_motion_history()
+            self._gyro_intervals.clear()
+            self._heading_yaw.reset(reason=str(error))
+            self._native_gyro_seq = 0
+            self._acc_clock_offset = None
             interval = None
+
         if self.quit_status or self.do_mag_calibration:
-            return
-        if interval is not None:
-            raw_acc, rate, dt_us, _, _ = interval
-            sample = AccelerationSample.from_reading(raw_acc, datetime.now())
-            if sample is not None:
-                self.values["acc_raw"] = np.asarray(sample.value)
-                self._process_acc()
-            self.values["gyro_raw"] = self.change_axis(np.asarray(rate))
-            self.values["gyro_mod"] = self.values["gyro_raw"].copy()
-            self.integrate_gyro(dt_us / 1_000_000)
-        self.read_mag()
-        self.calc_motion()
+            return None
+        if self.motion_sensor["MAG"]:
+            magnetic = await asyncio.to_thread(self._read_mag_sample)
+            if self.quit_status or self.do_mag_calibration:
+                return None
+        calibrating_gyro = self.do_pitch_roll_calibration and self.calibrates_gyro
+        if interval is None:
+            if calibrating_gyro and self._i2c_imu_name != "BHI3_S":
+                self._reset_motion_history()
+            return MotionUpdate(acceleration, magnetic)
 
-    async def _update_bhi3_motion(self, reader):
-        self._set_motion_dt(self.motion_interval)
-        try:
-            interval = await asyncio.to_thread(reader)
-        except OSError as error:
-            app_logger.debug("BHI3 gyro: %s", error)
-            interval = None
-        if self.quit_status:
-            return
-        (acc, acc_ns), (mag, mag_ns) = self.sensor["i2c_imu"].motion_samples
-        acceleration = AccelerationSample.from_reading(acc, datetime.fromtimestamp(acc_ns / 1e9)) if acc_ns else None
-        magnetic = MagneticSample.from_reading(mag, datetime.fromtimestamp(mag_ns / 1e9)) if mag_ns else None
-        if acceleration is not None:
-            self.values["acc_raw"] = np.asarray(acceleration.value)
-            self._process_acc()
-        if interval is not None:
-            _, rate, dt_us, _, _ = interval
-            self.values["gyro_raw"] = self.change_axis(np.asarray(rate))
-            self.values["gyro_mod"] = self.values["gyro_raw"].copy()
-            self.integrate_gyro(dt_us / 1_000_000)
-        if magnetic is not None:
-            self.values["mag_raw"] = np.asarray(magnetic.value)
-            self._process_mag()
-        if acceleration is not None and magnetic is not None:
-            self.calc_motion()
-            self.values["heading_magnetic_timestamp"] = magnetic.observed_at
-
-    async def close_bhi3(self):
-        if self.available_sensors["MOTION"].get("BHI3_S"):
-            await asyncio.to_thread(self.sensor["i2c_imu"].close)
+        raw_acc, rate, dt_us, end_us, continuous = interval
+        self._motion_dt = dt_us / 1_000_000
+        if self._i2c_imu_name == "BHI3_S":
+            aligned = AccelerationSample.from_reading(raw_acc, read_at)
+        else:
+            observed_at = read_at
+            if "gyro_sampler" not in self.sensor:
+                # The native FIFO's final combined sample carries the gyro endpoint.
+                offset = received_at - end_us / 1e6
+                if not continuous or self._acc_clock_offset is None:
+                    self._acc_clock_offset = offset
+                else:
+                    self._acc_clock_offset = min(self._acc_clock_offset, offset)
+                observed_at -= timedelta(seconds=offset - self._acc_clock_offset)
+            aligned = acceleration = self._acceleration_sample(raw_acc, observed_at)
+        if not continuous or (calibrating_gyro and acceleration is None):
+            self._reset_motion_history()
+        gyro = GyroInterval(
+            self.magnetic_heading_calibration_epoch, self._native_gyro_seq, end_us // 1000,
+            dt_us, rate, continuous and self._native_gyro_seq > 0,
+            aligned.value if aligned is not None else None, received_at,
+        )
+        self._native_gyro_seq = (self._native_gyro_seq + 1) % 2**32
+        return MotionUpdate(acceleration, magnetic, gyro, gyro_read_at=read_at)
 
     async def start(self):
-        # One owner schedules both paths; only motion consumes IMU queues.
+        gyro_sampler = self.sensor.get("gyro_sampler")
+        if gyro_sampler is None:
+            await self._run_updates()
+            return
+
+        # Keep sampling while the event loop waits for environmental sensor conversions.
+        worker = asyncio.create_task(asyncio.to_thread(gyro_sampler.run))
+        try:
+            await self._run_updates()
+        finally:
+            gyro_sampler.stop()
+            await worker
+
+    async def _run_updates(self):
         now = time.monotonic()
         motion_due = now + self.motion_interval
         environment_due = now + self.config.G_I2C_INTERVAL
@@ -520,27 +516,25 @@ class SensorI2C(SensorIMU, Sensor):
                 await self.update_motion()
                 if self.on_motion_update is not None:
                     self.on_motion_update()
-                interval = self.motion_interval
-                motion_due += (
-                    math.floor((time.monotonic() - motion_due) / interval) + 1
-                ) * interval
+                motion_due = _next_due(motion_due, self.motion_interval)
             if now >= environment_due:
                 await self.update_environment()
                 self.update_motion_graph()
-                interval = self.config.G_I2C_INTERVAL
-                environment_due += (
-                    math.floor((time.monotonic() - environment_due) / interval) + 1
-                ) * interval
+                environment_due = _next_due(environment_due, self.config.G_I2C_INTERVAL)
 
     def quit(self):
         self.quit_status = True
         if self._mag_declination_task is not None:
             self._mag_declination_task.cancel()
-        if self.available_sensors["BUTTON"].get("MCP23008", False):
-            self.sensor_mcp23008.quit()
+        self.finish_mag_calibration("shutdown")
+        gyro_sampler = self.sensor.get("gyro_sampler")
+        if gyro_sampler is not None:
+            gyro_sampler.stop()
+        if expander := self.sensor.get("mcp23008"):
+            expander.quit()
         if self.available_sensors["MOTION"].get("LSM6DS3TRC"):
             try:
-                self.sensor_lsm6ds3trc.close()
+                self.sensor["i2c_imu"].close()
             except OSError as error:
                 app_logger.warning("Failed to stop LSM6DS3TR-C: %s", error)
 
@@ -553,7 +547,11 @@ class SensorI2C(SensorIMU, Sensor):
         self.values["timestamp"] = datetime.now()
         self.timestamp_array[:-1] = self.timestamp_array[1:]
         self.timestamp_array[-1] = self.values["timestamp"]
+        self.values["baro_temperature"] = np.nan
         self.read_baro_temp()
+        if self._i2c_baro_name != "BHI3_S":
+            self._record_barometer_temperature()
+        await self._record_i2c_imu_diagnostics()
         self.calc_altitude()
 
         self.read_light()
@@ -561,6 +559,68 @@ class SensorI2C(SensorIMU, Sensor):
 
         self.read_battery()
 
+
+    def _record_barometer_temperature(self, sensor=None):
+        sensor = sensor or self._i2c_baro_name
+        if sensor is not None:
+            self._publish_temperature(
+                "baro", sensor,
+                TemperatureSample.from_reading(self.values["baro_temperature"], time.monotonic()),
+            )
+
+    async def _record_i2c_imu_diagnostics(self):
+        name = self._i2c_imu_name
+        if name not in ("BMI270", "BHI3_S", "LSM303_ORIG", "LSM6DS3TRC"):
+            return
+        imu = self.sensor["i2c_imu"]
+        try:
+            if name == "BMI270":
+                temperature, raw = await asyncio.to_thread(imu.read_gyro_diagnostics)
+                now = time.monotonic()
+                sample = TemperatureSample.from_reading(temperature, now)
+                self._publish_temperature("imu", name, sample)
+                self._record_gyro_offset(
+                    "bmi270_chip", now, tuple(value * _BMI270_OFFSET_RAD_S for value in raw),
+                    raw=raw, temperature=sample.value if sample is not None else None,
+                    only_changed=True,
+                )
+            elif name == "BHI3_S":
+                await self._record_bhi3_diagnostics(imu)
+            else:
+                temperature = await asyncio.to_thread(lambda: imu.temperature)
+                self._publish_temperature(
+                    "imu", "LSM303D" if name == "LSM303_ORIG" else name,
+                    TemperatureSample.from_reading(temperature, time.monotonic()),
+                )
+        except OSError as error:
+            self._publish_temperature("imu", name, None)
+            app_logger.debug("IMU diagnostics read failed: %s", error)
+
+    async def _record_bhi3_diagnostics(self, imu):
+        name = "BHI385" if imu.is_bhi385 else "BHI360"
+        diagnostics = await asyncio.to_thread(imu.take_diagnostics)
+        game_rotation = await asyncio.to_thread(imu.take_game_rotation)
+        recovery_events = await asyncio.to_thread(imu.take_recovery_events)
+        db = self.imu_db
+        if db is None or not db.active:
+            return
+        for observed_at, kind, details in recovery_events:
+            db.put("event", observed_at, kind, details)
+        wall_to_monotonic = time.monotonic() - time.time_ns() / 1e9
+        for stamp, kind, sensor_id, accuracy, offsets in diagnostics:
+            observed_at = stamp / 1e9 + wall_to_monotonic
+            if kind == "bhi3_bsx":
+                self._record_gyro_offset(kind, observed_at, offsets, accuracy=accuracy)
+            else:
+                db.put("event", observed_at, kind, {"sensor_id": sensor_id, "accuracy": accuracy})
+        if game_rotation is not None:
+            stamp, quaternion, accuracy = game_rotation
+            db.put("game_rotation", stamp / 1e9 + wall_to_monotonic, name, *quaternion, accuracy)
+
+    def _stationary_gyro_temperature(self):
+        if self._i2c_imu_name == "BHI3_S":
+            return self._bhi3_temperature
+        return super()._stationary_gyro_temperature()
 
     def read_light(self):
         if not self.available_sensors["LIGHT"] and not self.available_sensors["UV"]:
@@ -600,30 +660,119 @@ class SensorI2C(SensorIMU, Sensor):
             return
 
     def read_battery(self):
-        if not self.available_sensors["BATTERY"]:
+        for key in ("battery_percentage", "voltage_battery", "current_battery"):
+            self.values[key] = np.nan
+        self.values["battery_charge_state"] = "unknown"
+        battery = self.sensor.get("battery")
+        if battery is None:
             return
         try:
             if self.available_sensors["BATTERY"].get("PIJUICE"):
-                bv = self.sensor_pijuice.status.GetBatteryVoltage()
-                bc = self.sensor_pijuice.status.GetBatteryCurrent()
-                iv = self.sensor_pijuice.status.GetIoVoltage()
-                ic = self.sensor_pijuice.status.GetIoCurrent()
-                bl = self.sensor_pijuice.status.GetChargeLevel()
-                if bv["error"] == "NO_ERROR":
-                    self.values["voltage_battery"] = bv["data"] / 1000
-                if bc["error"] == "NO_ERROR":
-                    self.values["current_battery"] = bc["data"] / 1000
-                if iv["error"] == "NO_ERROR":
-                    self.values["voltage_out"] = iv["data"] / 1000
-                if ic["error"] == "NO_ERROR":
-                    self.values["current_out"] = ic["data"] / 1000
-                if bl["error"] == "NO_ERROR":
-                    self.values["battery_percentage"] = bl["data"]
-            elif self.available_sensors["BATTERY"].get("PISUGAR3"):
-                self.sensor_pisugar3.read()
-                self.values["battery_percentage"] = self.sensor_pisugar3.battery_level
-        except:
-            pass
+                status_api = battery.status
+                # PiJuice uses positive discharge; shared current uses positive charge.
+                readings = (
+                    ("voltage_battery", status_api.GetBatteryVoltage(), 1000),
+                    ("current_battery", status_api.GetBatteryCurrent(), -1000),
+                    ("voltage_out", status_api.GetIoVoltage(), 1000),
+                    ("current_out", status_api.GetIoCurrent(), 1000),
+                    ("battery_percentage", status_api.GetChargeLevel(), 1),
+                )
+                for key, reading, divisor in readings:
+                    if reading["error"] == "NO_ERROR":
+                        self.values[key] = reading["data"] / divisor
+                status = status_api.GetStatus()
+                if status["error"] == "NO_ERROR":
+                    data = status["data"]
+                    if data["battery"] == "NOT_PRESENT":
+                        self.values["battery_percentage"] = np.nan
+                    elif data["battery"] in (
+                        "CHARGING_FROM_IN",
+                        "CHARGING_FROM_5V_IO",
+                    ):
+                        self.values["battery_charge_state"] = "charging"
+                    elif data["battery"] == "NORMAL":
+                        powered = any(
+                            data[key] == "PRESENT"
+                            for key in ("powerInput", "powerInput5vIo")
+                        )
+                        self.values["battery_charge_state"] = (
+                            "full"
+                            if powered and self.values["battery_percentage"] == 100
+                            else "not_charging" if powered else "discharging"
+                        )
+            else:
+                battery.read()
+                self.values["battery_percentage"] = battery.battery_level
+                self.values["voltage_battery"] = battery.battery_voltage
+                self.values["battery_charge_state"] = battery.charge_state
+        except (OSError, RuntimeError, KeyError, TypeError, ValueError) as error:
+            app_logger.debug("Battery read failed: %s", error)
+
+    def _read_barometer_values(self, capture):
+        sp = self.available_sensors["PRESSURE"]
+        baro = self.sensor["i2c_baro_temp"]
+        if not (sp.get("BMP581") and not hasattr(baro, "read")) and any(
+            sp.get(name)
+            for name in (
+                "LPS3XHW_ORIG",
+                "BMP280_ORIG",
+                "BME280",
+                "BMP3XX",
+                "MS5637",
+                "BMP581",
+            )
+        ):
+            baro.read()
+        # BMP5_C refreshes both values when pressure is accessed.
+        pressure = baro.pressure
+        temperature = baro.temperature
+        if capture is not None:
+            now_ns = time.monotonic_ns()
+            capture.record(
+                "baro", "sample", now_ns, now_ns / 1e9, (pressure, temperature, None)
+            )
+        return pressure, temperature
+
+    def _record_pressure_sample(
+        self,
+        source,
+        pressure_hpa,
+        received_at,
+        *,
+        observed_at=None,
+        measured_at_ns=None,
+        clock_id=None,
+        stream_epoch=None,
+        seq=None,
+    ):
+        db = self.imu_db
+        if (
+            db is None
+            or not db.active
+            or pressure_hpa is None
+            or not math.isfinite(pressure_hpa)
+            or pressure_hpa <= 0
+        ):
+            return
+        db.put(
+            "pressure",
+            received_at if observed_at is None else observed_at,
+            received_at,
+            source,
+            pressure_hpa,
+            self.sealevel_pa,
+            self.sealevel_temp,
+            measured_at_ns,
+            clock_id,
+            stream_epoch,
+            seq,
+        )
+
+    def _read_calibration_barometer(self, capture):
+        try:
+            self._read_barometer_values(capture)
+        except (OSError, RuntimeError, TypeError, ValueError) as error:
+            app_logger.debug("Calibration barometer read: %s", error)
 
     def read_baro_temp(self):
         if not any(self.available_sensors["PRESSURE"].values()):
@@ -643,7 +792,15 @@ class SensorI2C(SensorIMU, Sensor):
 
         if sp.get("BHI3_S"):
             temperature, stamp = baro.temperature_sample
-            self.values["temperature"] = round(temperature, 1) if stamp else np.nan
+            sample = TemperatureSample.from_reading(
+                temperature if stamp else None, time.monotonic()
+            )
+            self._bhi3_temperature = sample
+            self.values["temperature"] = round(sample.value, 1) if sample is not None else np.nan
+            self.values["temperature_source"] = "BHI3_TEMP128" if sample is not None else None
+            self._publish_temperature(
+                "bhi3_temp128", "BHI385" if baro.is_bhi385 else "BHI360", sample
+            )
             self.values["pressure"] = self.values["pressure_mod"] = baro.pressure
             self.values["pressure_raw"] = baro.pressure_raw
             self.values["humidity"] = baro.humidity
@@ -651,22 +808,13 @@ class SensorI2C(SensorIMU, Sensor):
             return
 
         try:
-            if not (sp.get("BMP581") and not hasattr(baro, "read")) and any(
-                sp.get(name)
-                for name in (
-                    "LPS3XHW_ORIG",
-                    "BMP280_ORIG",
-                    "BME280",
-                    "BMP3XX",
-                    "MS5637",
-                    "BMP581",
-                )
-            ):
-                baro.read()
-            # BMP5_C refreshes both values when pressure is accessed.
-            pressure = baro.pressure
-            temperature = baro.temperature
+            capture = (
+                self.mag_calibration_log if self._i2c_baro_name is not None else None
+            )
+            pressure, temperature = self._read_barometer_values(capture)
+            self.values["baro_temperature"] = temperature
             self.values["temperature"] = round(temperature, 1)
+            self.values["temperature_source"] = "BARO"
             self.values["pressure_raw"] = pressure
             if sp.get("BME280"):
                 self.values["humidity"] = baro.relative_humidity
@@ -837,471 +985,8 @@ class SensorI2C(SensorIMU, Sensor):
             return
         t = sec
         while t > 0:
-            self.sensor_button_shim.set_pixel(0x00, 0xFF, 0x00)
+            self.sensor["button_shim"].set_pixel(0x00, 0xFF, 0x00)
             await asyncio.sleep(0.5)
-            self.sensor_button_shim.set_pixel(0x00, 0x00, 0x00)
+            self.sensor["button_shim"].set_pixel(0x00, 0x00, 0x00)
             await asyncio.sleep(0.5)
             t -= 1
-
-    def detect_pressure_bmp280(self):
-        try:
-            import board
-            import busio
-            import adafruit_bmp280
-
-            i2c = busio.I2C(board.SCL, board.SDA)
-            self.sensor_bmp280 = adafruit_bmp280.Adafruit_BMP280_I2C(i2c)
-            self.sensor_bmp280.mode = adafruit_bmp280.MODE_NORMAL
-            # STANDBY_TC_0_5, STANDBY_TC_10, STANDBY_TC_20, STANDBY_TC_62_5,
-            # STANDBY_TC_125, STANDBY_TC_250, STANDBY_TC_500, STANDBY_TC_1000,
-            self.sensor_bmp280.standby_period = adafruit_bmp280.STANDBY_TC_250
-            # IIR_FILTER_DISABLE, IIR_FILTER_X2, IIR_FILTER_X4, IIR_FILTER_X8, IIR_FILTER_X16,
-            self.sensor_bmp280.iir_filter = adafruit_bmp280.IIR_FILTER_X2
-            # OVERSCAN_DISABLE, OVERSCAN_X1, OVERSCAN_X2, OVERSCAN_X4, OVERSCAN_X8, OVERSCAN_X16
-            self.sensor_bmp280.overscan_pressure = adafruit_bmp280.OVERSCAN_X8
-            self.sensor_bmp280.overscan_temperature = adafruit_bmp280.OVERSCAN_X1
-            return True
-        except:
-            return False
-
-    def detect_pressure_bmp280_orig(self):
-        try:
-            from .i2c.BMP280 import BMP280
-
-            # device test
-            if not BMP280.test():
-                return False
-            self.sensor_bmp280 = BMP280()
-            return True
-        except:
-            return False
-
-    def detect_pressure_lps3xhw(self):
-        try:
-            import board
-            import adafruit_lps35hw
-
-            self.sensor_lps35hw = adafruit_lps35hw.LPS35HW(board.I2C())
-            self.sensor_lps35hw.low_pass_enabled = True
-            # self.sensor_lps35hw.data_rate = adafruit_lps35hw.DataRate.RATE_1_HZ
-            return True
-        except:
-            return False
-
-    def detect_pressure_lps3xhw_orig(self):
-        try:
-            from .i2c.LPS33HW import LPS33HW
-
-            if not LPS33HW.test():
-                return False
-            self.sensor_lps33hw = LPS33HW()
-            return True
-        except:
-            return False
-
-    def detect_pressure_bmp3xx(self):
-        try:
-            from .i2c.BMP3XX import BMP3XX
-
-            # device test
-            if not BMP3XX.test():
-                return False
-            self.sensor_bmp3xx = BMP3XX()
-            return True
-        except:
-            return False
-
-    def detect_pressure_ms5637(self):
-        try:
-            from .i2c.MS5637 import MS5637
-
-            # device test
-            if not MS5637.test():
-                return False
-            self.sensor_ms5637 = MS5637()
-            return True
-        except:
-            return False
-
-    def detect_pressure_bme280(self):
-        try:
-            import board
-            from adafruit_bme280 import advanced as adafruit_bme280
-
-            # for Waveshare Environment Sensor HAT
-            self.sensor_bme280 = adafruit_bme280.Adafruit_BME280_I2C(
-                board.I2C(), address=0x76
-            )
-            self.sensor_bme280.mode = adafruit_bme280.MODE_NORMAL
-            # STANDBY_TC_0_5, STANDBY_TC_10, STANDBY_TC_20, STANDBY_TC_62_5,
-            # STANDBY_TC_125, STANDBY_TC_250, STANDBY_TC_500, STANDBY_TC_1000,
-            self.sensor_bme280.standby_period = adafruit_bme280.STANDBY_TC_250
-            # IIR_FILTER_DISABLE, IIR_FILTER_X2, IIR_FILTER_X4, IIR_FILTER_X8, IIR_FILTER_X16,
-            self.sensor_bme280.iir_filter = adafruit_bme280.IIR_FILTER_X2
-            # OVERSCAN_DISABLE, OVERSCAN_X1, OVERSCAN_X2, OVERSCAN_X4, OVERSCAN_X8, OVERSCAN_X16
-            self.sensor_bme280.overscan_pressure = adafruit_bme280.OVERSCAN_X8
-            self.sensor_bme280.overscan_temperature = adafruit_bme280.OVERSCAN_X1
-            return True
-        except:
-            return False
-
-    def detect_pressure_bmp581(self):
-        if self.detect_pressure_bmp581_c():
-            return True
-
-        try:
-            from .i2c.BMP581 import BMP581
-
-            # device test
-            if not BMP581.test():
-                return False
-            self.sensor_bmp581 = BMP581()
-            return True
-        except:
-            return False
-
-    def detect_pressure_bmp581_c(self):
-        return self._detect_i2c_helper("sensor_bmp581", "BMP5_C", BMP5_I2C_ADDRS)
-
-    def _detect_i2c_helper(self, sensor_attr, helper_name, addresses):
-        if not any(_i2c_addr_present(addr) for addr in addresses):
-            return False
-        try:
-            # Prefer a prebuilt Cython extension if available.
-            try:
-                constructor = getattr(
-                    import_module(".i2c.cython.i2c_helper", __package__), helper_name
-                )
-            except Exception:
-                import pyximport
-                pyximport.install(inplace=True, language_level=3)
-                constructor = getattr(
-                    import_module(".i2c.cython.i2c_helper", __package__), helper_name
-                )
-
-            sensor = constructor(1)
-            setattr(self, sensor_attr, sensor)
-            if sensor.status:
-                return True
-            delattr(self, sensor_attr)
-            return False
-        except:
-            return False
-
-    def detect_motion_lsm6ds3trc(self):
-        try:
-            from .i2c.LSM6DS3TRC import LSM6DS3TRC
-
-            self.sensor_lsm6ds3trc = LSM6DS3TRC(bus=1, address=0x6A)
-            return True
-        except (ImportError, OSError, ValueError) as error:
-            app_logger.info("LSM6DS3TR-C unavailable: %s", error)
-            return False
-
-    def detect_motion_lsm6ds(self):
-        try:
-            import board
-            import busio
-            import adafruit_lsm6ds.lsm6ds33
-
-            try:
-                self.sensor_lsm6ds = adafruit_lsm6ds.lsm6ds33.LSM6DS33(
-                    busio.I2C(board.SCL, board.SDA)
-                )
-            except:
-                # For BerryGPS-IMU v4
-                adafruit_lsm6ds.lsm6ds33.LSM6DS33.CHIP_ID = 0x6A
-                self.sensor_lsm6ds = adafruit_lsm6ds.lsm6ds33.LSM6DS33(
-                    busio.I2C(board.SCL, board.SDA)
-                )
-            self.sensor_lsm6ds.accelerometer_range = adafruit_lsm6ds.AccelRange.RANGE_2G
-            self.sensor_lsm6ds.gyro_range = adafruit_lsm6ds.GyroRange.RANGE_125_DPS
-            self.sensor_lsm6ds.accelerometer_data_rate = (
-                adafruit_lsm6ds.Rate.RATE_12_5_HZ
-            )
-            self.sensor_lsm6ds.gyro_data_rate = adafruit_lsm6ds.Rate.RATE_12_5_HZ
-            return True
-        except:
-            return False
-
-    def detect_motion_ism330dhcx(self):
-        try:
-            import board
-            import busio
-            import adafruit_lsm6ds.ism330dhcx
-
-            try:
-                self.sensor_ism330dhcx = adafruit_lsm6ds.ism330dhcx.ISM330DHCX(
-                    busio.I2C(board.SCL, board.SDA)
-                )
-            except:
-                # For Sparkfun
-                self.sensor_ism330dhcx = adafruit_lsm6ds.ism330dhcx.ISM330DHCX(
-                    busio.I2C(board.SCL, board.SDA), address=0x6B
-                )
-            self.sensor_ism330dhcx.accelerometer_range = (
-                adafruit_lsm6ds.AccelRange.RANGE_2G
-            )
-            self.sensor_ism330dhcx.gyro_range = adafruit_lsm6ds.GyroRange.RANGE_125_DPS
-            self.sensor_ism330dhcx.accelerometer_data_rate = (
-                adafruit_lsm6ds.Rate.RATE_12_5_HZ
-            )
-            self.sensor_ism330dhcx.gyro_data_rate = adafruit_lsm6ds.Rate.RATE_12_5_HZ
-            return True
-        except:
-            return False
-
-    def detect_motion_lis3mdl(self):
-        try:
-            import board
-            import busio
-            import adafruit_lis3mdl
-
-            self.sensor_lis3mdl = adafruit_lis3mdl.LIS3MDL(
-                busio.I2C(board.SCL, board.SDA)
-            )
-            return True
-        except:
-            return False
-
-    def detect_motion_mmc5983ma(self):
-        try:
-            from .i2c.MMC5983MA import MMC5983MA
-
-            # device test
-            if not MMC5983MA.test():
-                return False
-            self.sensor_mmc5983ma = MMC5983MA()
-            return True
-        except:
-            return False
-
-    def detect_motion_lsm303_orig(self):
-        try:
-            from .i2c.LSM303D import LSM303D
-
-            # device test
-            if not LSM303D.test():
-                return False
-            self.sensor_lsm303 = LSM303D()
-            return True
-        except:
-            return False
-
-    def detect_motion_lsm9ds1(self):
-        try:
-            import board
-            import busio
-            import adafruit_lsm9ds1
-
-            # self.sensor_lsm9ds1 = adafruit_lsm9ds1.LSM9DS1_I2C(busio.I2C(board.SCL, board.SDA),mag_address=0x1C, xg_address=0x6A)
-            self.sensor_lsm9ds1 = adafruit_lsm9ds1.LSM9DS1_I2C(
-                busio.I2C(board.SCL, board.SDA)
-            )
-            return True
-        except:
-            return False
-
-    def detect_motion_bmx160(self):
-        try:
-            import board
-            import busio
-            import BMX160
-
-            self.sensor_bmx160 = BMX160.BMX160_I2C(busio.I2C(board.SCL, board.SDA))
-            self.sensor_bmx160.accel_range = BMX160.BMX160_ACCEL_RANGE_2G
-            self.sensor_bmx160.accel_odr = 50
-            self.sensor_bmx160.gyro_range = BMX160.BMX160_GYRO_RANGE_250_DPS
-            return True
-        except:
-            return False
-
-    def detect_motion_bno055(self):
-        try:
-            import board
-            import busio
-            import adafruit_bno055
-
-            self.sensor_bno055 = adafruit_bno055.BNO055_I2C(
-                busio.I2C(board.SCL, board.SDA)
-            )
-            return True
-        except:
-            return False
-
-    def detect_motion_bmi270(self):
-        if self.detect_motion_bmi270_c():
-            return True
-
-        try:
-            from .i2c.BMI270 import BMI270
-
-            # device test
-            if not BMI270.test():
-                return False
-            self.sensor_bmi270 = BMI270()
-            return True
-        except:
-            return False
-
-    def detect_motion_bmi270_c(self):
-        return self._detect_i2c_helper("sensor_bmi270", "BMI270_C", BMI270_I2C_ADDRS)
-
-    def detect_motion_icm20948(self):
-        try:
-            import board
-            import busio
-            import adafruit_icm20x
-
-            # for Waveshare Environment Sensor HAT
-            self.sensor_icm20948 = adafruit_icm20x.ICM20948(
-                busio.I2C(board.SCL, board.SDA), address=0x68
-            )
-            return True
-        except:
-            return False
-
-    def detect_motion_bmm150(self):
-        if self.detect_motion_bmm150_c():
-            return True
-
-        try:
-            from .i2c.BMM150 import BMM150
-
-            # device test
-            if BMM150.test():
-                self.sensor_bmm150 = BMM150()
-            else:
-                return False
-            return True
-        except:
-            return False
-
-    def detect_motion_bmm150_c(self):
-        return self._detect_i2c_helper("sensor_bmm150", "BMM150_C", BMM150_I2C_ADDRS)
-
-    def detect_motion_bmm350(self):
-        return self._detect_i2c_helper("sensor_bmm350", "BMM350_C", (BMM350_I2C_ADDR,))
-
-    def detect_light_tcs3472(self):
-        try:
-            from envirophat import light
-
-            light.light()
-            self.sensor_tcs3472 = light
-            return True
-        except:
-            return False
-
-    def detect_light_vncl4040(self):
-        try:
-            from .i2c.VCNL4040 import VCNL4040
-
-            if not VCNL4040.test():
-                return False
-            self.sensor_vcnl4040 = VCNL4040()
-            self.sensor_vcnl4040.proximity_shutdown = True
-            return True
-        except:
-            return False
-
-    def detect_light_ltr308als(self):
-        try:
-            from .i2c.LTR308ALS import LTR308ALS
-
-            if not LTR308ALS.test():
-                return False
-            self.sensor_ltr308als = LTR308ALS()
-            return True
-        except:
-            return False
-
-    def detect_light_tsl2591(self):
-        try:
-            import board
-            import busio
-            import adafruit_tsl2591
-
-            self.sensor_tsl2591 = adafruit_tsl2591.TSL2591(
-                busio.I2C(board.SCL, board.SDA)
-            )
-            self.sensor_tsl2591.gain = adafruit_tsl2591.GAIN_LOW
-            # GAIN_LOW(1x gain), GAIN_MED(25x gain, default), GAIN_HIGH(428x gain), GAIN_MAX(9876x gain)
-            # self.sensor_tsl2591.integration_time = adafruit_tsl2591.INTEGRATIONTIME_100MS
-            # INTEGRATIONTIME_100MS(default), INTEGRATIONTIME_200MS, INTEGRATIONTIME_300MS,
-            # INTEGRATIONTIME_400MS, INTEGRATIONTIME_500MS, INTEGRATIONTIME_600MS
-            return True
-        except:
-            return False
-
-    def detect_light_ltr390(self):
-        try:
-            import board
-            import busio
-            import adafruit_ltr390
-
-            self.sensor_ltr390 = adafruit_ltr390.LTR390(busio.I2C(board.SCL, board.SDA))
-            # self.sensor_ltr390.resolution = adafruit_ltr390.Resolution.RESOLUTION_16BIT
-            # RESOLUTION_13BIT, RESOLUTION_16BIT(default), RESOLUTION_17BIT, RESOLUTION_18BIT, RESOLUTION_19BIT, RESOLUTION_20BIT
-            # self.sensor_ltr390.gain = adafruit_ltr390.Gain.GAIN_1X
-            # GAIN_1X, GAIN_3X, GAIN_6X, GAIN_9X, GAIN_18X
-            # self.sensor_ltr390.measurement_delay = adafruit_ltr390.MeasurementDelay.DELAY_25MS
-            # DELAY_25MS, DELAY_50MS, DELAY_100MS, DELAY_200MS, DELAY_500MS, DELAY_1000MS, DELAY_2000MS
-            return True
-        except:
-            return False
-
-    def detect_gas_sgp40(self):
-        try:
-            import board
-            import busio
-            import adafruit_sgp40
-
-            self.sensor_sgp40 = adafruit_sgp40.SGP40(busio.I2C(board.SCL, board.SDA))
-            return True
-        except:
-            return False
-
-    def detect_button_button_shim(self):
-        try:
-            from .i2c.button_shim import ButtonShim
-
-            self.sensor_button_shim = ButtonShim(self.config.button_config)
-            return True
-        except:
-            return False
-
-    def detect_button_mcp230xx(self):
-        try:
-            from .i2c.MCP230XX import MCP23008
-
-            self.sensor_mcp23008 = MCP23008(self.config.button_config)
-            #self.sensor_mcp23008 = MCP23008(self.config.button_config, int_pin=23)
-            return True
-        except:
-            return False
-
-    def detect_battery_pijuice(self):
-        try:
-            from pijuice import PiJuice
-
-            # device test
-            self.sensor_pijuice = PiJuice(1, 0x14)
-            res = self.sensor_pijuice.status.GetStatus()
-            if res["error"] == "COMMUNICATION_ERROR":
-                return False
-            return True
-        except:
-            return False
-
-    def detect_battery_pisugar3(self):
-        try:
-            from .i2c.PiSugar3 import PiSugar3
-
-            # device test
-            if not PiSugar3.test():
-                return False
-            self.sensor_pisugar3 = PiSugar3()
-            return True
-        except:
-            return False

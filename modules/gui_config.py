@@ -495,16 +495,16 @@ class GUI_Config:
         ),
         "Heading_Raw(I2C)": (
             G_UNIT["Int"],
-            lambda self: self.sensor.values["I2C"]["heading_magnetic_raw_deg"],
+            lambda self: self.sensor.values["integrated"]["heading_magnetic_raw_deg"],
         ),
         "Heading_Tilt": (
             G_UNIT["Int"],
-            lambda self: self.sensor.values["I2C"]["heading_magnetic_deg"],
+            lambda self: self.sensor.values["integrated"]["heading_magnetic_deg"],
         ),
         "Heading (C)": (
             G_UNIT["Angle"],
             lambda self: self.sensor.values["integrated"][
-                "heading_magnetic_corrected_deg"
+                "heading_magnetic_deg"
             ],
         ),
         "Pitch": (

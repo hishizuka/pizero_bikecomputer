@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from modules.utils.gps_position_quality import DistanceSource
+from modules.utils.sensor_samples import SpeedSample
 
 _WHEEL_TIMEOUT_S = 5
 
@@ -37,6 +38,14 @@ class WheelInput:
         if self.protocol == "ANT+":
             return DistanceSource.ANT
         return DistanceSource.BLE if self.use_measured_speed else DistanceSource.NONE
+
+    def motion_observation(self) -> SpeedSample[datetime] | None:
+        if not 0 <= self.packet_age < _WHEEL_TIMEOUT_S:
+            return None
+        speed = self.data["speed"]
+        if self.protocol == "ANT+" and not 0 <= self.measurement_age < _WHEEL_TIMEOUT_S:
+            speed = 0.0
+        return SpeedSample.from_reading(speed, self.packet_time)
 
 
 @dataclass(frozen=True, slots=True)

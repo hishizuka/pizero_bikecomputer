@@ -58,7 +58,6 @@ class IMUAxisPreset:
     mag_axis_swap_xy_status: bool = False
     mag_axis_conversion_status: bool = False
     mag_axis_conversion_coef: tuple[float, float, float] = (1.0, 1.0, 1.0)
-    acc_rest_z_sign: int = 1
 
 
 @dataclass(frozen=True)
@@ -85,11 +84,10 @@ class BoardPreset:
 
 
 _S800_IMU_AXIS = IMUAxisPreset(
-    axis_conversion_status=True,
-    axis_conversion_coef=(1.0, 1.0, -1.0),
+    # The mounted BMI270 is FLU; BMM150 defines Y and Z in the opposite directions
+    # (Bosch BMI270 and BMM150 datasheets, section 8.2).
     mag_axis_conversion_status=True,
-    mag_axis_conversion_coef=(1.0, -1.0, 1.0),
-    acc_rest_z_sign=-1,
+    mag_axis_conversion_coef=(1.0, -1.0, -1.0),
 )
 _BACKLIT_DISPLAY = DisplayPreset(use_backlight=True, auto_backlight_cutoff=2)
 

@@ -1,7 +1,6 @@
 import asyncio
-from collections import deque
-from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import partial
 import math
 import time
 from types import SimpleNamespace
@@ -10,29 +9,37 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from modules.app_logger import app_logger
-from modules.utils.synchronized_yaw import HeadingMotionResult, SynchronizedYaw
+from modules.utils.sensor_samples import AccelerationSample, MagneticSample, TemperatureSample
 
 from ..sensor_i2c import SensorI2C
+from ..sensor_imu import GyroInterval, MotionUpdate
 
 if TYPE_CHECKING:
     from .bridge_uart import UARTBridge
 
-G_MOTION_QUEUE_SIZE = 64
-
-
-@dataclass(frozen=True)
-class GyroInterval:
-    epoch: int
-    seq: int
-    ts_ms: int
-    dt_us: int
-    angular_velocity: tuple[float, float, float]
-    continuous: bool
-    acceleration: tuple[float, float, float] | None = None
-    received_at: float = math.nan
+_G_MAG_CALIBRATION_PERIOD_MS = 100
+_UART_SENSOR_SETTINGS = {
+    "acc": {"name": "BMI270", "frame": "bmi270_chip", "odr_hz": 50},
+    "gyro": {"name": "BMI270", "frame": "bmi270_chip", "odr_hz": 50},
+    "mag": {"name": "BMM150", "frame": "bmm150_chip", "odr_hz": 10},
+    "baro": {
+        "name": "BMP580",
+        "odr_hz": 45,
+        "pressure_oversampling": 32,
+        "temperature_oversampling": 2,
+        "pressure_iir": 63,
+        "temperature_iir": 1,
+    },
+}
 
 
 class SensorUARTBridge(SensorI2C):
+    motion_source = "s800_bmi270_uart"
+
+    @property
+    def motion_observation_interval(self):
+        return self.bridge.active_period_ms / 1000
+
     @property
     def supports_gyro_intervals(self):
         if not self.bridge.connected:
@@ -45,31 +52,26 @@ class SensorUARTBridge(SensorI2C):
     def __init__(self, config, values, bridge: "UARTBridge"):
         self.bridge = bridge
         self._epoch = bridge.epoch
+        self._motion_control_boundary = None
         self._last_seq = {}
-        self._imu_dt_us = None
         self._previous_imu = None
-        self._gyro_intervals = deque(maxlen=G_MOTION_QUEUE_SIZE)
-        self._magnetic_observations = deque(maxlen=G_MOTION_QUEUE_SIZE)
-        self._gyro_calibration_task = None
-        self._gyro_calibration_ready = False
-        imu_axis = config.board_preset.imu_axis
-        self._heading_yaw = SynchronizedYaw(
-            acc_rest_z_sign=imu_axis.acc_rest_z_sign if imu_axis is not None else 1
-        )
+        self._mag_period_task = None
         super().__init__(config, values)
 
     def reset(self, *, discard_pending=True):
-        if self._gyro_calibration_task is not None:
-            self._gyro_calibration_task.cancel()
-            self._gyro_calibration_task = None
         super().reset()
         self._last_seq.clear()
-        self._imu_dt_us = None
-        self._gyro_calibration_ready = False
-        self._discard_motion_observations(discard_pending=discard_pending)
+        self._discard_bridge_motion(discard_pending=discard_pending)
+
+    def start_coroutine(self):
+        if self.imu_db is not None:
+            self.bridge.sample_observers.add(self._record_baro_sample)
+        super().start_coroutine()
 
     def sensor_init(self):
         super().sensor_init()
+        self.sensor_label["GYRO"] = "BMI270"
+        self._restore_gyro_bias()
         self.sensor["i2c_imu"] = SimpleNamespace(acceleration=None, gyro=None)
         self.sensor["i2c_mag"] = SimpleNamespace(magnetic=None)
         self.sensor["i2c_baro_temp"] = SimpleNamespace(pressure=None, temperature=None)
@@ -79,6 +81,128 @@ class SensorUARTBridge(SensorI2C):
         self.available_sensors["LIGHT"]["LTR308ALS"] = True
         self.motion_sensor.update(ACC=True, GYRO=True, MAG=True)
 
+    @property
+    def can_calibrate_mag(self):
+        return (
+            self._epoch == self.bridge.epoch
+            and self.bridge.latest("bmm150") is not None
+        )
+
+    def mag_calibration_metadata(self):
+        # UART has no host I2C devices.
+        metadata = super().mag_calibration_metadata()
+        metadata.update(
+            connection="uart",
+            sensors=_UART_SENSOR_SETTINGS,
+            sensor_clocks={sensor: "nrf_uptime" for sensor in _UART_SENSOR_SETTINGS},
+            requested_output_period_ms=_G_MAG_CALIBRATION_PERIOD_MS,
+            normal_output_period_ms=self.bridge.period_ms,
+        )
+        if "fw" in self.bridge.system_status:
+            metadata["controller_firmware"] = self.bridge.system_status["fw"]
+        return metadata
+
+    def mag_calibration_started(self):
+        self.bridge.period_override_ms = _G_MAG_CALIBRATION_PERIOD_MS
+        self.bridge.sample_observers.add(self._record_calibration_sample)
+        self.bridge.disconnect_observer = self._mag_calibration_disconnected
+        self._schedule_mag_period(
+            _G_MAG_CALIBRATION_PERIOD_MS, self.mag_calibration_log
+        )
+
+    def _mag_calibration_disconnected(self):
+        self.finish_mag_calibration("disconnected")
+
+    def finish_mag_calibration(self, status="finished"):
+        capture = self.mag_calibration_log
+        if status == "finished" and capture is not None:
+            self._update_motion()
+            # Draining a fresh sample can already have finished the session.
+            if self.mag_calibration_log is not capture:
+                return
+        super().finish_mag_calibration(status)
+
+    def mag_calibration_stopped(self):
+        self.bridge.period_override_ms = None
+        self.bridge.sample_observers.discard(self._record_calibration_sample)
+        self.bridge.disconnect_observer = None
+        if self.bridge.connected and self._epoch == self.bridge.epoch:
+            self._schedule_mag_period(self.bridge.period_ms, None)
+        # After a transport disconnect or controller restart, _configure restores it.
+
+    def _schedule_mag_period(self, period, capture):
+        self._mag_period_task = asyncio.create_task(
+            self._set_mag_period(
+                self._mag_period_task, self.bridge.epoch, period, capture
+            )
+        )
+
+    async def _set_mag_period(self, previous, epoch, period, capture):
+        if previous is not None:
+            await previous
+        if (
+            self.bridge.epoch != epoch
+            or not self.bridge.connected
+            or (capture is not None and self.mag_calibration_log is not capture)
+        ):
+            return
+        try:
+            await self.bridge.set_sensor_period(period)
+        except (OSError, RuntimeError, TimeoutError) as error:
+            app_logger.warning("[MAG] UART period %s ms failed: %s", period, error)
+            if capture is None:
+                if self.bridge.epoch == epoch:
+                    self.bridge.request_reconfigure()
+            elif self.mag_calibration_log is capture:
+                self.finish_mag_calibration("period_error")
+        else:
+            if capture is not None and self.mag_calibration_log is capture:
+                capture.metadata["period_confirmed_s"] = time.monotonic()
+
+    async def wait_mag_calibration_log(self):
+        await super().wait_mag_calibration_log()
+        if self._mag_period_task is not None:
+            await self._mag_period_task
+
+    def _record_calibration_sample(self, sample):
+        capture = self.mag_calibration_log
+        stamp = sample.ts_ms * 1_000_000
+        fields = sample.values
+        if sample.sensor == "bmi270":
+            kind = "interval" if sample.dt_us is not None else "sample"
+            capture.record(
+                "acc",
+                kind,
+                stamp,
+                sample.received_at,
+                tuple(fields[f"a{axis}_g"] for axis in "xyz"),
+                sample.dt_us,
+            )
+            capture.record(
+                "gyro",
+                kind,
+                stamp,
+                sample.received_at,
+                tuple(fields[f"g{axis}_rads"] for axis in "xyz"),
+                sample.dt_us,
+            )
+        elif sample.sensor == "bmm150":
+            capture.record(
+                "mag",
+                "sample",
+                stamp,
+                sample.received_at,
+                tuple(fields[f"m{axis}_ut"] for axis in "xyz"),
+            )
+        elif sample.sensor == "bmp580":
+            capture.record(
+                "baro",
+                "sample",
+                stamp,
+                sample.received_at,
+                (fields["pressure_hpa"], fields["temperature_c"], None),
+            )
+
     def _invalidate_readings(self):
         preserved = {
             key: self.values[key]
@@ -86,8 +210,6 @@ class SensorUARTBridge(SensorI2C):
                 "total_ascent",
                 "total_descent",
                 "accumulated_altitude",
-                "fixed_pitch",
-                "fixed_roll",
             )
         }
         # The bridge already removed the old epoch; retain its newly arrived data.
@@ -103,11 +225,21 @@ class SensorUARTBridge(SensorI2C):
     def _check_epoch(self):
         if self._epoch != self.bridge.epoch:
             self._epoch = self.bridge.epoch
+            self._motion_control_boundary = None
             self._invalidate_readings()
+
+    def flush_imu_log(self):
+        # Finish packets already accepted by the UART before ending this session.
+        self._check_epoch()
+        self._update_motion()
+        self._update_imu_diagnostics()
+        super().flush_imu_log()
 
     async def update_motion(self):
         self._check_epoch()
         self._update_motion()
+        if self.do_mag_calibration and not self.motion_sensor["MAG"]:
+            self.finish_mag_calibration("disconnected")
 
     async def update_environment(self):
         self._check_epoch()
@@ -116,236 +248,214 @@ class SensorUARTBridge(SensorI2C):
         self.timestamp_array[-1] = self.values["timestamp"]
         self._update_baro()
         self._update_light()
+        self._record_barometer_temperature("BMP580")
+        self._update_imu_diagnostics()
+
+    def _update_imu_diagnostics(self):
+        for sample in self.bridge.drain("bmi270_aux"):
+            values = sample.values
+            # Reuse the gyro clock mapping without making aux packets part of it.
+            age = self._heading_yaw.source_age(sample, sample.received_at)
+            observed_at = sample.received_at - age if math.isfinite(age) else sample.received_at
+            temperature = TemperatureSample.from_reading(values["temperature_c"], observed_at)
+            self._publish_temperature("imu", "BMI270", temperature)
+            if "nrf_temperature_c" in values:
+                self._publish_temperature(
+                    "nrf", "nRF52840",
+                    TemperatureSample(values["nrf_temperature_c"], observed_at),
+                )
+            self._record_gyro_offset(
+                "bmi270_chip",
+                observed_at,
+                tuple(values[f"off_{axis}_rads"] for axis in "xyz"),
+                raw=tuple(values[f"off_{axis}_raw"] for axis in "xyz"),
+                temperature=temperature.value if temperature is not None else None,
+                only_changed=True,
+            )
+        if self.bridge.latest("bmi270_aux") is None:
+            self._publish_temperature("imu", "BMI270", None)
+
+    def _gyro_calibration_temperature(self):
+        sample = self.bridge.latest("bmi270_aux")
+        if sample is None or not math.isfinite(sample.values["temperature_c"]):
+            return math.nan, None
+        return sample.values["temperature_c"], "BMI270"
+
+    def _check_motion_control_boundary(self):
+        boundary = self.bridge.motion_control_boundary
+        if boundary is not None and boundary != self._motion_control_boundary:
+            self._motion_control_boundary = boundary
+            self._reset_motion_event_window(after_s=boundary)
+            self._reset_motion_history()
+
+    def current_motion_window(self, now):
+        self._check_epoch()
+        self._check_motion_control_boundary()
+        return super().current_motion_window(now)
 
     def _update_motion(self):
-        imu_recent = self.bridge.latest("bmi270")
+        self._check_motion_control_boundary()
+        imu_recent = self.bridge.latest(
+            "bmi270", max_age=max(2.0, self.motion_observation_max_gap)
+        )
+        motion_fresh = False
+        if imu_recent is not None:
+            self._heading_yaw.observe_clock(imu_recent)
+            motion_fresh = (
+                self._heading_yaw.source_age(imu_recent, time.monotonic())
+                <= self.motion_observation_max_gap
+            )
+        if not motion_fresh and self._motion_observations:
+            self._reset_motion_history()
         mag_recent = self.bridge.latest("bmm150")
-        self.motion_sensor["ACC"] = imu_recent is not None
-        self.motion_sensor["GYRO"] = imu_recent is not None
-        self.motion_sensor["MAG"] = mag_recent is not None
-
         imu_samples = self.bridge.drain("bmi270")
         mag_samples = self.bridge.drain("bmm150")
         if imu_recent is None:
-            imu_samples.clear()
+            # Delayed interval packets can still connect to the last endpoint.
+            imu_samples = [imu for imu in imu_samples if imu.dt_us is not None]
         if mag_recent is None:
             mag_samples.clear()
-        # UARTBridge has already rejected duplicate and out-of-order samples.
-        for imu in imu_samples:
-            values = imu.values
-            self.sensor["i2c_imu"].acceleration = (
-                values["ax_g"],
-                values["ay_g"],
-                values["az_g"],
-            )
-            self.sensor["i2c_imu"].gyro = (
-                values["gx_rads"],
-                values["gy_rads"],
-                values["gz_rads"],
-            )
-            dt_s = (
-                imu.dt_us / 1_000_000 if imu.dt_us is not None
-                else self.motion_interval
-            )
-            self._set_motion_dt(dt_s)
-            self.read_acc()
-            self._heading_yaw.observe_clock(imu)
-            self._imu_dt_us = imu.dt_us
-            previous = self._previous_imu
-            continuous = (
-                imu.dt_us is not None
-                and previous is not None
-                and previous.dt_us is not None
-                and previous.epoch == imu.epoch
-                and (imu.seq - previous.seq) % 2**32 == 1
-                and abs((imu.ts_ms - previous.ts_ms) * 1000 - imu.dt_us) <= 1000
-            )
-            if imu.dt_us is not None and not continuous:
-                self.values["gyro"] = np.zeros(3)
-            self.read_gyro()
-            if imu.dt_us is not None:
-                if len(self._gyro_intervals) == self._gyro_intervals.maxlen:
-                    self._gyro_intervals.clear()
-                    continuous = False
-                self._gyro_intervals.append(
-                    GyroInterval(
-                        imu.epoch,
-                        imu.seq,
-                        imu.ts_ms,
-                        imu.dt_us,
-                        tuple(float(value) for value in self.values["gyro_mod"]),
-                        continuous,
-                        tuple(float(value) for value in self.values["acc_mod"]),
-                        imu.received_at,
-                    )
-                )
-            self._previous_imu = imu
-            # Histories follow real IMU packets, including a batch received late.
-            self.values["pitch"], self.values["roll"] = self.get_pitch_roll(
-                self.values["acc_mod"], acc_rest_z_sign=self._acc_rest_z_sign
-            )
-            basis = self.magnetic_heading_calibration_epoch
-            self.detect_motion()
-            self.modified_acc()
-            if basis != self.magnetic_heading_calibration_epoch:
-                # The remaining batch was measured before the mounting change.
-                mag_samples.clear()
-                break
+        self.motion_sensor["ACC"] = imu_recent is not None or bool(imu_samples)
+        self.motion_sensor["GYRO"] = self.motion_sensor["ACC"]
+        self.motion_sensor["MAG"] = mag_recent is not None
+        capture = self.mag_calibration_log
+        self._update_interval_motion(self._motion_updates(
+            imu_samples, mag_samples, imu_recent, motion_fresh, capture,
+        ))
 
-        for mag in mag_samples:
-            values = mag.values
-            self.sensor["i2c_mag"].magnetic = (
-                values["mx_ut"],
-                values["my_ut"],
-                values["mz_ut"],
-            )
-            self.read_mag()
-            self._heading_yaw.observe_clock(mag)
-            self._magnetic_observations.append((mag, tuple(self.values["mag"])))
-
-        if (imu_samples or mag_samples) and imu_recent and mag_recent:
-            previous_heading_time = self.values["heading_magnetic_timestamp"]
-            self.get_pitch_roll_yaw()
-            self.calc_magnetic_heading(self.values["yaw_for_magnetic_heading"])
-            if mag_samples:
-                # Preserve source age; recalculating with a new IMU is not a new mag.
-                self.values["heading_magnetic_timestamp"] = datetime.now() - timedelta(
-                    seconds=self._heading_yaw.source_age(
-                        mag_samples[-1], time.monotonic()
-                    )
-                )
-            else:
-                self.values["heading_magnetic_timestamp"] = previous_heading_time
-        elif mag_recent is None:
-            for key in ("mag_raw", "mag_mod", "mag"):
+        if mag_recent is None:
+            for key in ("mag_raw", "mag"):
                 self.values[key] = np.full(3, np.nan)
-            self.values["yaw"] = np.nan
-            self.values["heading_magnetic_raw_deg"] = np.nan
-            self.values["heading_magnetic_deg"] = np.nan
-            self.values["heading_magnetic_timestamp"] = None
+            self._magnetic = None
 
         if imu_recent is None:
-            self._previous_imu = None
-            for key in ("acc_raw", "acc_mod", "acc", "gyro_raw", "gyro_mod", "gyro"):
+            self.motion_sensor["ACC"] = self.motion_sensor["GYRO"] = False
+            if self._motion_event_samples:
+                self._reset_motion_event_window(after_s=self._motion_event_after_s)
+            self.values["motion_event_totals"] = (np.nan, np.nan)
+            self.values["m_stat"] = np.nan
+            self._acceleration = None
+            for key in ("acc_raw", "acc_mod", "acc", "gyro_raw", "gyro_mod"):
                 self.values[key] = np.full(3, np.nan)
-            for key in ("pitch", "roll", "yaw", "motion"):
-                self.values[key] = np.nan
+            self.values["motion"] = np.nan
 
         if not self.supports_gyro_intervals:
             self._gyro_intervals.clear()
             self._magnetic_observations.clear()
             self._heading_yaw.reset()
 
-    def _discard_motion_observations(self, *, physical=False, discard_pending=True):
+    def _motion_updates(self, imu_samples, mag_samples, imu_recent, motion_fresh, capture):
+        # UARTBridge has already rejected duplicate and out-of-order samples.
+        for imu in imu_samples:
+            if imu_recent is not None:
+                self.update_motion_events(imu.motion_events, imu.received_at, imu.ts_ms)
+            values = imu.values
+            observed_at = self._observation_time(imu)
+            acc = None
+            if self._acceleration is None or observed_at != self._acceleration.observed_at:
+                acc = AccelerationSample(
+                    (values["ax_g"], values["ay_g"], values["az_g"]), observed_at,
+                )
+            rate = tuple(values[key] for key in ("gx_rads", "gy_rads", "gz_rads"))
+            self._motion_dt = (
+                imu.dt_us / 1_000_000 if imu.dt_us is not None else self.motion_interval
+            )
+            previous = self._previous_imu
+            consecutive = (
+                previous is not None
+                and previous.epoch == imu.epoch
+                and (imu.seq - previous.seq) % 2**32 == 1
+            )
+            continuous = (
+                consecutive and imu.dt_us is not None and previous.dt_us is not None
+                and abs((imu.ts_ms - previous.ts_ms) * 1000 - imu.dt_us) <= 1000
+            )
+            if not consecutive or (imu.dt_us is not None and not continuous):
+                self._reset_motion_history()
+            self._previous_imu = imu
+            update = MotionUpdate(
+                acceleration=acc,
+                motion_time=(
+                    imu.ts_ms / 1000 if motion_fresh and (
+                        self._motion_control_boundary is None
+                        or imu.received_at > self._motion_control_boundary
+                    ) else None
+                ),
+            )
+            if imu.dt_us is None:
+                self.sensor["i2c_imu"].gyro = rate
+                update.missing_gyro = self.read_gyro
+            else:
+                update.gyro = GyroInterval(
+                    imu.epoch, imu.seq, imu.ts_ms, imu.dt_us, rate, continuous,
+                    acc.value if acc is not None else None, imu.received_at,
+                )
+            basis = self.magnetic_heading_calibration_epoch
+            yield update
+            if basis != self.magnetic_heading_calibration_epoch:
+                # The remaining batch was measured before the mounting change.
+                return
+
+        for mag in mag_samples:
+            if capture is not None and mag.received_at < capture.started_s:
+                continue
+            observed_at = self._observation_time(mag)
+            if self._magnetic is None or observed_at != self._magnetic.observed_at:
+                values = mag.values
+                yield MotionUpdate(
+                    magnetic=MagneticSample(
+                        (values["mx_ut"], values["my_ut"], values["mz_ut"]), observed_at,
+                    ),
+                    motion_time=None,
+                    sync_magnetic=partial(
+                        self._queue_heading_magnetic, epoch=mag.epoch, seq=mag.seq,
+                        ts_ms=mag.ts_ms, received_at=mag.received_at,
+                    ),
+                )
+
+    def _observation_time(self, sample):
+        self._heading_yaw.observe_clock(sample)
+        return datetime.now() - timedelta(
+            seconds=self._heading_yaw.source_age(sample, time.monotonic())
+        )
+
+    def _discard_bridge_motion(self, *, discard_pending=True):
         if discard_pending:
             self.bridge.drain("bmi270")
             self.bridge.drain("bmm150")
         self._previous_imu = None
-        self._gyro_intervals.clear()
-        self._magnetic_observations.clear()
-        self._heading_yaw.reset(physical=physical)
-        self.values["heading_magnetic_timestamp"] = None
 
-    def invalidate_motion_basis(self):
-        super().invalidate_motion_basis()
-        self._discard_motion_observations(physical=True)
-
-    def take_gyro_intervals(self):
-        intervals = list(self._gyro_intervals)
-        self._gyro_intervals.clear()
-        return intervals
-
-    def take_magnetic_observations(self):
-        observations = list(self._magnetic_observations)
-        self._magnetic_observations.clear()
-        return observations
-
-    def update_heading_motion(self, transform_heading, *, model_ready=False):
-        if not self.supports_gyro_intervals:
-            self.take_gyro_intervals()
-            self.take_magnetic_observations()
-            self._heading_yaw.reset()
-            return None
-        if self.do_mag_calibration or self.do_pitch_roll_calibration:
-            # Calibration changes the physical basis while samples are arriving.
-            self.take_gyro_intervals()
-            self.take_magnetic_observations()
-            self._heading_yaw.reset(physical=True)
-            return HeadingMotionResult("CALIBRATING", None)
-        pitch, roll = self.values["fixed_pitch"], self.values["fixed_roll"]
-        observations = [
-            (sample, math.degrees(self.get_yaw(magnetic, pitch, roll)) % 360)
-            for sample, magnetic in self.take_magnetic_observations()
-        ]
-        return self._heading_yaw.update(
-            intervals=self.take_gyro_intervals(),
-            observations=observations,
-            now_s=time.monotonic(),
-            fixed_pitch=pitch,
-            fixed_roll=roll,
-            calibration_epoch=self.magnetic_heading_calibration_epoch,
-            transform_heading=transform_heading,
-            model_ready=model_ready,
-        )
-
-    def reanchor_heading_motion(self):
-        return self._heading_yaw.reanchor()
-
-    def read_gyro(self, return_raw=False):
-        if self._imu_dt_us is None:
-            return super().read_gyro(return_raw=return_raw)
-        if not self.motion_sensor["GYRO"]:
-            return
-        # The nRF already subtracts bias before integrating; preserve its interval area.
-        self.values["gyro_raw"] = self.change_axis(
-            np.array(self.sensor["i2c_imu"].gyro)
-        )
-        if return_raw:
-            return
-        self.values["gyro_mod"] = self.values["gyro_raw"].copy()
-        self.integrate_gyro(self._imu_dt_us / 1_000_000)
+    def invalidate_motion_basis(self, *, reset=False):
+        super().invalidate_motion_basis(reset=reset)
+        self._discard_bridge_motion()
+        self._heading_yaw.reset(physical=True)
 
     def update_pitch_roll_calibration_state(self, show_popup=True):
-        super().update_pitch_roll_calibration_state(show_popup=show_popup)
-        if self._gyro_calibration_task is not None:
-            self._gyro_calibration_task.cancel()
-        self._gyro_calibration_ready = False
-        if self.do_pitch_roll_calibration:
-            if self.supports_gyro_intervals:
-                self._gyro_calibration_task = asyncio.create_task(
-                    self._calibrate_gyro()
-                )
-            else:
-                # Old firmware retains its existing pitch/roll calibration behavior.
-                self._gyro_calibration_ready = True
-
-    async def _calibrate_gyro(self):
-        try:
-            await self.bridge.calibrate_gyro()
-            self._gyro_calibration_ready = True
-            self._discard_motion_observations()
-            # Require fresh mounting observations after the gyro-only calibration gap.
-            self.moving[:] = 1
-            self.acc_raw_hist[:] = np.nan
-            app_logger.info("[GYRO] nRF stationary calibration completed")
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            self.do_pitch_roll_calibration = False
-            app_logger.warning("[GYRO] nRF calibration failed: %s", exc)
-        finally:
-            if self._gyro_calibration_task is asyncio.current_task():
-                self._gyro_calibration_task = None
-
-    def calibrate_pitch_roll_if_stopped(self):
-        if not self._gyro_calibration_ready:
-            return
-        super().calibrate_pitch_roll_if_stopped()
+        started = super().update_pitch_roll_calibration_state(show_popup=show_popup)
+        if started:
+            self._discard_bridge_motion()
+            self._clear_heading_observations()
+            self._heading_yaw.reset()
+        return started
 
     def quit(self):
-        if self._gyro_calibration_task is not None:
-            self._gyro_calibration_task.cancel()
+        self.bridge.sample_observers.discard(self._record_baro_sample)
         super().quit()
+
+    def _record_baro_sample(self, sample):
+        if sample.sensor != "bmp580":
+            return
+        age = self._heading_yaw.source_age(sample, sample.received_at)
+        self._record_pressure_sample(
+            "BMP580",
+            sample.values["pressure_hpa"],
+            sample.received_at,
+            observed_at=sample.received_at - age if math.isfinite(age) else None,
+            measured_at_ns=sample.ts_ms * 1_000_000,
+            clock_id="nrf_uptime",
+            stream_epoch=sample.epoch,
+            seq=sample.seq,
+        )
 
     def _update_baro(self):
         baro = self.bridge.latest("bmp580")
@@ -360,6 +470,7 @@ class SensorUARTBridge(SensorI2C):
                 "pressure_mod",
                 "pressure",
                 "temperature",
+                "baro_temperature",
                 "altitude",
                 "pre_altitude",
                 "vertical_speed",

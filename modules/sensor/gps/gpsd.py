@@ -198,6 +198,7 @@ class GPSD(AbstractSensorGPS):
                             (gpsd.pdop, gpsd.hdop, gpsd.vdop),
                             (gpsd.satellites_used, len(gpsd.satellites)),
                             fix_time,
+                            speed_fix_id=fix_time,
                             head_acc=head_acc,
                             speed_acc=speed_acc,
                         )
@@ -266,6 +267,7 @@ class GPSD(AbstractSensorGPS):
                     [stream.pdop, stream.hdop, stream.vdop],
                     (used, total),
                     fix_time,
+                    speed_fix_id=fix_time,
                     head_acc=head_acc,
                     speed_acc=speed_acc,
                 )

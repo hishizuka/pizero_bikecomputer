@@ -7,6 +7,7 @@ import numpy as np
 
 from modules.app_logger import app_logger
 from modules.sensor.sensor import Sensor
+from modules.utils.sensor_samples import SpeedSample
 from modules.utils.geo import calc_azimuth, get_dist_on_earth
 from modules.utils.time import set_time, set_timezone
 
@@ -107,6 +108,10 @@ class AbstractSensorGPS(Sensor, metaclass=abc.ABCMeta):
 
     def reset(self):
         self.values["distance"] = 0
+        self.speed_observation = None
+        self.values["heading_speed_observation"] = None
+        self.speed_fix_at = None
+        self._speed_fix_id = None
 
     async def quit(self):
         self.quit_status = True
@@ -211,10 +216,12 @@ class AbstractSensorGPS(Sensor, metaclass=abc.ABCMeta):
         satellites,
         gps_time,
         *,
+        speed_fix_id=None,
         head_acc=None,
         speed_acc=None,
     ):
         # TODO, this probably has to go in the long term
+        received_at = time_module.monotonic()
         self.init_values()
 
         # our first task is to align the format for each null value, we do it only for GPS
@@ -385,6 +392,20 @@ class AbstractSensorGPS(Sensor, metaclass=abc.ABCMeta):
 
         # timestamp
         self.values["timestamp"] = datetime.now()
+        # Polled receivers can present the same fix more than once.
+        if self.is_null_value(speed_fix_id):
+            speed_fix_id = None
+        if speed_fix_id is not None and speed_fix_id == self._speed_fix_id:
+            received_at = self.speed_fix_at
+        self._speed_fix_id = speed_fix_id
+        self.speed_fix_at = received_at
+        self.speed_observation = (
+            SpeedSample.from_reading(speed, received_at) if valid_pos else None
+        )
+        self.values["heading_speed_observation"] = (
+            SpeedSample(self.values["speed"], self.values["timestamp"])
+            if self.speed_observation is not None and mode is not None and mode >= 3 else None
+        )
 
     async def _utc_time_worker(self):
         # Run UTC time parsing and system time sync in a thread to keep the main asyncio loop responsive.

@@ -2,6 +2,7 @@ from datetime import datetime
 
 import numpy as np
 
+from modules.utils.sensor_samples import SpeedSample
 from modules.utils.geo import calc_azimuth
 from .base import AbstractSensorGPS
 
@@ -145,4 +146,8 @@ class Dummy_GPS(AbstractSensorGPS):
             )
 
             self.values["timestamp"] = datetime.now()
+            self.values["heading_speed_observation"] = (
+                SpeedSample(self.values["speed"], self.values["timestamp"])
+                if self.values["mode"] >= 3 else None
+            )
             self.get_sleep_time(self.config.G_GPS_INTERVAL)

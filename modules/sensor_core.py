@@ -29,16 +29,21 @@ from modules.utils.wind import (
 )
 from .sensor.gps import get_sensor_gps_class
 from .sensor.ride_inputs import RideSensorInputs, timestamp_age
+from .utils.sensor_samples import SpeedSample
 from .utils.gps_position_quality import (
     DistanceSource,
     GPSPositionQuality,
     GPSPositionQualityReason,
     GPSPositionQualityState,
 )
-from .utils.heading_fusion import HeadingFusion
+from .utils.heading_fusion import HeadingFusion, HeadingFusionResult
 from .utils.heading_diagnostics import HeadingEventLogger
+from .utils.magnetic_heading_correction import (
+    MagneticHeadingCorrection,
+    MagneticHeadingCorrectionResult,
+)
+from .utils.synchronized_yaw import SynchronizedYaw
 from .utils.wheel_circumference import WheelCircumferenceEstimator
-from .utils.magnetic_heading_correction import MagneticHeadingCorrection
 from .sensor.sensor_ant import SensorANT
 from .sensor.sensor_ble import SensorBLE
 from .sensor.sensor_gpio import SensorGPIO
@@ -48,6 +53,7 @@ from .sensor.sensor_i2c import SensorI2C
 class SensorCore:
     NP_WINDOW_SIZE = NP_WINDOW_SIZE_DEFAULT
     WIND_ACCUMULATED_STATE_KEY = "wind_accumulated_values"
+    HEADING_SPEED_MAX_AGE_S = SynchronizedYaw.G_SPEED_MAX_AGE_S
 
     config = None
     sensor_gps = None
@@ -62,10 +68,8 @@ class SensorCore:
         "heading_selection_reason": "INITIALIZING",
         "heading_magnetic_state": "UNVERIFIED",
         "heading_gyro_state": "UNAVAILABLE",
-        "heading_gyro_residual_deg": np.nan,
-        "heading_gyro_checked_ts_ms": np.nan,
-        "heading_gyro_pending_samples": 0,
-        "heading_magnetic_corrected_deg": np.nan,
+        "heading_magnetic_deg": np.nan,
+        "heading_magnetic_raw_deg": np.nan,
         "heading_magnetic_model_used": "NONE",
         "heading_magnetic_model_samples": 0,
         "heading_magnetic_current_bin_samples": 0,
@@ -112,8 +116,6 @@ class SensorCore:
         "gps_position_distance_error",
         "distance_source",
         "heading_gps_deg",
-        "heading_gps_quality",
-        "heading_magnetic_deg",
         *heading_value_defaults,
         "cpu_percent",
         "system_cpu_percent",
@@ -152,6 +154,7 @@ class SensorCore:
     cpu_status_bar_color_mid = "#ffd166"
     cpu_status_bar_color_high = "#ff4d4d"
 
+    imu_db = None
     status_quit = False
     _PERF_SENSOR_LOG_INTERVAL_SEC = 30.0
 
@@ -171,17 +174,9 @@ class SensorCore:
         self.config = config
         self.gps_position_quality = GPSPositionQuality()
         self.wheel_circumference_estimator = WheelCircumferenceEstimator()
-        self.heading_fusion = HeadingFusion(
-            config.G_GPS_SPEED_CUTOFF,
-            magnetic_primary=config.G_HEADING_MAGNETIC_PRIMARY,
-        )
+        self.heading_fusion = HeadingFusion()
         self.magnetic_heading_correction = MagneticHeadingCorrection()
         self.heading_diagnostics = HeadingEventLogger()
-        app_logger.info(
-            "[HEADING-CONFIG] magnetic_primary=%s event_log=1 pre_s=10 post_s=8 "
-            "max_event_s=60 summary_s=60",
-            config.G_HEADING_MAGNETIC_PRIMARY,
-        )
         self._magnetic_saved_revision = -1
         self._magnetic_calibration_epoch = 0
         self.values["GPS"] = {}
@@ -266,6 +261,8 @@ class SensorCore:
                 )
             else:
                 self.sensor_i2c = SensorI2C(config, self.values["I2C"])
+
+        self.sensor_i2c.on_motion_update = self._update_heading_from_imu
 
         self.sensor_gpio = SensorGPIO(config, None)
         self.sensor_gpio.update()
@@ -425,7 +422,6 @@ class SensorCore:
         self.status_quit = True
         if self.config.board_preset.bridge == BridgeType.UART:
             self.config.bridge.on_configured = None
-        self.heading_diagnostics.flush()
         if self._openmeteo_wind_task is not None:
             self._openmeteo_wind_task.cancel()
             await asyncio.gather(self._openmeteo_wind_task, return_exceptions=True)
@@ -434,6 +430,7 @@ class SensorCore:
             await asyncio.gather(self._bridge_recovery_task, return_exceptions=True)
         self.sensor_i2c.quit()
         await self.sensor_i2c.close_bhi3()
+        await self.sensor_i2c.wait_mag_calibration_log()
         self.sensor_ant.quit()
         await self.sensor_ble.close()
         await self.sensor_gps.quit()
@@ -496,148 +493,194 @@ class SensorCore:
         self,
         now,
         *,
-        wheel_speed=np.nan,
-        wheel_available=False,
+        inputs,
+        wheel: SpeedSample[datetime] | None = None,
     ):
+        wheel_speed = wheel.value if wheel is not None else np.nan
+        wheel_available = wheel is not None
         model = self.magnetic_heading_correction
         epoch = self.sensor_i2c.magnetic_heading_calibration_epoch
         if epoch != self._magnetic_calibration_epoch:
             self.reset_magnetic_heading_correction("calibration", calibration=True)
             self._magnetic_calibration_epoch = epoch
+        declination = self.config.G_IMU_MAG_DECLINATION
         supports_gyro_intervals = self.sensor_i2c.supports_gyro_intervals
-        motion = (
-            self.sensor_i2c.update_heading_motion(
-                model.correct_heading_for_motion, model_ready=model.ready,
-            ) if supports_gyro_intervals else None
-        )
-        magnetic_allowed = motion.magnetic_allowed if motion is not None else None
+        motion = None
+        if supports_gyro_intervals:
+            now_s = time.monotonic()
+            # The position-quality snapshot can lag the latest GNSS fix by a full loop.
+            gps = self.values["GPS"]
+            gps_observation = self.sensor_gps.speed_observation
+            fix_at = self.sensor_gps.speed_fix_at
+            gps_age = now_s - fix_at if fix_at is not None else None
+            gps_speed = (
+                gps_observation.value if gps_observation is not None
+                else np.nan if fix_at is not None else None
+            )
+            stationary_inputs = (gps_age, gps["mode"], gps_speed, wheel_available, wheel_speed)
+            stop_end_evidence = SynchronizedYaw.speed_stop_end_evidence(
+                now_s, gps["mode"], gps_observation, wheel
+            )
+            heading_speed = wheel if wheel_available else inputs["gps_speed_observation"]
+            speed_observation = None
+            if heading_speed is not None:
+                age = (now - heading_speed.observed_at).total_seconds()
+                if 0 <= age <= self.HEADING_SPEED_MAX_AGE_S:
+                    speed_observation = SpeedSample(heading_speed.value, now_s - age)
+            motion = self.sensor_i2c.update_heading_motion(
+                stationary=stop_end_evidence is None,
+                speed_observation=speed_observation,
+                stationary_inputs=stationary_inputs,
+                stop_end_evidence=stop_end_evidence,
+            )
+        magnetic_raw, magnetic_at = np.nan, None
+        if (
+            motion is not None
+            and math.isfinite(motion.gyro_yaw_deg)
+            and motion.magnetic_segment is not None
+            and motion.gyro_segment == motion.magnetic_segment
+            and motion.magnetic_observed_at is not None
+            and math.isfinite(motion.magnetic_phase_deg)
+            and math.isfinite(motion.tilt_correction_deg)
+            and 0 <= (now - motion.magnetic_observed_at).total_seconds()
+            <= HeadingFusion.G_MAX_MAG_AGE_S
+        ):
+            magnetic_raw = (motion.magnetic_phase_deg + declination) % 360
+            magnetic_at = motion.magnetic_observed_at
         integrated = self.values["integrated"]
-        if motion is not None:
-            if motion.recovered and motion.magnetic_allowed is not False:
-                self.heading_fusion.acknowledge_magnetic_recovery()
-            integrated["heading_gyro_state"] = motion.state
-            integrated["heading_gyro_residual_deg"] = motion.residual_deg
-            integrated["heading_gyro_checked_ts_ms"] = motion.checked_ts_ms
-            integrated["heading_gyro_pending_samples"] = motion.pending_observations
-        else:
-            integrated["heading_gyro_state"] = "UNAVAILABLE"
-            integrated["heading_gyro_residual_deg"] = np.nan
-            integrated["heading_gyro_checked_ts_ms"] = np.nan
-            integrated["heading_gyro_pending_samples"] = 0
+        integrated["heading_gyro_state"] = (
+            motion.state if motion is not None else "UNAVAILABLE"
+        )
         active_ride = self.config.logger.values["start_time"] is not None
         riding = active_ride and self.config.G_STOPWATCH_STATUS == "START"
         physical_ready = (
             not self.sensor_i2c.do_mag_calibration
             and not self.sensor_i2c.do_pitch_roll_calibration
         )
-        inputs = self._heading_inputs
-        learning_enabled = (
-            riding
-            and physical_ready
-            and magnetic_allowed is not False
-            and self.heading_fusion.learning_allowed(
-                wheel_speed=wheel_speed,
-                wheel_available=wheel_available,
-                gps_speed=inputs["gps_speed"],
+        i2c = self.values["I2C"]
+        pitch = motion.pitch_rad if motion is not None else np.nan
+        roll = motion.roll_rad if motion is not None else np.nan
+        i2c.update(pitch=pitch, roll=roll, grade_pitch=100 * math.tan(pitch))
+
+        def correct_phase(phase):
+            return (
+                model.correct_heading_for_motion(phase)
+                if model.ready else (phase + declination) % 360
             )
-        )
-        result = model.update(
-            heading_gps_deg=inputs["heading_gps_deg"],
-            heading_gps_timestamp=inputs["heading_gps_timestamp"],
-            gps_speed=inputs["gps_speed"],
-            gps_mode=inputs["gps_mode"],
-            heading_gps_quality=inputs["heading_gps_quality"],
-            heading_magnetic_deg=inputs["heading_magnetic_deg"],
-            heading_magnetic_timestamp=inputs["heading_magnetic_timestamp"],
-            heading_magnetic_declination_deg=inputs["heading_magnetic_declination_deg"],
-            gps_position_quality_state=integrated["gps_position_quality_state"],
-            now=now,
-            learning_enabled=learning_enabled,
-        )
-        integrated["heading_magnetic_corrected_deg"] = result.heading_magnetic_corrected_deg
+
+        # Publish against the current model before learning from this update.
+        if self.sensor_i2c.magnetometer_present is False:
+            gps_heading = inputs["heading_gps_deg"]
+            if math.isfinite(gps_heading):
+                heading = HeadingFusionResult(
+                    gps_heading, "GPS", "NO_MAGNETOMETER", "UNAVAILABLE"
+                )
+            else:
+                heading = HeadingFusionResult(
+                    np.nan, "INVALID", "GPS_UNAVAILABLE", "UNAVAILABLE"
+                )
+        elif not supports_gyro_intervals:
+            if physical_ready:
+                magnetic_raw, magnetic_at = self.sensor_i2c.magnetic_heading_without_gyro(
+                    now, HeadingFusion.G_MAX_MAG_AGE_S
+                )
+            heading = (
+                HeadingFusionResult(
+                    magnetic_raw, "MAGNETIC", "MAGNETIC_RAW_FALLBACK", "UNVERIFIED"
+                )
+                if math.isfinite(magnetic_raw)
+                else HeadingFusionResult(np.nan, "INVALID", "NO_GYRO", "UNVERIFIED")
+            )
+        else:
+            heading = self.heading_fusion.update(
+                now=now,
+                motion=motion,
+                correct_phase=correct_phase,
+                magnetic_heading=correct_phase(magnetic_raw - declination),
+                magnetic_at=magnetic_at,
+                magnetic_field=motion.magnetic_field_ut,
+                model_ready=model.ready,
+                physical_ready=physical_ready,
+            )
+        learning_enabled = False
+        integrated["heading_magnetic_raw_deg"] = magnetic_raw
+        integrated["heading_magnetic_declination_deg"] = declination
+        if supports_gyro_intervals:
+            reference_enabled = (
+                riding
+                and physical_ready
+                and model.learning_allowed(
+                    wheel_speed=wheel_speed,
+                    wheel_available=wheel_available,
+                    gps_speed=inputs["gps_speed"],
+                )
+            )
+            learning_enabled = (
+                reference_enabled and not self.heading_fusion.magnetic_rejected
+            )
+            result = model.update(
+                heading_gps_deg=inputs["heading_gps_deg"],
+                heading_gps_timestamp=inputs["heading_gps_timestamp"],
+                gps_speed=inputs["gps_speed"],
+                gps_mode=inputs["gps_mode"],
+                heading_magnetic_deg=magnetic_raw,
+                heading_magnetic_timestamp=magnetic_at,
+                heading_magnetic_declination_deg=declination,
+                gps_position_quality_state=integrated["gps_position_quality_state"],
+                now=now,
+                learning_enabled=learning_enabled,
+                reference_enabled=reference_enabled,
+                wheel_available=wheel_available,
+                gyro_turn_rate=self.sensor_i2c.heading_turn_rate,
+            )
+        else:
+            result = MagneticHeadingCorrectionResult(magnetic_raw, "NONE", 0, 0)
+        integrated["heading_magnetic_deg"] = result.heading_magnetic_deg
         integrated["heading_magnetic_model_used"] = result.heading_magnetic_model_used
         integrated["heading_magnetic_model_samples"] = result.heading_magnetic_model_samples
         integrated["heading_magnetic_current_bin_samples"] = (
             result.heading_magnetic_current_bin_samples
         )
-        integrated["heading_magnetic_declination_deg"] = result.heading_magnetic_declination_deg
-        phase = motion.reanchor_phase_deg if motion is not None else np.nan
-        reanchor = self.heading_fusion.confirm_magnetic_reanchor(
-            eligible=(
-                model.ready and riding and physical_ready and math.isfinite(phase)
-            ),
-            inputs=inputs,
-            heading_deg=(
-                model.correct_heading_for_motion(phase)
-                if math.isfinite(phase)
-                else np.nan
-            ),
-            observation_id=(
-                (motion.checked_epoch, motion.checked_seq)
-                if motion is not None
-                else None
-            ),
-            wheel_speed=wheel_speed,
-            wheel_available=wheel_available,
-            position_state=integrated["gps_position_quality_state"],
-            now=now,
-        )
-        if reanchor and self.sensor_i2c.reanchor_heading_motion():
-            # Keep F1 coefficients but reacquire absolute admission after the fault.
-            self.heading_fusion.reset()
-            magnetic_allowed = None
-            integrated["heading_gyro_state"] = "REANCHORED_GPS"
-        heading = self.heading_fusion.update(
-            heading_gps_deg=inputs["heading_gps_deg"],
-            heading_gps_timestamp=inputs["heading_gps_timestamp"],
-            gps_speed=inputs["gps_speed"],
-            gps_mode=inputs["gps_mode"],
-            gps_epx=inputs["gps_epx"],
-            gps_epy=inputs["gps_epy"],
-            heading_magnetic_deg=result.heading_magnetic_corrected_deg,
-            heading_magnetic_timestamp=inputs["heading_magnetic_timestamp"],
-            now=now,
-            gps_position_quality_state=integrated["gps_position_quality_state"],
-            wheel_speed=wheel_speed, wheel_available=wheel_available,
-            magnetic_model_used=result.heading_magnetic_model_used,
-            magnetic_model_generation=model.generation,
-            magnetic_teachers=result.teachers,
-            physical_ready=physical_ready, magnetic_allowed=magnetic_allowed,
-        )
         integrated["heading_deg"] = heading.heading_deg
-        integrated["heading_gps_quality"] = heading.heading_gps_quality
         integrated["heading_source"] = heading.heading_source
         integrated["heading_selection_reason"] = heading.heading_selection_reason
         integrated["heading_magnetic_state"] = heading.heading_magnetic_state
-        i2c = self.values["I2C"]
-        self.heading_diagnostics.record(
-            now=now,
-            inputs=inputs,
-            integrated=integrated,
-            motion=motion,
-            wheel_speed=wheel_speed,
-            wheel_available=wheel_available,
-            learning=learning_enabled,
-            recording=active_ride,
-            generation=model.generation,
-            supports_gyro_intervals=supports_gyro_intervals,
-            physical_ready=physical_ready,
-            transform_heading=model.correct_heading_for_motion,
-            attitude=(
-                [
-                    i2c["fixed_pitch"],
-                    i2c["fixed_roll"],
-                    i2c["pitch"],
-                    i2c["roll"],
-                    i2c["acc_mod"].tolist(),
-                    i2c["gyro_mod"].tolist(),
-                    i2c["mag"].tolist(),
-                ]
-                if motion is not None
-                else None
-            ),
-        )
-        if active_ride and model.revision != self._magnetic_saved_revision:
+        if self.imu_db is not None:
+            self.heading_diagnostics.record(
+                now=now,
+                inputs=inputs,
+                integrated=integrated,
+                motion=motion,
+                wheel_speed=wheel_speed,
+                wheel_available=wheel_available,
+                learning=learning_enabled,
+                recording=active_ride,
+                generation=model.generation,
+                supports_gyro_intervals=supports_gyro_intervals,
+                physical_ready=physical_ready,
+                transform_heading=(
+                    model.correct_heading_for_motion if supports_gyro_intervals else None
+                ),
+                yaw_diagnostics=(
+                    self.heading_fusion.yaw_diagnostics if supports_gyro_intervals
+                    else ("NO_GYRO", None)
+                ),
+                magnetic_rejected=(
+                    supports_gyro_intervals and self.heading_fusion.magnetic_rejected
+                ),
+                magnetic_residual=(
+                    self.heading_fusion.magnetic_residual if supports_gyro_intervals else None
+                ),
+                magnetic_at=magnetic_at,
+                attitude=(
+                    i2c["fixed_pitch"], i2c["fixed_roll"], i2c["pitch"], i2c["roll"],
+                    i2c["m_stat"], i2c["any_motion"], i2c["no_motion"],
+                ),
+            )
+        if (
+            supports_gyro_intervals and active_ride
+            and model.revision != self._magnetic_saved_revision
+        ):
             # Existing AppState writers persist this owned snapshot; no new loop I/O.
             self.config.state.values[model.G_STATE_KEY] = model.snapshot()
             self._magnetic_saved_revision = model.revision
@@ -646,6 +689,15 @@ class SensorCore:
         integrated = self.values["integrated"]
         self.gps_position_quality.reset()
         self.wheel_circumference_estimator.reset()
+        self._heading_gps_inputs = dict(
+            heading_gps_deg=np.nan,
+            heading_gps_timestamp=None,
+            heading_speed_observation=None,
+            speed=np.nan,
+            mode=0,
+            hdop=np.nan,
+            pdop=np.nan,
+        )
         for key in (
             "distance",
             "accumulated_power",
@@ -675,32 +727,34 @@ class SensorCore:
         if not np.isnan(power):
             self.get_ave_values("power", power)
 
-    def _snapshot_heading_inputs(self):
-        gps = self.values["GPS"]
-        i2c = self.values["I2C"]
+    def _update_heading_from_imu(self):
+        if self.status_quit:
+            return
+        # The IMU scheduler is the sole heading/interval consumer, even when idle.
+        now = datetime.now()
+        inputs = self._snapshot_heading_inputs(gps=self._heading_gps_inputs)
+        wheel = self._heading_wheel_observation(now)
+        self._update_heading(now, inputs=inputs, wheel=wheel)
+
+    def _heading_wheel_observation(self, now):
+        wheel = self.ride_inputs.wheel(now)
+        return wheel.motion_observation() if wheel is not None else None
+
+    def _snapshot_heading_inputs(self, gps=None):
+        if gps is None:
+            gps = self.values["GPS"]
         heading_gps_deg = gps["heading_gps_deg"]
-        heading_magnetic_deg = i2c["heading_magnetic_deg"]
-        self._heading_inputs = {
+        inputs = {
+            "gps_speed_observation": gps["heading_speed_observation"],
             "heading_gps_deg": heading_gps_deg,
             "heading_gps_timestamp": gps["heading_gps_timestamp"],
             "gps_speed": gps["speed"],
             "gps_mode": gps["mode"],
-            "gps_epx": gps["epx"],
-            "gps_epy": gps["epy"],
-            "heading_magnetic_deg": heading_magnetic_deg,
-            "heading_magnetic_timestamp": i2c["heading_magnetic_timestamp"],
-            "heading_magnetic_declination_deg": i2c["heading_magnetic_declination_deg"],
+            "gps_hdop": gps["hdop"],
+            "gps_pdop": gps["pdop"],
         }
-        # Judge teacher quality at observation time; freshness has its own timestamp gate.
-        observation_time = gps["heading_gps_timestamp"]
-        self._heading_inputs["heading_gps_quality"] = self.heading_fusion.gps_quality(
-            heading_gps_deg, observation_time, gps["speed"], gps["mode"],
-            gps["epx"], gps["epy"],
-            observation_time,
-        )
-        integrated = self.values["integrated"]
-        integrated["heading_gps_deg"] = heading_gps_deg
-        integrated["heading_magnetic_deg"] = heading_magnetic_deg
+        self.values["integrated"]["heading_gps_deg"] = heading_gps_deg
+        return inputs
 
     def _update_gps_position_quality(
         self,
@@ -722,6 +776,8 @@ class SensorCore:
         integrated["gps_position_distance_ratio"] = result.distance_ratio
         integrated["gps_position_distance_error"] = result.distance_error
         integrated["distance_source"] = int(distance_source)
+        # Publish GPS together with the position decision for that observation.
+        self._heading_gps_inputs = gps.copy()
 
     def _collect_wheel_circumference(self, now, wheel_data):
         config = self.config
@@ -877,7 +933,6 @@ class SensorCore:
             ble_update_elapsed_ms = (time.perf_counter() - ble_update_start) * 1000.0
             calc_start_perf = time.perf_counter()
             now_time = datetime.now()
-            self._snapshot_heading_inputs()
             time_profile.append(now_time)
 
             hr = inputs.heart_rate(now_time)
@@ -923,16 +978,6 @@ class SensorCore:
                 wheel.data if wheel is not None and wheel.use_measured_speed else None,
             )
 
-            heading_wheel_available = (
-                wheel is not None and 0 <= wheel.packet_age and wheel.packet_recent
-            )
-            self._update_heading(
-                now_time,
-                wheel_speed=(
-                    wheel.data["speed"] if wheel.use_measured_speed else 0.0
-                ) if heading_wheel_available else np.nan,
-                wheel_available=heading_wheel_available,
-            )
             temperature = inputs.temperature(now_time, i2c)
 
             if not np.isnan(i2c["pre_altitude"]):

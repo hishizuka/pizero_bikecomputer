@@ -258,8 +258,6 @@ class Config:
 
     # GPS speed cutoff (the distance in 1 seconds at 0.36km/h is 10cm)
     G_GPS_SPEED_CUTOFF = G_AUTOSTOP_CUTOFF  # m/s
-    # Wheel-sensor magnetic priority with synchronized UART gyro supervision.
-    G_HEADING_MAGNETIC_PRIMARY = True
     G_GPS_QZSS_DCR = {"STATUS": False, "POPUP_DISTANCE_KM": 100.0}
     G_GPS_UBLOX = {
         "ASSISTNOW": {
@@ -467,15 +465,13 @@ class Config:
         "USE_GPS": False,
     }
 
-    # IMU axis conversion
-    #  X: to North (up rotation is plus)
-    #  Y: to West (up rotation is plus)
-    #  Z: to down (default is plus)
+    # Convert raw vectors to right-handed FLU: X forward, Y left, Z up.
+    # Apply the X/Y swap before signs; the combined transform must be a rotation.
     G_IMU_AXIS_SWAP_XY = {
         "STATUS": False,  # Y->X, X->Y
     }
     G_IMU_AXIS_CONVERSION = {"STATUS": False, "COEF": np.ones(3)}  # X, Y, Z
-    # sometimes axes of magnetic sensor are different from acc or gyro
+    # A magnetometer may have a different native frame.
     G_IMU_MAG_AXIS_SWAP_XY = {
         "STATUS": False,  # Y->X, X->Y
     }

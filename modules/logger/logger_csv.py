@@ -13,9 +13,6 @@ if __name__ == "__main__" and __package__ is None:
     sys.path.append(str(Path(__file__).resolve().parents[2]))
 
 from modules.utils.cmd import exec_cmd
-from modules.logger import (
-    G_MAGNETIC_HEADING_COLUMNS,
-)
 from modules.logger.logger import Logger
 
 
@@ -28,14 +25,12 @@ class LoggerCsv(Logger):
             "gps_position_quality_state,gps_position_quality_reason,gps_position_distance_ratio,"
             "gps_position_distance_error,distance_source,gps_epx,gps_epy,gps_epv,"
             "gps_pdop,gps_hdop,gps_vdop,total_ascent,total_descent,pressure,temperature,humidity,"
-            "heading_gps_deg,heading_gps_quality,heading_magnetic_deg,"
+            "heading_gps_deg,heading_magnetic_deg,"
             "heading_deg,heading_source,pitch,roll,"
             "wind_speed,wind_direction,headwind,"
             "motion,acc_x,acc_y,acc_z,gyro_x,gyro_y,gyro_z,cpu_percent,system_cpu_percent,light"
         )
-        columns = r.split(",") + [
-            name for name, _ in G_MAGNETIC_HEADING_COLUMNS
-        ]
+        columns = r.split(",")
 
         with closing(
             sqlite3.connect(
