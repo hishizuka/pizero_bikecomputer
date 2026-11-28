@@ -97,7 +97,7 @@ class SensorBLE(Sensor):
                 health=self._cycling_health["HR"],
             )
             self._csc_speed_processor = CscSpeedProcessor(
-                self.config.G_WHEEL_CIRCUMFERENCE,
+                lambda: self.config.G_WHEEL_CIRCUMFERENCE,
                 health=self._cycling_health["SPD"],
             )
             self._csc_cadence_processor = CscCadenceProcessor(

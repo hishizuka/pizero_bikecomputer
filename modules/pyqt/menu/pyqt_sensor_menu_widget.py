@@ -690,10 +690,16 @@ class TemperatureMenuWidget(SensorConnectionMenuWidget):
 
 class SpeedMenuWidget(SensorConnectionMenuWidget):
     SENSOR_ROLE = "SPD"
+    AUTO_WHEEL_SIZE_BUTTON = "Auto Wheel Size"
 
     def extra_button_conf(self):
         return [
             ("Wheel Size", "submenu", self.adjust_wheel_circumference),
+            (
+                self.AUTO_WHEEL_SIZE_BUTTON,
+                "toggle",
+                self.onoff_auto_wheel_circumference,
+            ),
             ("Auto Stop", "toggle", lambda: self.onoff_auto_stop(True)),
             ("Auto Stop Cutoff", "submenu", self.adjust_autostop_cutoff),
             ("Gross Ave Speed", "submenu", self.adjust_gross_average_speed),
@@ -705,6 +711,10 @@ class SpeedMenuWidget(SensorConnectionMenuWidget):
 
     def refresh_sensor_state(self):
         super().refresh_sensor_state()
+        self.onoff_auto_wheel_circumference(False)
+        self.buttons[self.AUTO_WHEEL_SIZE_BUTTON].onoff_button(
+            self.config.is_sensor_configured(self.SENSOR_ROLE)
+        )
         self.onoff_auto_stop(False)
 
     def adjust_wheel_circumference(self):
@@ -715,6 +725,20 @@ class SpeedMenuWidget(SensorConnectionMenuWidget):
 
     def adjust_gross_average_speed(self):
         self.change_page("Gross Ave Speed", preprocess=True)
+
+    def onoff_auto_wheel_circumference(self, change=True):
+        if change:
+            pre_status = self.config.G_WHEEL_CIRCUMFERENCE_AUTO
+            self.config.G_WHEEL_CIRCUMFERENCE_AUTO = not pre_status
+            app_logger.info(
+                "Auto Wheel Size changed from %s to %s",
+                self.onoff_status_text(pre_status),
+                self.onoff_status_text(self.config.G_WHEEL_CIRCUMFERENCE_AUTO),
+            )
+            self.config.setting.write_config()
+        self.buttons[self.AUTO_WHEEL_SIZE_BUTTON].change_toggle(
+            self.config.G_WHEEL_CIRCUMFERENCE_AUTO
+        )
 
     def onoff_auto_stop(self, change=True):
         if change:

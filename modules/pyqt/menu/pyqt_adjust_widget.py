@@ -275,7 +275,7 @@ class AdjustWheelCircumferenceWidget(AdjustWidget):
         self.config.setting.write_config()
 
     def preprocess(self):
-        self.display.setText(str(int(self.config.G_WHEEL_CIRCUMFERENCE * 1000)))
+        self.display.setText(str(round(self.config.G_WHEEL_CIRCUMFERENCE * 1000)))
 
 
 class AdjustAutoStopCutoffWidget(AdjustWidget):

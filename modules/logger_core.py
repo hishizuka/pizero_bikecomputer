@@ -5,12 +5,14 @@ import shutil
 import time
 import asyncio
 import traceback
+from concurrent.futures import Future
 from datetime import datetime, timedelta, timezone
 from threading import RLock
 
 import numpy as np
 
 from modules.app_logger import app_logger
+from modules.helper.state import WHEEL_CIRCUMFERENCE_AUTO_STATUS
 from modules.logger import G_MAGNETIC_HEADING_COLUMNS
 from modules.logger.imu_db import ImuDB
 from modules.utils.crdp import rdp
@@ -90,6 +92,7 @@ class LoggerCore:
         self.clear_short_log()
         self.sql_queue = None
         self._sql_worker_task = None
+        self._wheel_circumference_write = None
         self.imu_db = None
         self._reset_sql_batch_state()
         # Emit debug metrics at a fixed cadence to reduce log volume.
@@ -327,6 +330,10 @@ class LoggerCore:
         else:
             self.resume()
             self.resume_status = True
+            estimator = self.sensor.wheel_circumference_estimator
+            estimator.status = self.config.state.get_value(
+                WHEEL_CIRCUMFERENCE_AUTO_STATUS, estimator.status
+            )
         self.sensor.initialize_magnetic_heading_correction(
             resume=first_row is not None, ride_start_time=self.values["start_time"]
         )
@@ -376,6 +383,8 @@ class LoggerCore:
         if self.imu_db is not None:
             self.imu_db.stop()
         await self.sensor.quit()
+        if self._wheel_circumference_write is not None:
+            await self._wheel_circumference_write
         if self.imu_db is not None:
             await asyncio.to_thread(self.imu_db.close)
 
@@ -805,6 +814,39 @@ class LoggerCore:
         self.course.index.reset()
 
         return True
+
+    def apply_wheel_circumference_estimate(self, now, result):
+        estimator = self.sensor.wheel_circumference_estimator
+        self.config.state.values[WHEEL_CIRCUMFERENCE_AUTO_STATUS] = estimator.status
+        result["elapsed_s"] = int(now.timestamp() - self.values["start_time"])
+        result["written"] = False
+        outcome = Future()
+        if self.imu_db is not None:
+            self.imu_db.event("wheel_circumference_auto", details_future=outcome)
+
+        if result["reason"] == "updated":
+            self.config.G_WHEEL_CIRCUMFERENCE = result["new_mm"] / 1000
+            loop = asyncio.get_running_loop()
+            self._wheel_circumference_write = loop.run_in_executor(
+                None, self._save_wheel_circumference, result, outcome
+            )
+        else:
+            self._log_wheel_circumference(result, outcome)
+
+    def _save_wheel_circumference(self, result, outcome):
+        try:
+            self.config.setting.write_config()
+            result["written"] = True
+        except OSError as error:
+            result["reason"] = "write_failed"
+            result["error"] = str(error)
+        finally:
+            self._log_wheel_circumference(result, outcome)
+
+    @staticmethod
+    def _log_wheel_circumference(result, outcome):
+        outcome.set_result(result)
+        app_logger.info("[WHEEL_CIRCUMFERENCE_AUTO] %s", result)
 
     def _archive_imu_db(self, destination):
         if self.imu_db is not None:

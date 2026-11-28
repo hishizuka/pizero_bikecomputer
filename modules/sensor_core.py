@@ -27,7 +27,7 @@ from modules.utils.wind import (
     get_wind_impact,
 )
 from .sensor.gps import get_sensor_gps_class
-from .sensor.ride_inputs import RideSensorInputs
+from .sensor.ride_inputs import RideSensorInputs, timestamp_age
 from .utils.gps_position_quality import (
     DistanceSource,
     GPSPositionQuality,
@@ -36,6 +36,7 @@ from .utils.gps_position_quality import (
 )
 from .utils.heading_fusion import HeadingFusion
 from .utils.heading_diagnostics import HeadingEventLogger
+from .utils.wheel_circumference import WheelCircumferenceEstimator
 from .utils.magnetic_heading_correction import MagneticHeadingCorrection
 from .sensor.sensor_ant import SensorANT
 from .sensor.sensor_ble import SensorBLE
@@ -169,6 +170,7 @@ class SensorCore:
         self._openmeteo_wind_result = (np.nan, np.nan, None)
         self.config = config
         self.gps_position_quality = GPSPositionQuality()
+        self.wheel_circumference_estimator = WheelCircumferenceEstimator()
         self.heading_fusion = HeadingFusion(
             config.G_GPS_SPEED_CUTOFF,
             magnetic_primary=config.G_HEADING_MAGNETIC_PRIMARY,
@@ -654,6 +656,7 @@ class SensorCore:
     def reset_internal(self):
         integrated = self.values["integrated"]
         self.gps_position_quality.reset()
+        self.wheel_circumference_estimator.reset()
         for key in (
             "distance",
             "accumulated_power",
@@ -730,6 +733,48 @@ class SensorCore:
         integrated["gps_position_distance_ratio"] = result.distance_ratio
         integrated["gps_position_distance_error"] = result.distance_error
         integrated["distance_source"] = int(distance_source)
+
+    def _collect_wheel_circumference(self, now, wheel_data):
+        config = self.config
+        estimator = self.wheel_circumference_estimator
+        if estimator.status == "done":
+            return
+        if (
+            not config.G_WHEEL_CIRCUMFERENCE_AUTO
+            or config.G_DUMMY_OUTPUT
+            or config.G_MANUAL_STATUS != "START"
+            or config.G_STOPWATCH_STATUS != "START"
+            or wheel_data is None
+        ):
+            estimator.pause()
+            return
+
+        sensor = config.G_SENSORS["SPD"]
+        route = f"{sensor['PROTOCOL']}:{sensor['ID']}"
+        if sensor["PROTOCOL"] == config.SENSOR_PROTOCOL_ANT:
+            route += f":0x{sensor['TYPE']:02x}"
+            timestamp_key = (
+                "last_event_timestamp_spd" if sensor["TYPE"] == 0x79 else "timestamp"
+            )
+            age = timestamp_age(now, wheel_data, timestamp_key)
+        else:
+            measured_at = wheel_data["measured_at"]
+            age = None if measured_at is None else time.monotonic() - measured_at
+
+        gps = self.values["GPS"]
+        result = estimator.collect(
+            route,
+            wheel_data["speed"],
+            age,
+            gps["speed"],
+            gps["mode"],
+            self.values["integrated"]["gps_position_quality_state"],
+            gps["heading_gps_deg"],
+            gps["speed_acc"],
+            current_mm=round(config.G_WHEEL_CIRCUMFERENCE * 1000),
+        )
+        if result is not None:
+            config.logger.apply_wheel_circumference_estimate(now, result)
 
     @staticmethod
     def _shift_window_and_append(window, value):
@@ -884,6 +929,11 @@ class SensorCore:
             self._update_gps_position_quality(
                 dst_diff[DistanceSource.GPS], wheel_step_m, distance_source
             )
+            self._collect_wheel_circumference(
+                now_time,
+                wheel.data if wheel is not None and wheel.use_measured_speed else None,
+            )
+
             heading_wheel_available = (
                 wheel is not None and 0 <= wheel.packet_age and wheel.packet_recent
             )

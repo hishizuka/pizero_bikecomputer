@@ -48,6 +48,7 @@ class ANT_Device_Speed_Cadence(ant_device.ANT_Device):
     def on_data(self, data):
         self.sc_values = self.structPattern[self.name].unpack(data[0:8])
         t = datetime.now()
+        circumference = self.config.G_WHEEL_CIRCUMFERENCE
 
         if self.pre_values[0] == -1:
             self.pre_values = list(self.sc_values)
@@ -64,13 +65,13 @@ class ANT_Device_Speed_Cadence(ant_device.ANT_Device):
             if -65535 <= diff < 0:
                 diff += 65536
             if diff > 0:
-                self.values["distance"] += self.config.G_WHEEL_CIRCUMFERENCE * diff
+                self.values["distance"] += circumference * diff
                 app_logger.info(
                     f"### resume spd {self.pre_values[3]} {pre_speed_value} {diff} ###"
                 )
                 app_logger.info(
                     f"### resume spd {int(self.values['distance'])} "
-                    f"{int(self.config.G_WHEEL_CIRCUMFERENCE * diff)} [m] ###"
+                    f"{int(circumference * diff)} [m] ###"
                 )
 
             return
@@ -84,7 +85,7 @@ class ANT_Device_Speed_Cadence(ant_device.ANT_Device):
         # speed
         if self.delta[2] > 0 and 0 < self.delta[3] < REVOLUTION_SPIKE_THRESHOLD:
             # unit: m/s
-            spd = self.config.G_WHEEL_CIRCUMFERENCE * revolution_rate(
+            spd = circumference * revolution_rate(
                 self.delta[3],
                 self.delta[2],
                 1024.0,
@@ -100,9 +101,7 @@ class ANT_Device_Speed_Cadence(ant_device.ANT_Device):
                 )
                 if self.config.G_STOPWATCH_STATUS == "START":
                     # unit: m
-                    self.values["distance"] += (
-                        self.config.G_WHEEL_CIRCUMFERENCE * self.delta[3]
-                    )
+                    self.values["distance"] += circumference * self.delta[3]
                 # refresh timestamp called from sensor_core
                 self.values["timestamp"] = t
             else:
@@ -208,7 +207,8 @@ class ANT_Device_Cadence(ant_device.ANT_Device):
         ]
 
         if self.delta[0] > 0 and 0 < self.delta[1] < REVOLUTION_SPIKE_THRESHOLD:
-            val = self.const * revolution_rate(
+            coefficient = self.const
+            val = coefficient * revolution_rate(
                 self.delta[1],
                 self.delta[0],
                 1024.0,
@@ -223,7 +223,7 @@ class ANT_Device_Cadence(ant_device.ANT_Device):
                 self.values["last_event_interval"] = self.delta[0] / (
                     1024 * self.delta[1]
                 )
-                self.accumulateValue()
+                self.accumulateValue(coefficient)
                 # refresh timestamp called from sensor_core
                 self.values["timestamp"] = t
             else:
@@ -248,7 +248,7 @@ class ANT_Device_Cadence(ant_device.ANT_Device):
     def resumeAccumulatedValue(self):
         pass
 
-    def accumulateValue(self):
+    def accumulateValue(self, coefficient):
         pass
 
 
@@ -260,14 +260,16 @@ class ANT_Device_Speed(ANT_Device_Cadence):
         "channel_type": 0x00,  # Channel.Type.BIDIRECTIONAL_RECEIVE,
     }
     elements = ("speed", "distance")
-    const = None
     fit_max = MAX_SPEED_MPS
 
     pickle_key = "ant+_spd_values"
 
+    @property
+    def const(self):
+        return self.config.G_WHEEL_CIRCUMFERENCE
+
     def resetExtra(self):
         self.values["distance"] = 0.0
-        self.const = self.config.G_WHEEL_CIRCUMFERENCE
 
     def resumeAccumulatedValue(self):
         pre_speed_value = self.config.state.get_value(
@@ -283,9 +285,9 @@ class ANT_Device_Speed(ANT_Device_Cadence):
             )
             app_logger.info(f"### resume spd {int(self.values['distance'])} [m] ###")
 
-    def accumulateValue(self):
+    def accumulateValue(self, circumference):
         if self.config.G_STOPWATCH_STATUS == "START":
             # unit: m
-            self.values["distance"] += self.config.G_WHEEL_CIRCUMFERENCE * self.delta[1]
+            self.values["distance"] += circumference * self.delta[1]
         # store raw speed
         self.config.state.set_value(self.pickle_key, self.sc_values[1])

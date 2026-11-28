@@ -385,18 +385,15 @@ class ANT_Device_Power(ant_device.ANT_Device):
             else:
                 self.print_spike("Power(17)", pwr, values["power"], delta, delta_t)
 
-            spd = (
-                self.config.G_WHEEL_CIRCUMFERENCE
-                * delta[2]
-                / (delta[0] / self.torque_time_base)
-            )
+            circumference = self.config.G_WHEEL_CIRCUMFERENCE
+            spd = circumference * delta[2] / (delta[0] / self.torque_time_base)
             # max value in .fit file is 65.536 [m/s]
             if spd <= MAX_SPEED_MPS and (
                 spd - values["speed"] < self.spike_threshold["speed"]
             ):
                 values["speed"] = spd
                 if self.config.G_STOPWATCH_STATUS == "START":
-                    values["distance"] += self.config.G_WHEEL_CIRCUMFERENCE * delta[3]
+                    values["distance"] += circumference * delta[3]
                 # refresh timestamp called from sensor_core
                 values["timestamp"] = t
             else:

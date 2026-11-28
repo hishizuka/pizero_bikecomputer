@@ -179,6 +179,7 @@ class Config:
     # wheel circumference [m] (overwritten from menu)
     # 700x23c: 2.096, 700x25c: 2.105, 700x28c: 2.136
     G_WHEEL_CIRCUMFERENCE = 2.105
+    G_WHEEL_CIRCUMFERENCE_AUTO = True
 
     G_SENSOR_NULLVALUE = np.nan
     SENSOR_PROTOCOL_ANT = "ANT+"

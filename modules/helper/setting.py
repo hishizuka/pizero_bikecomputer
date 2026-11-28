@@ -195,6 +195,10 @@ class Setting:
                     self.config.G_WHEEL_CIRCUMFERENCE = (
                         int(c["WHEEL_CIRCUMFERENCE"]) / 1000
                     )
+                if "WHEEL_CIRCUMFERENCE_AUTO" in c:
+                    self.config.G_WHEEL_CIRCUMFERENCE_AUTO = c.getboolean(
+                        "WHEEL_CIRCUMFERENCE_AUTO"
+                    )
                 if "GROSS_AVE_SPEED" in c:
                     self.config.G_GROSS_AVE_SPEED = int(c["GROSS_AVE_SPEED"])
             elif role == "LGT" and "AUTO_LIGHT" in c:
@@ -420,7 +424,10 @@ class Setting:
 
                 if role == "SPD":
                     c["WHEEL_CIRCUMFERENCE"] = str(
-                        int(self.config.G_WHEEL_CIRCUMFERENCE * 1000)
+                        round(self.config.G_WHEEL_CIRCUMFERENCE * 1000)
+                    )
+                    c["WHEEL_CIRCUMFERENCE_AUTO"] = str(
+                        self.config.G_WHEEL_CIRCUMFERENCE_AUTO
                     )
                     c["GROSS_AVE_SPEED"] = str(int(self.config.G_GROSS_AVE_SPEED))
                     c["AUTOSTOP_STATUS"] = str(self.config.G_AUTOSTOP_STATUS)

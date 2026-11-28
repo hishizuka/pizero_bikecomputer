@@ -4,6 +4,8 @@ import tempfile
 from datetime import datetime, timezone
 from threading import Lock
 
+WHEEL_CIRCUMFERENCE_AUTO_STATUS = "wheel_circumference_auto_status"
+
 # store temporary values. unreadable and uneditable.
 class AppState:
     interval = 20  # [s]
@@ -91,6 +93,7 @@ class AppState:
 
     # reset
     def reset(self):
+        self.values.pop(WHEEL_CIRCUMFERENCE_AUTO_STATUS, None)
         for key in list(self.values):
             if key == "magnetic_heading_correction" or key.startswith(
                 ("G_MANUAL_STATUS", "sealevel_", "ant+_", "wind_")
