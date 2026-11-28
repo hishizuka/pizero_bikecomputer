@@ -888,8 +888,6 @@ static int8_t bhi3_s_device_bootstrap(void)
     bhi3_s_log_info("FIFO report latency: %" PRIu32 " ms.\r\n", ctx.fifo_latency_ms);
     bhi3_s_log_info("[BHI3] Startup: stage=virtual_sensors_enabled\n");
     rslt = bhi3_s_start_stream();
-    bhi3_s_log_info("[BHI3] Uncalibrated magnetometer: id=%u advertised=%u config_result=%d first_poll_sample=%u\n",
-                    mag_id, (unsigned)mag_available, mag_result, (unsigned)(ts_mag_sensor_ns != 0U));
     if (rslt != BHI360_OK)
     {
         bhi3_s_report_api_error(rslt, &bhy);
