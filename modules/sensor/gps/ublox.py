@@ -1357,6 +1357,7 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
             "ublox",
             received_at,
             gps_time_s,
+            heading_fix_id=parsed.iTOW,
             itow_ms=parsed.iTOW,
             fix_type=parsed.fixType,
             lat=parsed.lat,

@@ -18,6 +18,7 @@ from modules.sensor.sensor_imu import motion_event_counts_since
 from modules.utils.crdp import rdp
 from modules.utils.cmd import exec_cmd
 from modules.utils.date import datetime_myparser
+from modules.utils.heading_resync import HeadingResyncShadow
 from modules.utils.timer import Timer
 
 
@@ -306,6 +307,7 @@ class LoggerCore:
         self.sensor = sensor_core.SensorCore(self.config)
         self.sensor.imu_db = self.imu_db
         if self.imu_db is not None:
+            self.sensor.heading_resync = HeadingResyncShadow()
             self.sensor.sensor_ant.on_wheel_event = self._record_wheel_event
             self.sensor.sensor_ble.on_wheel_event = self._record_wheel_event
         self.sensor.sensor_gps.imu_db = self.imu_db

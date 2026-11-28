@@ -277,11 +277,14 @@ class GPSD(AbstractSensorGPS):
 
     def _record_tpv_fix(self, report, received_at, num_sv, p_dop):
         device = report.get("device")
+        fix_time = report.get("time")
+        fix_id = None if self.is_null_value(fix_time) else (device, fix_time)
         time_error = _tpv_number(report.get("ept"))
         self._record_gnss_fix(
             "gpsd",
             received_at,
-            _tpv_utc_seconds(report.get("time")),
+            _tpv_utc_seconds(fix_time),
+            heading_fix_id=fix_id,
             device=None if self.is_null_value(device) else device,
             fix_type=_tpv_number(report.get("mode")),
             lat=_tpv_number(report.get("lat")),

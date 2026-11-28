@@ -1,4 +1,5 @@
 import abc
+from collections import deque
 import asyncio
 import time as time_module
 from datetime import datetime, time
@@ -8,6 +9,7 @@ import numpy as np
 from modules.app_logger import app_logger
 from modules.sensor.sensor import Sensor
 from modules.utils.sensor_samples import SpeedSample
+from modules.utils.heading_resync import HeadingResyncFix
 from modules.utils.geo import calc_azimuth, get_dist_on_earth
 from modules.utils.time import set_time, set_timezone
 
@@ -85,8 +87,11 @@ class AbstractSensorGPS(Sensor, metaclass=abc.ABCMeta):
         return True  # only dummy is not a real GPS
 
     def sensor_init(self):
+        self._heading_resync_fixes = deque()
+        self._heading_fix_sequence = 0
+        self._heading_fix_keys = {}
         self.reset()
-        self._gnss_fix_id = None
+        self._gnss_fix_ids = {}
         self._utc_time_task = None
         self._utc_time_pending = None
         self._utc_time_event = None
@@ -112,6 +117,8 @@ class AbstractSensorGPS(Sensor, metaclass=abc.ABCMeta):
         self.values["heading_speed_observation"] = None
         self.speed_fix_at = None
         self._speed_fix_id = None
+        self._heading_resync_fixes.clear()
+        self._heading_fix_keys.clear()
 
     async def quit(self):
         self.quit_status = True
@@ -189,14 +196,53 @@ class AbstractSensorGPS(Sensor, metaclass=abc.ABCMeta):
             else:
                 return False
 
-    def _record_gnss_fix(self, source, received_at, gps_time_s, *, fix_id=None, **fields):
-        if fix_id is not None and fix_id == self._gnss_fix_id:
-            return
-        self._gnss_fix_id = fix_id
+    def _record_gnss_fix(
+        self, source, received_at, gps_time_s, *, fix_id=None, heading_fix_id=None, **fields
+    ):
+        if fix_id is not None:
+            if fix_id == self._gnss_fix_ids.get(source):
+                return
+            self._gnss_fix_ids[source] = fix_id
         if self.imu_db is not None and self.imu_db.active:
+            self._queue_heading_fix(
+                source,
+                received_at,
+                heading_fix_id if heading_fix_id is not None else fix_id,
+                fix_mode=fields.get("fix_type"),
+                gnss_fix_ok=fields.get("gnss_fix_ok"),
+                speed_mps=fields.get("g_speed"),
+                course_deg=fields.get("head_mot"),
+                head_acc_deg=fields.get("head_acc"),
+            )
             self.imu_db.put_gnss_fix(
                 source=source, monotonic_s=received_at, gps_time_s=gps_time_s, **fields
             )
+
+    def _queue_heading_fix(
+        self, source, received_at, fix_id, *, fix_mode, gnss_fix_ok,
+        speed_mps, course_deg, head_acc_deg,
+    ):
+        # A new status or a partial report can share the receiver's fix time.
+        if fix_id is not None:
+            key = (fix_id, fix_mode, gnss_fix_ok, speed_mps, course_deg, head_acc_deg)
+            if key == self._heading_fix_keys.get(source):
+                return
+            self._heading_fix_keys[source] = key
+        else:
+            self._heading_fix_keys.pop(source, None)
+        self._heading_fix_sequence += 1
+        self._heading_resync_fixes.append(
+            HeadingResyncFix(
+                self._heading_fix_sequence, received_at, fix_mode, gnss_fix_ok,
+                speed_mps, course_deg, head_acc_deg,
+            )
+        )
+
+    def take_heading_resync_fixes(self):
+        if not self._heading_resync_fixes:
+            return ()
+        fixes, self._heading_resync_fixes = self._heading_resync_fixes, deque()
+        return fixes
 
     def _set_fix_accuracy(self, head_acc, speed_acc):
         self.values["head_acc"] = head_acc if head_acc is not None else np.nan

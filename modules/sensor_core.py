@@ -160,6 +160,7 @@ class SensorCore:
     cpu_status_bar_color_high = "#ff4d4d"
 
     imu_db = None
+    heading_resync = None
     status_quit = False
     _PERF_SENSOR_LOG_INTERVAL_SEC = 30.0
 
@@ -472,6 +473,8 @@ class SensorCore:
         self.sensor_i2c.reset()
         self.reset_internal()
         self.reset_magnetic_heading_correction("ride_reset")
+        if self.heading_resync is not None:
+            self.heading_resync.reset()
 
     def initialize_magnetic_heading_correction(self, *, resume, ride_start_time):
         model = self.magnetic_heading_correction
@@ -489,6 +492,8 @@ class SensorCore:
     def reset_magnetic_heading_correction(self, reason, *, calibration=False):
         self.magnetic_heading_correction.reset(reason, calibration=calibration)
         self.heading_fusion.reset()
+        if self.heading_resync is not None:
+            self.heading_resync.reset_heading()
         self.config.state.values.pop(MagneticHeadingCorrection.G_STATE_KEY, None)
         self._magnetic_saved_revision = -1
         integrated = self.values["integrated"]
@@ -609,6 +614,13 @@ class SensorCore:
                 model_ready=model.ready,
                 physical_ready=physical_ready,
             )
+        if (
+            motion is not None and self.heading_resync is not None
+            and active_ride and self.imu_db.active
+        ):
+            self._record_heading_resync(
+                now_s, motion, heading, physical_ready,
+            )
         learning_enabled = False
         integrated["heading_magnetic_raw_deg"] = magnetic_raw
         integrated["heading_magnetic_declination_deg"] = declination
@@ -691,6 +703,30 @@ class SensorCore:
             # Existing AppState writers persist this owned snapshot; no new loop I/O.
             self.config.state.values[model.G_STATE_KEY] = model.snapshot()
             self._magnetic_saved_revision = model.revision
+
+    def _record_heading_resync(self, now_s, motion, heading, physical_ready):
+        if not physical_ready:
+            self.heading_resync.reset_heading()
+        decision, summary = self.heading_resync.update(
+            now_s,
+            self.sensor_gps.take_heading_resync_fixes(),
+            gyro_yaw_deg=motion.gyro_yaw_deg if physical_ready else math.nan,
+            gyro_segment=motion.gyro_segment,
+            heading_deg=heading.heading_deg,
+        )
+        if decision is not None:
+            self.imu_db.event(
+                "heading_resync_shadow",
+                **decision,
+                evaluated_at_s=now_s,
+                fused_heading_deg=heading.heading_deg,
+                heading_source=heading.heading_source,
+                magnetic_state=self.heading_fusion.magnetic_state,
+                magnetic_rejected=self.heading_fusion.magnetic_rejected,
+                gyro_segment=motion.gyro_segment,
+            )
+        if summary is not None:
+            self.imu_db.event("heading_resync_shadow_summary", **summary)
 
     def reset_internal(self):
         integrated = self.values["integrated"]
