@@ -58,16 +58,12 @@ static uint8_t bits_per_word = 8;
 static uint32_t spi_speed = 1000000; // 1MHz
 //static uint32_t spi_speed = 10000000; // 10MHz
 
-#ifndef BHI3_GPIOD_DEVICE
-#define BHI3_GPIOD_DEVICE "/dev/gpiochip4"
-#endif
-#define BHI3_INT_PIN 22
-
 static int fd = -1;
 static int spi_fd = -1;
 
 static struct gpiod_line_request *gpiod_request = NULL;
 static struct gpiod_edge_event_buffer *gpiod_event_buffer = NULL;
+static unsigned int gpiod_offset;
 
 static int bhi3_spi_transfer(uint8_t reg_addr, const uint8_t *tx_data, uint8_t *rx_data, uint32_t length, bool is_read);
 
@@ -123,13 +119,14 @@ static void bhi3_common_log_errno(const char *message)
 bool get_interrupt_status(void)
 {
     return gpiod_request &&
-           gpiod_line_request_get_value(gpiod_request, BHI3_INT_PIN) == GPIOD_LINE_VALUE_ACTIVE;
+           gpiod_line_request_get_value(gpiod_request, gpiod_offset) == GPIOD_LINE_VALUE_ACTIVE;
 }
 
 bool bhi3_wait_for_interrupt(uint32_t timeout_ms)
 {
     if (!gpiod_request)
     {
+        bhi360_delay_us(timeout_ms * 1000U, NULL);
         return false;
     }
 
@@ -153,9 +150,14 @@ static void bhi3_interrupt_deinit(void)
     gpiod_event_buffer = NULL;
 }
 
-static void bhi3_interrupt_init(void)
+static void bhi3_interrupt_init(const char *gpiochip_path, unsigned int offset)
 {
-    struct gpiod_chip *chip = gpiod_chip_open(BHI3_GPIOD_DEVICE);
+    if (!gpiochip_path[0])
+    {
+        bhi3_common_log_error("[BHI3] Interrupt GPIO could not be resolved.\n");
+        return;
+    }
+    struct gpiod_chip *chip = gpiod_chip_open(gpiochip_path);
     if (!chip)
     {
         bhi3_common_log_errno("gpiod_chip_open");
@@ -165,7 +167,6 @@ static void bhi3_interrupt_init(void)
     struct gpiod_line_settings *settings = gpiod_line_settings_new();
     struct gpiod_line_config *line_cfg = gpiod_line_config_new();
     struct gpiod_request_config *request_cfg = gpiod_request_config_new();
-    const unsigned int offset = BHI3_INT_PIN;
     if (!settings || !line_cfg || !request_cfg)
     {
         bhi3_common_log_error("[BHI3] Failed to allocate gpiod configuration.\n");
@@ -188,6 +189,7 @@ static void bhi3_interrupt_init(void)
         bhi3_common_log_errno("gpiod_chip_request_lines");
         goto cleanup_gpiod_init;
     }
+    gpiod_offset = offset;
 
     gpiod_event_buffer = gpiod_edge_event_buffer_new(1);
     if (!gpiod_event_buffer)
@@ -324,7 +326,8 @@ char *get_api_error(int8_t error_code)
     return ret;
 }
 
-void setup_interfaces(bool reset_power, enum bhi360_intf intf)
+void setup_interfaces(bool reset_power, enum bhi360_intf intf,
+                      const char *gpiochip_path, unsigned int irq_offset)
 {
 #ifdef BHI3_USE_I2C
     my_i2c_open(I2C_DEVICE, BHI360_I2C_ADDR);
@@ -332,7 +335,7 @@ void setup_interfaces(bool reset_power, enum bhi360_intf intf)
     my_spi_open(SPI_DEVICE);
 #endif
 
-    bhi3_interrupt_init();
+    bhi3_interrupt_init(gpiochip_path, irq_offset);
 }
 
 #ifndef BHI3_USE_I2C

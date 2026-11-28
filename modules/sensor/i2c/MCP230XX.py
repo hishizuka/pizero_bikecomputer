@@ -1,19 +1,16 @@
-import time
 import asyncio
+import sys
+import time
 from datetime import timedelta
+from pathlib import Path
 
+if __package__:
+    from . import i2c
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+    import i2c
 
-try:
-    import gpiod
-    from gpiod.line import Direction, Edge
-    try:
-        # run from top directory (pizero_bikecomputer)
-        from . import i2c
-    except:
-        # directly run this program
-        import i2c
-except:
-    pass
+from modules.helper.gpio import detect_gpio
 
 
 IODIR   = 0x00
@@ -27,7 +24,6 @@ INTCAP  = 0x08
 
 
 class ButtonIOExpander(i2c.i2c):
-    _GPIOCHIP_PATH = "/dev/gpiochip4"
     _GPIO_CONSUMER = "pizero_bikecomputer"
 
     # address
@@ -142,22 +138,27 @@ class ButtonIOExpander(i2c.i2c):
                 "gpiod (libgpiod v2 Python bindings) is required for MCP230xx interrupt mode."
             ) from e
 
-        pins = [self.int_pin]
+        line = detect_gpio().resolve(self.int_pin)
+        if line is None:
+            raise RuntimeError(
+                f"MCP230xx interrupt GPIO {self.int_pin!r} could not be resolved"
+            )
+        chip, offset = line
         settings = gpiod.LineSettings(
             direction=Direction.INPUT,
             edge_detection=Edge.FALLING,
         )
-        config = {pin: settings for pin in pins}
+        config = {offset: settings}
 
         try:
             self._line_request = gpiod.request_lines(
-                self._GPIOCHIP_PATH,
+                chip,
                 consumer=self._GPIO_CONSUMER,
                 config=config,
             )
         except OSError as e:
             raise RuntimeError(
-                f"Failed to request MCP230xx interrupt GPIO via gpiod. chip={self._GPIOCHIP_PATH}, pins={pins}."
+                f"Failed to request MCP230xx interrupt GPIO via gpiod: {chip}:{offset}."
             ) from e
 
     async def _run_noint(self):

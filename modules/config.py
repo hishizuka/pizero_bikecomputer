@@ -13,6 +13,7 @@ import oyaml as yaml
 
 from modules.app_logger import app_logger
 from modules.board_config import BoardType, get_board_preset
+from modules.helper.gpio import detect_gpio
 from modules.sensor.bridge import Bridge, create_bridge
 from modules.map_config import add_map_config
 from modules.helper.setting import Setting
@@ -275,7 +276,6 @@ class Config:
         "POWER_SAVE": False,
         "TX_READY": {
             "STATUS": True,
-            "GPIOCHIP": "/dev/gpiochip4",
             "GPIO": 22,
             "INTERFACE": 0,
             "PIN": 1,
@@ -748,6 +748,10 @@ class Config:
     @property
     def board_preset(self):
         return get_board_preset(self.G_BOARD_TYPE)
+
+    @property
+    def gpio(self):
+        return detect_gpio()
 
     def apply_board_preset(self):
         preset = self.board_preset

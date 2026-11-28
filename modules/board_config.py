@@ -2,8 +2,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Mapping
 
-# GPIO chip for direct GPIO buttons (the Raspberry Pi kernel provides this alias).
-GPIOCHIP_PATH = "/dev/gpiochip4"
+from modules.helper.gpio import GPIOPin
 
 
 class BoardType(StrEnum):
@@ -45,7 +44,7 @@ class I2CSensorChoice:
 @dataclass(frozen=True)
 class GPIOButtonPreset:
     template: ButtonTemplate
-    pins: Mapping[str, int]
+    pins: Mapping[str, GPIOPin]
     overrides: Mapping[str, Mapping[str, tuple[str, str]]] | None = None
     pull_up: bool = True
 
@@ -78,8 +77,7 @@ class BoardPreset:
     bridge: BridgeType | None = None
     control_profile: str | None = None
     control_uart_rtscts: bool = False
-    nrf_reset_gpio: int | None = None
-    nrf_reset_gpiochip: str = "/dev/gpiochip4"
+    nrf_reset_gpio: GPIOPin | None = None
     keyboard_device: str | None = None
 
 

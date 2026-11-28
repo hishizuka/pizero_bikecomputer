@@ -1,7 +1,9 @@
 #include "mip_display_spidev.hpp"
 
 
-MipDisplay::MipDisplay(int spi_clock, const char* gpiochip_path) {
+MipDisplay::MipDisplay(int spi_clock, const char* gpiochip_path,
+                       unsigned int disp_offset, unsigned int vcomsel_offset)
+    : disp_offset(disp_offset), vcomsel_offset(vcomsel_offset) {
   try {
     init_spi(spi_clock);
     usleep(6);
@@ -104,7 +106,7 @@ void MipDisplay::init_gpio(const char* gpiochip_path) {
   gpiod_line_settings_set_direction(settings, GPIOD_LINE_DIRECTION_OUTPUT);
   gpiod_line_settings_set_output_value(settings, GPIOD_LINE_VALUE_INACTIVE);
 
-  const unsigned int offsets[] = {GPIO_DISP, GPIO_VCOMSEL};
+  const unsigned int offsets[] = {disp_offset, vcomsel_offset};
   if(gpiod_line_config_add_line_settings(line_cfg, offsets, 2, settings) != 0) {
     gpiod_line_settings_free(settings);
     gpiod_line_config_free(line_cfg);
@@ -147,7 +149,8 @@ void MipDisplay::spi_write_bytes(const char* data, std::size_t length) {
   }
 }
 
-void MipDisplay::gpio_write_value(unsigned int offset, bool value) {
+void MipDisplay::gpio_write_value(unsigned int pin, bool value) {
+  const unsigned int offset = pin == GPIO_DISP ? disp_offset : vcomsel_offset;
   if(gpio_request == nullptr) {
     throw std::runtime_error("GPIO lines are not initialized");
   }

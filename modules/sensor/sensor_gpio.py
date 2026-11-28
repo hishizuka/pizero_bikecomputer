@@ -1,9 +1,9 @@
-import time
 import asyncio
+import time
+from contextlib import ExitStack
 from datetime import timedelta
 
 from modules.app_logger import app_logger
-from modules.board_config import GPIOCHIP_PATH
 from modules.button_config import ButtonPress
 from .sensor import Sensor
 
@@ -22,7 +22,6 @@ if _SENSOR_GPIOD:
 
 
 class SensorGPIO(Sensor):
-    _GPIOCHIP_PATH = GPIOCHIP_PATH
     _GPIO_CONSUMER = "pizero_bikecomputer"
 
     # Debounce time in milliseconds (matches original RPi.GPIO bouncetime=500)
@@ -32,15 +31,11 @@ class SensorGPIO(Sensor):
     mode = "MAIN"
 
     quit_status = False
-    _line_request = None
-    _event_task = None
-    _loop = None
     _button_profile = None
-    _pin_to_button = {}
 
     @property
     def has_buttons(self):
-        return self._line_request is not None
+        return bool(self._line_requests)
 
     # Button profiles that require internal pull-up resistors.
     _PULLUP_BUTTON_PROFILES = [
@@ -61,6 +56,8 @@ class SensorGPIO(Sensor):
         self.quit_status = False
         self._button_profile = None
         self._pin_to_button = {}
+        self._line_requests = {}
+        self._event_tasks = []
 
         if not _SENSOR_GPIOD:
             return
@@ -73,19 +70,6 @@ class SensorGPIO(Sensor):
         if self._button_profile is None:
             return
 
-        button_keys = list(self._pin_to_button.keys())
-        if not button_keys:
-            return
-
-        # Initialize button state tracking
-        for key in button_keys:
-            self.button_state[key] = {
-                "pressed": False,
-                "press_time": None,
-                "long_press_fired": False,
-                "last_action_time": 0,  # For software debouncing
-            }
-
         use_pullup = self._button_profile in self._PULLUP_BUTTON_PROFILES
         if self._button_profile == "Custom_GPIO":
             board_preset = getattr(self.config, "board_preset", None)
@@ -94,10 +78,26 @@ class SensorGPIO(Sensor):
                 use_pullup = gpio_preset.pull_up
 
         try:
-            self._init_gpiod(button_keys, use_pullup)
+            groups = self.config.gpio.group(self._pin_to_button)
+            self._init_gpiod(groups, use_pullup)
         except Exception as e:
             app_logger.error(f"Failed to initialize GPIO: {e}")
-            self._line_request = None
+            return
+
+        self._pin_to_button = {
+            (chip, offset): button
+            for chip, pins in groups.items()
+            for offset, button in pins.items()
+        }
+        self.button_state = {
+            pin: {
+                "pressed": False,
+                "press_time": None,
+                "long_press_fired": False,
+                "last_action_time": 0,
+            }
+            for pin in self._pin_to_button
+        }
 
     def _set_custom_gpio_buttons(self):
         profile = "Custom_GPIO"
@@ -112,7 +112,7 @@ class SensorGPIO(Sensor):
                 )
                 continue
             try:
-                gpio_pin = int(pin)
+                gpio_pin = pin if isinstance(pin, tuple) else int(pin)
             except (TypeError, ValueError):
                 app_logger.warning(
                     f"Custom GPIO button '{button_name}' has invalid pin: {pin!r}"
@@ -149,7 +149,7 @@ class SensorGPIO(Sensor):
         if self._pin_to_button:
             self._button_profile = profile
 
-    def _init_gpiod(self, pins, use_pullup):
+    def _init_gpiod(self, groups, use_pullup):
         bias = Bias.PULL_UP if use_pullup else Bias.AS_IS
 
         # Hardware debounce via gpiod
@@ -168,43 +168,43 @@ class SensorGPIO(Sensor):
                 bias=bias,
             )
 
-        config = {pin: settings for pin in pins}
-
-        try:
-            self._line_request = gpiod.request_lines(
-                self._GPIOCHIP_PATH,
-                consumer=self._GPIO_CONSUMER,
-                config=config,
-            )
-        except OSError as e:
-            detail = e.strerror or str(e)
-            raise RuntimeError(
-                "Failed to request GPIO lines via gpiod. "
-                f"chip={self._GPIOCHIP_PATH}, pins={pins}, "
-                f"errno={e.errno}, reason={detail}."
-            ) from e
+        with ExitStack() as stack:
+            requests = {}
+            for chip, pins in groups.items():
+                try:
+                    request = gpiod.request_lines(
+                        chip,
+                        consumer=self._GPIO_CONSUMER,
+                        config=dict.fromkeys(pins, settings),
+                    )
+                except OSError as e:
+                    raise RuntimeError(
+                        f"Failed to request GPIO lines {tuple(pins)} on {chip}: {e}"
+                    ) from e
+                stack.callback(request.release)
+                requests[chip] = request
+            self._line_requests = requests
+            stack.pop_all()
 
     def update(self):
-        if self._line_request is None:
+        if not self._line_requests:
             return
 
         # Requires a running event loop
         try:
-            self._loop = asyncio.get_running_loop()
+            loop = asyncio.get_running_loop()
         except RuntimeError as e:
             app_logger.error(f"SensorGPIO requires a running asyncio event loop: {e}")
             return
 
-        self._event_task = asyncio.create_task(self._event_loop())
+        self._event_tasks = [
+            loop.create_task(self._event_loop(chip, request))
+            for chip, request in self._line_requests.items()
+        ]
 
-    async def _event_loop(self):
+    async def _event_loop(self, chip, line_request):
         """Main event loop for GPIO edge detection."""
         while not self.quit_status:
-            line_request = self._line_request
-            if line_request is None:
-                await asyncio.sleep(0.1)
-                continue
-
             # Wait for edge events in a separate thread to avoid blocking
             try:
                 has_event = await asyncio.to_thread(
@@ -225,14 +225,10 @@ class SensorGPIO(Sensor):
                 continue
 
             # Read and process events
-            line_request = self._line_request
-            if line_request is None:
-                continue
-
             try:
                 events = line_request.read_edge_events()
                 for event in events:
-                    await self._handle_edge_event(event)
+                    await self._handle_edge_event((chip, event.line_offset))
             except Exception as e:
                 if self.quit_status:
                     break
@@ -261,9 +257,8 @@ class SensorGPIO(Sensor):
             return
         self.config.button_config.press_button(self._button_profile, button, index)
 
-    async def _handle_edge_event(self, event):
+    async def _handle_edge_event(self, pin):
         """Handle a single edge event (FALLING only - button press)."""
-        pin = event.line_offset
         if pin not in self.button_state:
             return
 
@@ -287,14 +282,12 @@ class SensorGPIO(Sensor):
         state = self.button_state[pin]
         long_press_threshold = self.config.button_config.button_long_press
         poll_interval = 0.01  # 10ms polling
+        chip, offset = pin
 
         while not self.quit_status and state["pressed"]:
             # Read current pin value
-            line_request = self._line_request
-            if line_request is None:
-                break
             try:
-                value = line_request.get_value(pin)
+                value = self._line_requests[chip].get_value(offset)
                 # Value.ACTIVE (1) = released (pulled high), Value.INACTIVE (0) = pressed
                 is_released = (
                     value.value == 1 if hasattr(value, "value") else bool(value)
@@ -345,25 +338,19 @@ class SensorGPIO(Sensor):
     async def quit(self):
         self.quit_status = True
 
-        if self._event_task is not None:
+        if self._event_tasks:
             try:
-                await asyncio.wait_for(self._event_task, timeout=1.0)
+                await asyncio.wait_for(
+                    asyncio.gather(*self._event_tasks, return_exceptions=True),
+                    timeout=1.0,
+                )
             except asyncio.TimeoutError:
-                self._event_task.cancel()
-                try:
-                    await self._event_task
-                except asyncio.CancelledError:
-                    pass
-                except Exception:
-                    pass
-            except Exception:
                 pass
-            self._event_task = None
+            self._event_tasks.clear()
 
-        line_request = self._line_request
-        self._line_request = None
-        if line_request is not None:
+        for line_request in self._line_requests.values():
             try:
                 line_request.release()
             except Exception:
                 pass
+        self._line_requests.clear()

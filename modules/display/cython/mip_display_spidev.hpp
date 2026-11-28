@@ -29,6 +29,8 @@ class MipDisplay final : public MipDisplayBase {
 
     struct gpiod_chip* gpio_chip = nullptr;
     struct gpiod_line_request* gpio_request = nullptr;
+    const unsigned int disp_offset;
+    const unsigned int vcomsel_offset;
 
     int detect_spi_max_buf_size();
     void init_spi(int spi_clock);
@@ -43,7 +45,8 @@ class MipDisplay final : public MipDisplayBase {
     void close_backend() override;
 
   public:
-    MipDisplay(int spi_clock, const char* gpiochip_path);
+    MipDisplay(int spi_clock, const char* gpiochip_path,
+               unsigned int disp_offset, unsigned int vcomsel_offset);
     ~MipDisplay() override;
 };
 

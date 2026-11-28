@@ -5,7 +5,8 @@ cimport numpy as cnp
 
 cdef extern from "mip_display_spidev.hpp":
   cdef cppclass MipDisplay:
-    MipDisplay(int spi_clock, const char* gpiochip_path) except +
+    MipDisplay(int spi_clock, const char* gpiochip_path,
+               unsigned int disp_offset, unsigned int vcomsel_offset) except +
     void update(unsigned char* image) except +
     void set_screen_size(int w, int h, int c) except +
     void inversion(float sec) except +
@@ -15,8 +16,9 @@ cdef extern from "mip_display_spidev.hpp":
 cdef class MipDisplay_CPP:
   cdef MipDisplay* m
 
-  def __cinit__(self, int spi_clock, bytes gpiochip_path):
-    self.m = new MipDisplay(spi_clock, gpiochip_path)
+  def __cinit__(self, int spi_clock, bytes gpiochip_path,
+                unsigned int disp_offset, unsigned int vcomsel_offset):
+    self.m = new MipDisplay(spi_clock, gpiochip_path, disp_offset, vcomsel_offset)
 
   def __dealloc__(self):
     del self.m

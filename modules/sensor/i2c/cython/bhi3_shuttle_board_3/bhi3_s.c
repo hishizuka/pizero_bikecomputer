@@ -10,9 +10,11 @@
 #include BHI3_FIRMWARE
 #endif
 
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -110,6 +112,8 @@ typedef struct bhi3_s_context
     bool data_valid;
     int8_t last_error;
     uint32_t fifo_latency_ms;
+    char gpiochip_path[PATH_MAX];
+    unsigned int irq_offset;
     struct bhi3_s_data latest_data;
     uint64_t physical_sensors;
     bool physical_sensors_valid;
@@ -174,13 +178,18 @@ static void bhi3_s_log_error(const char *fmt, ...)
     va_end(args);
 }
 
-int8_t bhi3_s_init(uint32_t fifo_latency_ms)
+int8_t bhi3_s_init(uint32_t fifo_latency_ms, const char *gpiochip_path, unsigned int irq_offset)
 {
     int rc;
 
     if (fifo_latency_ms == 0U || fifo_latency_ms > BHI3_MAX_FIFO_LATENCY_MS)
     {
         bhi3_s_log_error("[BHI3] FIFO report latency must be between 1 and %u ms.\n", BHI3_MAX_FIFO_LATENCY_MS);
+        return -1;
+    }
+    if (gpiochip_path && strlen(gpiochip_path) >= sizeof(ctx.gpiochip_path))
+    {
+        bhi3_s_log_error("[BHI3] GPIO chip path is too long.\n");
         return -1;
     }
 
@@ -208,6 +217,10 @@ int8_t bhi3_s_init(uint32_t fifo_latency_ms)
     ctx.data_valid = false;
     ctx.last_error = BHI360_OK;
     ctx.fifo_latency_ms = fifo_latency_ms;
+    /* The worker reopens the chip during recovery after the caller returns. */
+    snprintf(ctx.gpiochip_path, sizeof(ctx.gpiochip_path), "%s",
+             gpiochip_path ? gpiochip_path : "");
+    ctx.irq_offset = irq_offset;
     memset(&ctx.latest_data, 0, sizeof(ctx.latest_data));
     ctx.latest_data.pressure_raw = NAN;
     ctx.latest_data.pressure = NAN;
@@ -579,7 +592,7 @@ static int8_t bhi3_s_device_bootstrap(void)
     intf = BHI360_SPI_INTERFACE;
 #endif
 
-    setup_interfaces(true, intf);
+    setup_interfaces(true, intf, ctx.gpiochip_path, ctx.irq_offset);
 
 #ifdef BHI3_USE_I2C
     rslt = bhi360_init(BHI360_I2C_INTERFACE, bhi360_i2c_read, bhi360_i2c_write, bhi360_delay_us, BHI360_RD_WR_LEN, NULL, &bhy);
@@ -1498,10 +1511,15 @@ static void parse_meta_event(const struct bhi360_fifo_parse_data_info *callback_
 }
 
 #ifndef NOUSE_MAIN
-int main(void)
+int main(int argc, char **argv)
 {
-    bhi3_s_init(BHI3_DEFAULT_FIFO_LATENCY_MS);
-    return 0;
+    if (argc != 3)
+    {
+        fprintf(stderr, "Usage: %s GPIOCHIP GPIO_OFFSET\n", argv[0]);
+        return 1;
+    }
+    return bhi3_s_init(BHI3_DEFAULT_FIFO_LATENCY_MS, argv[1],
+                      (unsigned int)strtoul(argv[2], NULL, 10)) != 0;
 }
 #endif
 

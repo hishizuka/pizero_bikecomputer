@@ -656,9 +656,14 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
             return
 
         try:
+            pin = tx_ready_config["GPIO"]
+            if isinstance(pin, str):
+                pin = int(pin)
+            line = self.config.gpio.resolve(pin)
+            if line is None:
+                raise RuntimeError(f"GPIO line {pin!r} could not be resolved")
             self._tx_ready_line = TxReadyLine(
-                tx_ready_config["GPIOCHIP"],
-                int(tx_ready_config["GPIO"]),
+                *line,
                 active_high=self._tx_ready_active_high(),
             )
             self._write_config_sequence(

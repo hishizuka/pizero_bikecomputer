@@ -5,8 +5,10 @@ import select
 import signal
 import socket
 import time
+from contextlib import ExitStack
 from dataclasses import replace
 
+from modules.helper.gpio import detect_gpio
 from modules.launcher import boot
 from modules.launcher.inputs import GpioButtons, Touch, resolve_buttons
 from modules.launcher.intent import LAUNCHER, POWEROFF, STOP, consume_exit_intent
@@ -277,17 +279,23 @@ def run(args):
         logger.error("board %r has no GPIO buttons for the launcher", settings.board)
         return 1
 
-    buttons = GpioButtons(button_set.actions, button_set.pull_up)
-    touch = None
-    try:
-        touch = Touch.open(output.size)
-        return run_loop(launcher, buttons, touch)
-    finally:
-        buttons.close()
-        if touch is not None:
-            touch.close()
+    with ExitStack() as stack:
         if launcher.worker is not None:
-            launcher.worker.close()
+            stack.callback(launcher.worker.close)
+        buttons = []
+        try:
+            for chip, actions in detect_gpio().group(button_set.actions).items():
+                inputs = GpioButtons(chip, actions, button_set.pull_up)
+                stack.callback(inputs.close)
+                buttons.append(inputs)
+        except (OSError, RuntimeError) as error:
+            logger.error("Launcher GPIO unavailable: %s", error)
+            launcher.show_message("GPIO buttons unavailable", [str(error)])
+            return 1
+        touch = Touch.open(output.size)
+        if touch is not None:
+            stack.callback(touch.close)
+        return run_loop(launcher, buttons, touch)
 
 
 def run_loop(launcher, buttons, touch):
@@ -298,7 +306,7 @@ def run_loop(launcher, buttons, touch):
         terminated = True
 
     previous_handler = signal.signal(signal.SIGTERM, terminate)
-    sources = {buttons.fd: (buttons.read, launcher.on_button)}
+    sources = {inputs.fd: (inputs.read, launcher.on_button) for inputs in buttons}
     if touch is not None:
         sources[touch.fd] = (touch.read, lambda event: launcher.on_touch(*event))
     try:

@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 
 BHI3_I2C_ADDR = 0x28
+BHI3_INT_GPIO = 22
 _CHIP_ID_REG = 0x2B
 _TARGETS = {0x7A: "bhi360", 0x7C: "bhi385"}
 HELPER_SOURCE = Path(__file__).resolve().with_name("bhi3_s_helper.pyx")
@@ -25,6 +26,7 @@ def remove_stale_helper_extensions():
     sources = (
         HELPER_SOURCE, HELPER_SOURCE.with_suffix(".pyxbld"),
         HELPER_SOURCE.with_name("bhi3_s.c"), HELPER_SOURCE.with_name("bhi3_s.h"),
+        HELPER_SOURCE.with_name("common.c"), HELPER_SOURCE.with_name("common.h"),
         HELPER_SOURCE.parent.parent / "gyro_window.h",
     )
     remove_helper_extensions(older_than_ns=max(source.stat().st_mtime_ns for source in sources))

@@ -63,7 +63,7 @@ typedef struct bhi3_s_data
 
 #include "common.h"
 
-int8_t bhi3_s_init(uint32_t fifo_latency_ms);
+int8_t bhi3_s_init(uint32_t fifo_latency_ms, const char *gpiochip_path, unsigned int irq_offset);
 bool bhi3_s_take_game_rotation(struct bhi3_s_game_rotation *sample);
 uint16_t bhi3_s_take_diagnostics(struct bhi3_s_diagnostic *records);
 uint16_t bhi3_s_take_recovery_events(struct bhi3_s_recovery_event *events);
@@ -82,8 +82,10 @@ void bhi3_s_read_debug_counts(struct bhi3_s_debug_counts *counts) { *counts = (s
 bool bhi3_s_take_game_rotation(struct bhi3_s_game_rotation *sample) { (void)sample; return false; }
 uint16_t bhi3_s_take_diagnostics(struct bhi3_s_diagnostic *records) { (void)records; return 0; }
 int8_t bhi3_s_read_physical_sensors(uint64_t *mask) { (void)mask; return -1; }
-int8_t bhi3_s_init(uint32_t fifo_latency_ms) {
+int8_t bhi3_s_init(uint32_t fifo_latency_ms, const char *gpiochip_path, unsigned int irq_offset) {
     (void)fifo_latency_ms;
+    (void)gpiochip_path;
+    (void)irq_offset;
     //printf("no sensor bhi3_s\n");
     return -1;
 }

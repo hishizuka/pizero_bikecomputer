@@ -7,9 +7,10 @@ import time
 from dataclasses import dataclass
 from datetime import timedelta
 
-from modules.board_config import GPIOCHIP_PATH, BoardPreset
+from modules.board_config import BoardPreset
 from modules.button_config import ButtonPress, build_gpio_button_profile
 from modules.display.display_core import TOUCHSCREEN_INPUT_DEVICE
+from modules.helper.gpio import GPIOPin
 
 # App MENU page actions and their meaning in the launcher.
 MENU_ACTIONS = {
@@ -33,7 +34,7 @@ EVIOCGABS_BASE = 0x80184540
 
 @dataclass(frozen=True)
 class ButtonSet:
-    actions: dict[int, str]  # GPIO pin -> launcher action
+    actions: dict[GPIOPin, str]  # GPIO pin -> launcher action
     pull_up: bool
     help_text: str
 
@@ -63,7 +64,7 @@ def resolve_buttons(board: BoardPreset | None):
 
 
 class GpioButtons:
-    def __init__(self, actions, pull_up):
+    def __init__(self, chip_path, actions, pull_up):
         import gpiod
         from gpiod.line import Bias, Direction, Edge
 
@@ -75,7 +76,7 @@ class GpioButtons:
             debounce_period=timedelta(milliseconds=10),
         )
         self.request = gpiod.request_lines(
-            GPIOCHIP_PATH,
+            chip_path,
             consumer=GPIO_CONSUMER,
             config={tuple(actions): settings},
         )

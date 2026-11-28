@@ -118,6 +118,11 @@ $ cd pizero_bikecomputer
 The RDP implementation from `hishizuka/crdp` is vendored in this repository,
 so no separate `crdp` installation is required.
 
+The app and boot launcher discover the Raspberry Pi header GPIO controller
+by its kernel label. Use `gpiodetect` to list the available controllers and
+`gpioinfo` to inspect their lines. The Sony CXD56xx I²C driver has its own
+[GPIO setup](#sony-cxd56xx-gnss-over-i2c).
+
 ### Bluetooth and Cloud
 
 Gadgetbridge, Strava, Garmin and ThingsBoard
@@ -299,34 +304,45 @@ This backend uses [rpi-cxd56xx-gnss](https://github.com/hishizuka/rpi-cxd56xx-gn
 and its `CXD56xx` Python class. The current driver targets CXD5610;
 CXD5605 compatibility is unverified. Python 3.13+ and libgpiod 2.0+ are required.
 
-With the application's virtual environment from [Common](#common) activated,
-install the build dependencies:
+Use the application's virtual environment from [Common](#common). Install the
+build dependencies and ensure your user can access the I2C and GPIO devices.
 
 ```sh
-sudo apt install git build-essential python3-dev python3-smbus2 libgpiod-dev gpiod
+sudo apt install git build-essential python3-dev python3-smbus2 python3-libgpiod libgpiod-dev gpiod
+sudo usermod -aG i2c,gpio "$USER"
 ```
+
+If you just added the group memberships, log out and back in before continuing.
 
 Connect the GNSS module's I2C and interrupt signals according to its voltage
-requirements. Check the package's GPIO settings before building: defaults are
-`/dev/i2c-1`, address `0x24`, `/dev/gpiochip4`, and line offset `17`.
-GPIO chip numbering varies by board and OS; check it with `gpiodetect` / `gpioinfo`.
-If the GPIO chip is `/dev/gpiochip0`, set it before installing:
+requirements. The default connections on Raspberry Pi are `/dev/i2c-1` at
+address `0x24` and BCM GPIO 17 for the interrupt. From the repository root, use
+the application's GPIO detector to select the chip for the package build.
 
 ```sh
-export CXD56XX_GPIO_CHIP=/dev/gpiochip0
+CXD56XX_GPIO_CHIP=$(
+    python - <<'PY'
+from modules.helper.gpio import detect_gpio
+
+line = detect_gpio().resolve(17)
+if line is None:
+    raise SystemExit("Could not find BCM GPIO 17. Check gpiodetect and gpioinfo.")
+print(line[0])
+PY
+) && export CXD56XX_GPIO_CHIP
 ```
 
-This build setting is also inherited by `./install.sh`. It is compiled into
-the driver; changing it after installation requires rebuilding the package.
+The installer inherits `CXD56XX_GPIO_CHIP` when run from the same shell.
+The package compiles this path into the driver. If the path changes after
+installation, run the pip command below again with `--force-reinstall`.
 For other wiring settings, follow the package's
 [README](https://github.com/hishizuka/rpi-cxd56xx-gnss#readme).
 
-Install from PyPI using the selected GPIO chip (or the default if
-the environment variable is unset):
+To install the package manually from PyPI, use the resolved path.
 
 ```sh
-pip install --no-cache-dir rpi-cxd56xx-gnss
-sudo usermod -aG i2c,gpio "$USER"
+CXD56XX_GPIO_CHIP="${CXD56XX_GPIO_CHIP:?Resolve the GPIO chip first}" \
+    python -m pip install --no-cache-dir rpi-cxd56xx-gnss
 ```
 
 `./install.sh` installs the same PyPI package when Sony CXD56xx is selected.
@@ -352,7 +368,7 @@ dtparam=i2c_arm=on
 dtparam=i2c_arm_baudrate=400000
 ```
 
-Reboot to apply the I2C settings and group membership changes:
+Reboot to apply the I2C settings.
 
 ```sh
 sudo reboot

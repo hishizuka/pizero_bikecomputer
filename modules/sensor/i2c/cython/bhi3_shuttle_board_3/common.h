@@ -77,7 +77,8 @@ char *get_sensor_si_unit(uint8_t sensor_id);
 char *get_sensor_parse_format(uint8_t sensor_id);
 char *get_sensor_axis_names(uint8_t sensor_id);
 
-void setup_interfaces(bool reset_power, enum bhi360_intf intf);
+void setup_interfaces(bool reset_power, enum bhi360_intf intf,
+                      const char *gpiochip_path, unsigned int irq_offset);
 void close_interfaces(enum bhi360_intf intf);
 int8_t bhi360_spi_read(uint8_t reg_addr, uint8_t *reg_data, uint32_t length, void *intf_ptr);
 int8_t bhi360_spi_write(uint8_t reg_addr, const uint8_t *reg_data, uint32_t length, void *intf_ptr);

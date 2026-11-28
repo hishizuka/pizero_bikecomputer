@@ -75,7 +75,7 @@ def _detect_bosch_sensor(helper_name, addresses, python_driver=None):
         return _detect_python_sensor(python_driver)
 
 
-def detect_bhi3(fifo_latency_ms):
+def detect_bhi3(config):
     if not i2c_addr_present(bhi3_build.BHI3_I2C_ADDR):
         return None
     target = bhi3_build.prepare_target(app_logger)
@@ -83,7 +83,8 @@ def detect_bhi3(fifo_latency_ms):
     helper = _load_cython_helper(
         ".cython.bhi3_shuttle_board_3.bhi3_s_helper", bhi3_build.HELPER_SOURCE
     )
-    sensor = helper.BHI3_S(1, fifo_latency_ms)
+    interrupt = config.gpio.resolve(bhi3_build.BHI3_INT_GPIO)
+    sensor = helper.BHI3_S(1, config.G_BHI3_FIFO_LATENCY_MS, interrupt)
     if not sensor.status:
         sensor.close()
         return None
@@ -326,7 +327,7 @@ def detect_sensors(config, available):
         "MCP23008": ("BUTTON", lambda: detect_mcp23008(config.button_config)),
         "PIJUICE": ("BATTERY", detect_pijuice),
         "PISUGAR3": ("BATTERY", partial(_detect_python_sensor, "PiSugar3")),
-        "BHI3_S": ("MOTION", lambda: detect_bhi3(config.G_BHI3_FIFO_LATENCY_MS)),
+        "BHI3_S": ("MOTION", partial(detect_bhi3, config)),
         "LSM6DS3TRC": ("MOTION", detect_lsm6ds3trc),
     }
     devices = {}

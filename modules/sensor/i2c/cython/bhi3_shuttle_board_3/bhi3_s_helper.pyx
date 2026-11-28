@@ -66,7 +66,8 @@ cdef extern from "bhi3_s.h":
     float temperature
     uint64_t temperature_unix_ns
     float humidity
-  int8_t bhi3_s_init(uint32_t fifo_latency_ms)
+  int8_t bhi3_s_init(uint32_t fifo_latency_ms, const char* gpiochip_path,
+                    unsigned int irq_offset)
   void bhi3_s_read_data(bhi3_s_data *data)
   int8_t bhi3_s_read_gyro_interval(gyro_interval *sample) noexcept nogil
   bint bhi3_s_take_game_rotation(bhi3_s_game_rotation* sample) noexcept nogil
@@ -86,8 +87,16 @@ cdef class BHI3_S:
   cdef bint _reported_physical_sensors
   cdef double _last_debug_counts_at
 
-  def __cinit__(self, int bus, uint32_t fifo_latency_ms=BHI3_DEFAULT_FIFO_LATENCY_MS):
-    self.status = bhi3_s_init(fifo_latency_ms) == 0
+  def __cinit__(self, int bus, uint32_t fifo_latency_ms=BHI3_DEFAULT_FIFO_LATENCY_MS,
+                interrupt_gpio=None):
+    cdef bytes path
+    cdef const char* gpiochip_path = NULL
+    cdef unsigned int irq_offset = 0
+    if interrupt_gpio is not None:
+      path = interrupt_gpio[0].encode()
+      gpiochip_path = path
+      irq_offset = interrupt_gpio[1]
+    self.status = bhi3_s_init(fifo_latency_ms, gpiochip_path, irq_offset) == 0
 
   def __dealloc__(self):
     self.close()

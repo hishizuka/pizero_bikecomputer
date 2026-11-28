@@ -58,30 +58,26 @@ if _SENSOR_DISPLAY:
 
 
 class MipDisplaySpidev(MipDisplayBase):
-    _GPIOCHIP_LABELS = {"pinctrl-bcm2835", "pinctrl-bcm2711", "pinctrl-rp1"}
     _SPI_BUS = 0
     _SPI_DEVICE = 0
     _SPI_MODE = 0b00
     _GPIO_CONSUMER = "pizero_bikecomputer"
 
     def __init__(self, config, size=None, color=None):
-        self._gpiochip_path = self._find_gpiochip()
+        groups = config.gpio.group({self.DISP: self.DISP, self.VCOMSEL: self.VCOMSEL})
+        if len(groups) != 1:
+            raise RuntimeError("MIP display GPIO lines must be on the same chip")
+        ((self._gpiochip_path, pins),) = groups.items()
+        self._gpio_pins = {pin: offset for offset, pin in pins.items()}
         super().__init__(config, size, color)
-
-    def _find_gpiochip(self):
-        for path in sorted(Path("/dev").glob("gpiochip*")):
-            try:
-                with gpiod.Chip(str(path)) as chip:
-                    if chip.get_info().label in self._GPIOCHIP_LABELS:
-                        return str(path)
-            except OSError:
-                continue
-        raise RuntimeError("Raspberry Pi header GPIO chip not found")
 
     def init_cython(self):
         if MODE == "Cython_full" and not self.config.G_DISPLAY.startswith("MIP_Sharp_mono"):
             self.mip_display_cpp = MipDisplay_CPP(
-                self.config.G_DISPLAY_PARAM["SPI_CLOCK"], self._gpiochip_path.encode()
+                self.config.G_DISPLAY_PARAM["SPI_CLOCK"],
+                self._gpiochip_path.encode(),
+                self._gpio_pins[self.DISP],
+                self._gpio_pins[self.VCOMSEL],
             )
             self.mip_display_cpp.set_screen_size(self.size[0], self.size[1], self.color)
             self.update = self.mip_display_cpp.update
@@ -102,7 +98,7 @@ class MipDisplaySpidev(MipDisplayBase):
         self.spi.max_speed_hz = self.config.G_DISPLAY_PARAM["SPI_CLOCK"]
 
     def init_gpio(self):
-        pins = (self.DISP, self.VCOMSEL)
+        pins = tuple(self._gpio_pins.values())
 
         # libgpiod v2 Python API only.
         try:
@@ -125,7 +121,9 @@ class MipDisplaySpidev(MipDisplayBase):
         self.spi.writebytes2(data)
 
     def gpio_write(self, pin, value):
-        self._line_request.set_value(pin, Value.ACTIVE if value else Value.INACTIVE)
+        self._line_request.set_value(
+            self._gpio_pins[pin], Value.ACTIVE if value else Value.INACTIVE
+        )
 
     def spi_close(self):
         self.spi.close()
