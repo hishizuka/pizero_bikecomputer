@@ -671,15 +671,8 @@ $ pip install adafruit-circuitpython-bmp280
 
 BHI360 Shuttle Board 3.0 and BHI385 Shuttle Board 3.0 are handled by the same BHI3 Cython helper. The helper reads the chip ID register before loading firmware and selects the BHI360 or BHI385 build target automatically.
 
-The application derives `bhi3_s_heading_corr` from the effective magnetometer
-axis settings using `get_bhi3_s_heading_corr()` in `modules/board_config.py`.
-With XY swapping disabled, enabled axis conversion with
-coefficients `[1.0, -1.0, -1.0]` subtracts 90 degrees from orientation heading.
-Disabled axis conversion ignores the coefficients and leaves the correction at
-0 degrees. Other mounting states currently leave the correction at 0 degrees.
-Set the magnetometer axes in the board's `IMUAxisPreset` in
-`modules/board_config.py`, or in `[SENSOR_IMU]` when the board is `auto`.
-The standalone `build.py` output does not apply this correction.
+The application computes tilt and magnetic heading from BHI3 observations using
+the board's `IMUAxisPreset` or the axes in `[SENSOR_IMU]`.
 
 *1 It is also possible to use the official BOSCH C library with cython. Create a shared library with the following command and name and place it under LD_LIBRARY_PATH (e.g. /usr/local/lib).
 Also, place the header files in LD_INCLUDE_PATH (/usr/local/include, etc.).
@@ -752,13 +745,12 @@ Then restart to rebuild the Cython helper.
 BHI360 v2.3.1 uses the `BMM350_BMP58X_BME688_bsxsam_ndof` firmware and BMP
 pressure sensor ID 150. The helper logs the BSX version and magnetic distortion
 state changes; it does not configure a product-specific SIC matrix.
-BHI360 and BHI385 explicitly enable magnetic distortion events in both FIFOs. Both
-magnetometer and orientation outputs are enabled at 50 Hz, including when
-running `bhi3_shuttle_board_3/build.py`; that script prints values once per
-second, including the magnetometer XYZ vector to three decimal places.
-Both targets were built on a Raspberry Pi Zero 2 W running Raspberry Pi OS
-Trixie (Debian 13). I2C acquisition and calibration save/restore were also
-verified with BHI360 and BHI385 Shuttle Boards 3.0.
+BHI360 and BHI385 use uncalibrated accelerometer (ID 3) and gyro
+(ID 12) at 50 Hz. The helper requests uncalibrated magnetic field (ID 21)
+when the firmware advertises it. The application reports temperature from
+virtual sensor 128 when available and uses the pressure and humidity readings
+from the hub. `G_BHI3_FIFO_LATENCY_MS` defaults to 500 ms. The driver detects
+interrupted FIFO intervals and attempts recovery before publishing data again.
 
 *2 You must enable i2c slowdown. Follow [the adafruit guide](https://learn.adafruit.com/circuitpython-on-raspberrypi-linux/i2c-clock-stretching).
 
@@ -1895,7 +1887,7 @@ committed configuration files.
 ### state.pickle
 
 It stores temporary variables such as values for quick recovery in the event of a power failure and sensor calibration results.
-BHI3 calibration profiles are stored separately under `log/bhi3/` as `bhi360_calib_*.bin` or `bhi385_calib_*.bin`.
+BHI3 magnetic calibration uses the `BHI3_S_RAW` sensor label.
 
 Most of them are deleted on reset.
 

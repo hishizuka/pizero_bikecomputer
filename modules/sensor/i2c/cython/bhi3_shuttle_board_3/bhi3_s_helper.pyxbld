@@ -28,11 +28,13 @@ def make_ext(modname, pyxfilename):
 
     return Extension(
         name=modname,
-        sources=[pyxfilename, str(base / "common.c"), str(base / "bhi3_s.c")],
+        sources=[pyxfilename] + [
+            str(base / name) for name in ("common.c", "bhi3_s.c")
+        ],
         include_dirs=[str(base)],
         library_dirs=library_dirs,
         libraries=[library, "gpiod", "pthread", "m"],
         define_macros=macros,
         depends=[str(header) for header in base.glob("*.h")]
-        + [__file__],
+        + [str(base.parent / "gyro_window.h"), __file__],
     )

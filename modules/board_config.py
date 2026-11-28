@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Mapping, Sequence
+from typing import Mapping
 
 # GPIO chip for direct GPIO buttons (the Raspberry Pi kernel provides this alias).
 GPIOCHIP_PATH = "/dev/gpiochip4"
@@ -109,11 +109,6 @@ BOARD_PRESETS: dict[BoardType, BoardPreset] = {
         gpio_buttons=GPIOButtonPreset(
             template=ButtonTemplate.FIVE_BUTTON,
             pins={"A": 4, "B": 27, "C": 5, "D": 6, "E": 26},
-            overrides={
-                "MAIN": {
-                    "C": ("bhi3_raw_log", ""),
-                },
-            },
         ),
         imu_axis=IMUAxisPreset(
             axis_swap_xy_status=True,
@@ -166,17 +161,3 @@ BOARD_PRESETS: dict[BoardType, BoardPreset] = {
 
 def get_board_preset(board_type: BoardType | str) -> BoardPreset:
     return BOARD_PRESETS[BoardType(board_type)]
-
-
-def get_bhi3_s_heading_corr(
-    mag_axis_swap_xy_status: bool,
-    mag_axis_conversion_status: bool,
-    mag_axis_conversion_coef: Sequence[float],
-) -> int:
-    if (
-        not mag_axis_swap_xy_status
-        and mag_axis_conversion_status
-        and tuple(mag_axis_conversion_coef) == (1.0, -1.0, -1.0)
-    ):
-        return 90
-    return 0

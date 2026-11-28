@@ -433,6 +433,7 @@ class SensorCore:
             self._bridge_recovery_task.cancel()
             await asyncio.gather(self._bridge_recovery_task, return_exceptions=True)
         self.sensor_i2c.quit()
+        await self.sensor_i2c.close_bhi3()
         self.sensor_ant.quit()
         await self.sensor_ble.close()
         await self.sensor_gps.quit()

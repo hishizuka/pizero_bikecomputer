@@ -49,6 +49,7 @@ class Config:
     G_I2C_INTERVAL = 1.0  # [s] pressure, environment and legacy IMU
     G_IMU_INTERVAL = 0.25  # [s] interval-capable IMU processing
     G_SENSOR_REPORT_INTERVAL_MS = 250  # [ms] UART sensor report period
+    G_BHI3_FIFO_LATENCY_MS = 500  # [ms] sensor-hub FIFO latency
     G_GPS_INTERVAL = 1.0  # [s] for GPS
     G_DRAW_INTERVAL = 1000  # [ms] for GUI (QtCore.QTimer)
     G_LOGGING_INTERVAL = 1.0  # [s] for logger_core (log interval)

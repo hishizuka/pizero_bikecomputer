@@ -89,7 +89,6 @@ class SensorIMU:
             "QUATERNION": False,
         }
         self.sensor_label = {"MAG": ""}
-        self.bhi3_s_target = ""
         self.is_mag_declination_modified = False
         self._mag_declination_task = None
         self._mag_declination_fetch_started = False
@@ -141,7 +140,6 @@ class SensorIMU:
             and self.values_mod["mag_max"] is not None
         ):
             self.calc_mag_scales()
-        self._bhi3_raw_data_record_status = "INIT"
 
     def _reset_motion_windows(self, interval):
         self.mov_window_size = round(2.0 / interval) + 1
@@ -165,10 +163,8 @@ class SensorIMU:
     async def update_motion(self):
         self._set_motion_dt(self.motion_interval)
         if self.do_mag_calibration:
-            self.read_bhi3_s()
             self.read_mag()
             return
-        self.read_bhi3_s()
         self.read_acc()
         self.read_gyro()
         self.read_mag()
@@ -433,32 +429,6 @@ class SensorIMU:
         self._store_mag_declination_cache(declination, lat, lon, gps_time)
         app_logger.info("mag declination fetch succeeded: %.3f deg", declination)
 
-    def update_bhi3_raw_log_state(self):
-        if not self.available_sensors["MOTION"].get("BHI3_S"):
-            return
-
-        imu = self.sensor.get("i2c_imu")
-        if imu is None:
-            return
-
-        msg = None
-        if self._bhi3_raw_data_record_status != "START":
-            if not imu.raw_log_enabled:
-                imu.start_and_stop()
-                if imu.raw_log_enabled:
-                    self._bhi3_raw_data_record_status = "START"
-                    msg = "[BHI3] raw log started"
-        elif self._bhi3_raw_data_record_status == "START":
-            if imu.raw_log_enabled:
-                imu.start_and_stop()
-                self._bhi3_raw_data_record_status = "STOP"
-                msg = "[BHI3] raw log stopped"
-
-        if msg is not None:
-            if self.config.gui is not None:
-                self.config.gui.show_popup(msg, 5)
-            app_logger.debug(msg)
-
     def update_mag_calibration_state(self, show_popup=True):
         if not self.motion_sensor["MAG"]:
             msg = "[MAG] calibration unavailable"
@@ -508,29 +478,6 @@ class SensorIMU:
             self.config.gui.show_popup(msg, 5)
         app_logger.info(msg)
 
-    def read_bhi3_s(self):
-        if not self.available_sensors["MOTION"].get("BHI3_S"):
-            return
-
-        imu = self.sensor["i2c_imu"]
-        if not imu.ready:
-            return
-
-        declination = self.config.G_IMU_MAG_DECLINATION
-        self.values["heading_magnetic_declination_deg"] = declination
-        self.values["heading_magnetic_raw_deg"] = (
-            int(imu.heading) - self.bhi3_s_heading_corr + declination
-        ) % 360
-        self.values["heading_magnetic_deg"] = self.values["heading_magnetic_raw_deg"]
-        self.values["heading_magnetic_timestamp"] = datetime.now()
-
-        # BHI3 Shuttle mounting can be corrected by the common heading offset.
-        # Map BHI roll -> bike pitch (look down is plus),
-        # and BHI pitch -> bike roll with the same sign trend.
-        self.values["pitch"] = math.radians(((float(imu.roll) + 360) % 360 - 180))
-        self.values["roll"] = math.radians(((float(imu.pitch) + 180) % 360 - 180))
-        self.values["grade_pitch"] = 100 * math.tan(self.values["pitch"])
-
     def change_axis(self, a, is_mag=False):
         # acc
         # X: to North (up rotation is plus)
@@ -567,9 +514,7 @@ class SensorIMU:
             return
         try:
             # get raw acc (normalized by gravitational acceleration, g = 9.80665)
-            if self.available_sensors["MOTION"].get("BHI3_S"):
-                self.values["acc_raw"] = np.array(self.sensor["i2c_imu"].acc)
-            elif self.available_sensors["MOTION"].get("LSM303_ORIG"):
+            if self.available_sensors["MOTION"].get("LSM303_ORIG"):
                 self.sensor["i2c_imu"].read_acc()
                 self.values["acc_raw"] = np.array(self.sensor["i2c_imu"].values["acc"])
             elif self.available_sensors["MOTION"].get(
@@ -608,9 +553,7 @@ class SensorIMU:
         if not self.motion_sensor["GYRO"]:
             return
         try:
-            if self.available_sensors["MOTION"].get("BHI3_S"):  # rad/sec
-                self.values["gyro_raw"] = np.array(self.sensor["i2c_imu"].gyro)
-            elif self.available_sensors["MOTION"].get("BMI270"):  # rad/sec
+            if self.available_sensors["MOTION"].get("BMI270"):  # rad/sec
                 self.values["gyro_raw"] = np.array(self.sensor["i2c_imu"].gyro)
             elif (
                 self.available_sensors["MOTION"].get("LSM6DS")  # rad/sec
@@ -636,12 +579,6 @@ class SensorIMU:
             self.values["gyro_raw"] = np.radians(self.values["gyro_raw"])
 
         if return_raw:
-            return
-
-        # BHI3_S gyro is already preprocessed in the C layer.
-        # Skip python-side calibration / LP / fusion path.
-        if self.available_sensors["MOTION"].get("BHI3_S"):
-            self.values["gyro_mod"] = self.values["gyro_raw"].copy()
             return
 
         # calibration

@@ -38,12 +38,15 @@
 #define bhi360_fifo_parse_data_info              bhi385_fifo_parse_data_info
 #define bhi360_fifo_parse_callback_t             bhi385_fifo_parse_callback_t
 #define bhi360_virtual_sensor_conf_param_conf    bhi385_virtual_sensor_conf_param_conf
+#define bhi360_system_param_fifo_control         bhi385_system_param_fifo_control
+#define bhi360_event_data_quaternion            bhi385_event_data_quaternion
 #define bhi360_event_data_xyz                    bhi385_event_data_xyz
 #define bhi360_event_data_orientation            bhi385_event_data_orientation
 #define bhi360_bsx_algo_param_state_exg          bhi385_bsx_algo_param_state_exg
 #define bhi360_bsx_algo_param_version           bhi385_bsx_algo_param_version
 #define bhi360_phy_sensor_ctrl_param_baro_type_2 bhi385_phy_sensor_ctrl_param_baro_type_2
 #define bhi360_system_param_multi_meta_event_ctrl_t bhi385_system_param_multi_meta_event_ctrl_t
+#define bhi360_system_param_timestamp             bhi385_system_param_timestamp
 #define bhi360_float                             bhi385_float
 
 /* ------------------------------------------------------------------ */
@@ -51,8 +54,10 @@
 /* ------------------------------------------------------------------ */
 #define bhi360_init                              bhi385_init
 #define bhi360_soft_reset                        bhi385_soft_reset
+#define bhi360_system_param_get_physical_sensor_present bhi385_system_param_get_physical_sensor_present
 #define bhi360_get_chip_id                       bhi385_get_chip_id
 #define bhi360_get_boot_status                   bhi385_get_boot_status
+#define bhi360_system_param_get_fifo_control      bhi385_system_param_get_fifo_control
 #define bhi360_get_kernel_version                bhi385_get_kernel_version
 #define bhi360_get_error_value                   bhi385_get_error_value
 #define bhi360_set_host_intf_ctrl                bhi385_set_host_intf_ctrl
@@ -62,6 +67,7 @@
 #define bhi360_deregister_fifo_parse_callback    bhi385_deregister_fifo_parse_callback
 #define bhi360_get_and_process_fifo              bhi385_get_and_process_fifo
 #define bhi360_update_virtual_sensor_list        bhi385_update_virtual_sensor_list
+#define bhi360_is_sensor_available              bhi385_is_sensor_available
 #define bhi360_virtual_sensor_conf_param_set_cfg bhi385_virtual_sensor_conf_param_set_cfg
 #define bhi360_virtual_sensor_conf_param_get_cfg bhi385_virtual_sensor_conf_param_get_cfg
 #define bhi360_set_virt_sensor_range             bhi385_set_virt_sensor_range
@@ -72,9 +78,9 @@
 #define bhi360_set_regs                          bhi385_set_regs
 #define bhi360_get_parameter                     bhi385_get_parameter
 #define bhi360_set_parameter                     bhi385_set_parameter
-#define bhi360_flush_fifo                        bhi385_flush_fifo
 #define bhi360_system_param_get_meta_event_control bhi385_system_param_get_meta_event_control
 #define bhi360_system_param_set_meta_event_control bhi385_system_param_set_meta_event_control
+#define bhi360_system_param_get_timestamps       bhi385_system_param_get_timestamps
 #define bhi360_phy_sensor_ctrl_param_baro_set_press_type_2_cfg bhi385_phy_sensor_ctrl_param_baro_set_press_type_2_cfg
 
 /* Firmware blob symbol exposed by Bosch firmware header */
@@ -86,6 +92,7 @@
 #define bhi360_bsx_algo_param_get_bsx_version    bhi385_bsx_algo_param_get_bsx_version
 
 /* Event data parsers */
+#define bhi360_event_data_parse_quaternion       bhi385_event_data_parse_quaternion
 #define bhi360_event_data_parse_xyz              bhi385_event_data_parse_xyz
 #define bhi360_event_data_parse_orientation      bhi385_event_data_parse_orientation
 
@@ -133,6 +140,7 @@
 #define BHI360_ICTL_OPEN_DRAIN                   BHI385_ICTL_OPEN_DRAIN
 
 /* Host interface control */
+#define BHI360_REG_HOST_INTERFACE_CTRL           BHI385_REG_HOST_INTERFACE_CTRL
 #define BHI360_HIF_CTRL_ASYNC_STATUS_CHANNEL     BHI385_HIF_CTRL_ASYNC_STATUS_CHANNEL
 
 /* Chip identification */
@@ -253,7 +261,6 @@
 #define BHI360_SENSOR_ID_SIG_LP_WU               BHI385_SENSOR_ID_SIG_LP_WU
 #define BHI360_SENSOR_ID_STC_LP_WU               BHI385_SENSOR_ID_STC_LP_WU
 #define BHI360_SENSOR_ID_STD_LP_WU               BHI385_SENSOR_ID_STD_LP_WU
-#define BHI360_SENSOR_ID_ANY_MOTION_LP_WU        BHI385_SENSOR_ID_ANY_MOTION_LP_WU
 #define BHI360_SENSOR_ID_WRIST_TILT_GESTURE      BHI385_SENSOR_ID_WRIST_TILT_GESTURE
 #define BHI360_SENSOR_ID_DEVICE_ORI              BHI385_SENSOR_ID_DEVICE_ORI
 #define BHI360_SENSOR_ID_DEVICE_ORI_WU           BHI385_SENSOR_ID_DEVICE_ORI_WU
@@ -261,7 +268,6 @@
 #define BHI360_SENSOR_ID_MOTION_DET              BHI385_SENSOR_ID_MOTION_DET
 #define BHI360_SENSOR_ID_MULTI_TAP               BHI385_SENSOR_ID_MULTI_TAP
 #define BHI360_SENSOR_ID_AR_WEAR_WU              BHI385_SENSOR_ID_AR_WEAR_WU
-#define BHI360_SENSOR_ID_NO_MOTION_LP_WU         BHI385_SENSOR_ID_NO_MOTION_LP_WU
 #define BHI360_SENSOR_ID_WRIST_GEST_DETECT_LP_WU BHI385_SENSOR_ID_WRIST_GEST_DETECT_LP_WU
 #define BHI360_SENSOR_ID_WRIST_WEAR_LP_WU        BHI385_SENSOR_ID_WRIST_WEAR_LP_WU
 #define BHI360_SENSOR_ID_STC_WU                  BHI385_SENSOR_ID_STC_WU
@@ -282,6 +288,10 @@
 #define BHI360_SENSOR_ID_BMP_TEMPERATURE_WU      BHI385_SENSOR_BMP_TEMPERATURE_WU
 #define BHI360_SENSOR_ID_PRESSURE                BHI385_SENSOR_ID_PRESSURE
 #define BHI360_SENSOR_ID_PRESSURE_WU             BHI385_SENSOR_ID_PRESSURE_WU
+
+/* Virtual sensor metadata used by common.c. */
+#define BHI360_SENSOR_ID_ANY_MOTION_LP_WU        BHI385_SENSOR_ID_ANY_MOTION_LP_WU
+#define BHI360_SENSOR_ID_NO_MOTION_LP_WU         BHI385_SENSOR_ID_NO_MOTION_LP_WU
 
 /* Additional API errors */
 #define BHI360_E_INSUFFICIENT_MAX_SIMUL_SENSORS  BHI385_E_INSUFFICIENT_MAX_SIMUL_SENSORS

@@ -146,7 +146,6 @@ class GUI_PyQt(GUI_Qt_Base):
     signal_menu_back_button = Signal()
     signal_get_screenshot = Signal()
     signal_multiscan = Signal()
-    signal_bhi3_raw_log = Signal()
     signal_calib_mag = Signal()
     signal_calib_pitch_roll = Signal()
     signal_pitch_roll_calibration_completed = Signal()
@@ -278,7 +277,6 @@ class GUI_PyQt(GUI_Qt_Base):
             # other
             self.signal_get_screenshot.connect(self.screenshot)
             self.signal_multiscan.connect(self.multiscan_internal)
-            self.signal_bhi3_raw_log.connect(self.signal_bhi3_raw_log_internal)
             self.signal_calib_mag.connect(self.signal_calib_mag_internal)
             self.signal_calib_pitch_roll.connect(self.signal_calib_pitch_roll_internal)
             self.signal_pitch_roll_calibration_completed.connect(
@@ -878,12 +876,6 @@ class GUI_PyQt(GUI_Qt_Base):
             self.scroll(1)
         else:
             self.on_change_main_page(self.multiscan_back_index)
-
-    def bhi3_raw_log(self):
-        self.signal_bhi3_raw_log.emit()
-
-    def signal_bhi3_raw_log_internal(self):
-        self.sensor.sensor_i2c.update_bhi3_raw_log_state()
 
     def calib_mag(self):
         self.signal_calib_mag.emit()

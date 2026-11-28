@@ -3,62 +3,34 @@
 #ifdef USE_BHI3_S
 
 #ifdef USE_BHI385
-#include "bhi385/Bosch_Shuttle3_BHI385_BMM350_BMP58X_BME688_bsxsam_ndof.fw.h"
+#define BHI3_FIRMWARE "bhi385/Bosch_Shuttle3_BHI385_BMM350_BMP58X_BME688_bsxsam_ndof.fw.h"
+#include BHI3_FIRMWARE
 #else
-#include "bhi360/Bosch_Shuttle3_BHI360_BMM350_BMP58X_BME688_bsxsam_ndof.fw.h"
+#define BHI3_FIRMWARE "bhi360/Bosch_Shuttle3_BHI360_BMM350_BMP58X_BME688_bsxsam_ndof.fw.h"
+#include BHI3_FIRMWARE
 #endif
 
-#include <errno.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
-#include <strings.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <time.h>
-#include <unistd.h>
 
 #define WORK_BUFFER_SIZE 2048
-#define SCALING_FACTOR_INVALID_LIMIT -1.0f
-#define INTERRUPT_WAIT_TIMEOUT_MS 100U
+#define BHI3_MAX_FIFO_LATENCY_MS 500U
+#define BHI3_FIFO_DRAIN_LIMIT 8U
+#define BHI3_STARTUP_FIFO_DELAY_US 500000U
+#define BHI3_TIMESTAMP_TICK_NS UINT64_C(15625)
 #define BHI360_META_EVENT_INTERNAL_STATUS 20U
-#define BHI3_SENSOR_PRIMARY_RATE_HZ 50.0f
-#define BHI3_SENSOR_FALLBACK_RATE_HZ 50.0f
+#define BHI3_MOTION_RATE_HZ 50.0f
+#define BHI3_ACCEL_ALIGNMENT_NS UINT64_C(40000000) /* Two periods at 50 Hz. */
 #define BHI3_PRESSURE_PRIMARY_RATE_HZ 45.0f
 #define BHI3_PRESSURE_FALLBACK_RATE_HZ 40.0f
-#define BHI3_WINDOW_NS UINT64_C(1000000000)
-#define HEADING_EMA_ALPHA_50HZ 0.0487705755f /* tau=0.4s at 50Hz */
-#define TILT_EMA_ALPHA_50HZ 0.0487705755f /* tau=0.4s at 50Hz */
+#define BHI3_PRESSURE_MAX_GAP_NS UINT64_C(60000000) /* Between one and two periods at 25 Hz. */
+#define BHI3_GAME_ROTATION_RATE_HZ 5.0f
 #define BHI3_MAG_RANGE_UT 2000.0f
-#define BHI3_RAW_PATH_MAX 512
 #define NS_PER_SEC UINT64_C(1000000000)
 #define DEG_TO_RAD 0.01745329251994329577f
-#define RAD_TO_DEG 57.2957795130823208768f
-/* Motion detection tuned for BHI 25-50Hz stream */
-#define BHI3_MOTION_LACC_ON_G 0.080f
-#define BHI3_MOTION_LACC_OFF_G 0.045f
-#define BHI3_MOTION_GYRO_ON_RAD_S 0.400f
-#define BHI3_MOTION_GYRO_OFF_RAD_S 0.200f
-#define BHI3_MOTION_ON_COUNT 2U
-#define BHI3_MOTION_OFF_COUNT 6U
-#define BHI3_MOTION_SMOOTH_WINDOW_SAMPLES 50U
-#define BHI3_CALIB_DIR "log/bhi3"
-#ifdef USE_BHI385
-#define BHI3_CALIB_ACC_FILE BHI3_CALIB_DIR "/bhi385_calib_acc.bin"
-#define BHI3_CALIB_GYRO_FILE BHI3_CALIB_DIR "/bhi385_calib_gyro.bin"
-#define BHI3_CALIB_MAG_FILE BHI3_CALIB_DIR "/bhi385_calib_mag.bin"
-#else
-#define BHI3_CALIB_ACC_FILE BHI3_CALIB_DIR "/bhi360_calib_acc.bin"
-#define BHI3_CALIB_GYRO_FILE BHI3_CALIB_DIR "/bhi360_calib_gyro.bin"
-#define BHI3_CALIB_MAG_FILE BHI3_CALIB_DIR "/bhi360_calib_mag.bin"
-#endif
-#define BHI3_CALIB_COMPLETED 3U
-#define BHI3_CALIB_DIRTY 1U
-#define BHI3_BSX_BLOCK_NUMBER_MASK 0x7FU
-#define BHI3_CALIB_SLOT_ACC 0U
-#define BHI3_CALIB_SLOT_GYRO 1U
-#define BHI3_CALIB_SLOT_MAG 2U
-
 #define BHI3_SENSOR_ID_PRESSURE BHI360_SENSOR_ID_PRESSURE
 #ifdef USE_BHI385
 #define BHI3_TARGET_IS_BHI385 1
@@ -70,28 +42,11 @@
 #define BHI3_POLL_FIFO_WITHOUT_INTERRUPT 0
 #endif
 
-#ifndef BHI360_BSX_CALIBRATE_STATE_BASE
-#define BHI360_BSX_CALIBRATE_STATE_BASE UINT16_C(0x200)
-#endif
-#ifndef BHI360_BSX_STATE_BLOCK_LEN
-#define BHI360_BSX_STATE_BLOCK_LEN UINT8_C(64)
-#endif
-#ifndef BHI360_BSX_STATE_TRANSFER_COMPLETE
-#define BHI360_BSX_STATE_TRANSFER_COMPLETE UINT8_C(0x80)
-#endif
-#ifndef BHI360_BSX_STATE_MAX_BLOCKS
-#define BHI360_BSX_STATE_MAX_BLOCKS UINT8_C(20)
-#endif
-
-#define BHI3_BSX_MAX_PAYLOAD_BYTES \
-    ((uint32_t)BHI360_BSX_STATE_BLOCK_LEN * (uint32_t)BHI360_BSX_STATE_MAX_BLOCKS)
-
-static void parse_euler_data(const struct bhi360_fifo_parse_data_info *callback_info, void *callback_ref);
 static void parse_acc_data(const struct bhi360_fifo_parse_data_info *callback_info, void *callback_ref);
-static void parse_gravity_data(const struct bhi360_fifo_parse_data_info *callback_info, void *callback_ref);
-static void parse_linear_acc_data(const struct bhi360_fifo_parse_data_info *callback_info, void *callback_ref);
 static void parse_gyro_data(const struct bhi360_fifo_parse_data_info *callback_info, void *callback_ref);
 static void parse_mag_data(const struct bhi360_fifo_parse_data_info *callback_info, void *callback_ref);
+static void parse_gyro_bias(const struct bhi360_fifo_parse_data_info *callback_info, void *callback_ref);
+static void parse_game_rotation(const struct bhi360_fifo_parse_data_info *callback_info, void *callback_ref);
 static void parse_temperature(const struct bhi360_fifo_parse_data_info *callback_info, void *callback_ref);
 static void parse_pressure(const struct bhi360_fifo_parse_data_info *callback_info, void *callback_ref);
 static void parse_humidity(const struct bhi360_fifo_parse_data_info *callback_info, void *callback_ref);
@@ -109,120 +64,40 @@ static void bhi3_s_mark_error(int8_t rslt);
 static bool bhi3_s_should_continue(void);
 static void bhi3_s_reset_local_data(void);
 static void bhi3_s_publish_latest_data(void);
+static void bhi3_s_invalidate_gyro_interval(void);
+static void bhi3_s_request_recovery(uint8_t reason, int8_t error);
+static bool bhi3_s_recover(void);
 static void *bhi3_s_worker(void *arg);
-static float wrap_deg_360(float angle_deg);
-static float wrap_deg_180(float angle_deg);
-static void heading_filter_reset(void);
-static float heading_filter_update(float raw_heading_deg);
-static void tilt_filter_reset(void);
-static float tilt_filter_update(float raw_angle_deg,
-                                bool *initialized,
-                                float *ema_sin,
-                                float *ema_cos,
-                                float *last_angle_deg);
-static void motion_detector_reset(void);
-static void motion_detector_update(void);
 static uint64_t bhi3_s_time_ns(clockid_t clock_id);
 static uint64_t bhi3_s_sensor_timestamp(const struct bhi360_fifo_parse_data_info *callback_info);
-static uint64_t bhi3_s_sample_time_ns(const struct bhi360_fifo_parse_data_info *callback_info);
-static int8_t bhi3_s_raw_log_open(const char *requested_path);
-static void bhi3_s_raw_log_write_row(void);
-static void bhi3_s_raw_log_close(void);
-static int8_t bhi3_s_calib_prepare_directory(void);
-static int8_t bhi3_s_calib_read_file(const char *path, uint8_t *buffer, uint32_t max_len, uint32_t *actual_len);
-static int8_t bhi3_s_calib_write_file(const char *path, const uint8_t *buffer, uint32_t actual_len);
-static const char *bhi3_s_calib_profile_path(uint8_t phys_sensor_id);
-static const char *bhi3_s_calib_profile_label(uint8_t phys_sensor_id);
-static uint16_t bhi3_s_calib_param_id(uint8_t phys_sensor_id);
-static int8_t bhi3_s_set_bsx_state_from_blob(uint16_t param_id, const uint8_t *state_data, uint32_t state_len);
-static int8_t bhi3_s_get_bsx_state_to_blob(uint16_t param_id, uint8_t *state_data, uint32_t max_len, uint32_t *actual_len);
-static int8_t bhi3_s_restore_param_from_file(uint16_t param_id,
-                                             const char *path,
-                                             const char *label,
-                                             bool missing_is_ok);
-static int8_t bhi3_s_save_param_to_file(uint16_t param_id, const char *path, const char *label);
-static void bhi3_s_restore_calibration_profiles(void);
-static void bhi3_s_try_save_calibration_profile(uint8_t phys_sensor_id, uint8_t accuracy);
 static int8_t bhi3_s_set_sensor_rate_with_fallback(uint8_t sensor_id,
                                                    struct bhi360_virtual_sensor_conf_param_conf *sensor_conf,
                                                    float primary_rate,
                                                    float fallback_rate);
 
-typedef struct bhi3_s_acc_window_state
-{
-    bool initialized;
-    uint64_t window_start_ns;
-    float sum_x;
-    float sum_y;
-    float sum_z;
-    float sum_norm_sq;
-    uint32_t count;
-} bhi3_s_acc_window_state;
-
-typedef struct bhi3_s_gyro_window_state
-{
-    bool initialized;
-    uint64_t window_start_ns;
-    uint64_t prev_sample_ns;
-    float integral_x;
-    float integral_y;
-    float integral_z;
-} bhi3_s_gyro_window_state;
-
 enum bhi360_intf intf;
 static struct bhi360_dev bhy;
 static uint8_t work_buffer[WORK_BUFFER_SIZE];
 static struct bhi3_s_data bhi3_s_datas;
-static float last_heading = 0.0f;
-static bool heading_ema_initialized = false;
-static float heading_ema_sin = 0.0f;
-static float heading_ema_cos = 0.0f;
-static float last_pitch = 0.0f;
-static bool pitch_ema_initialized = false;
-static float pitch_ema_sin = 0.0f;
-static float pitch_ema_cos = 0.0f;
-static float last_roll = 0.0f;
-static bool roll_ema_initialized = false;
-static float roll_ema_sin = 0.0f;
-static float roll_ema_cos = 0.0f;
-static bhi3_s_acc_window_state acc_window = { 0 };
-static bhi3_s_gyro_window_state gyro_window = { 0 };
-static uint8_t orientation_accuracy_state = 0U;
-static uint8_t acc_accuracy_state = 0U;
-static uint8_t gravity_accuracy_state = 0U;
-static uint8_t linear_acc_accuracy_state = 0U;
-static uint8_t gyro_accuracy_state = 0U;
-static uint8_t mag_accuracy_state = 0U;
-static uint8_t calib_update_flags[3] = { 0U, 0U, 0U };
-static uint64_t ts_ori_sensor_ns = 0U;
-static uint64_t ts_lacc_sensor_ns = 0U;
-static uint64_t ts_gra_sensor_ns = 0U;
+static struct gyro_window gyro_window;
+static struct bhi3_diagnostics diagnostics;
+static struct bhi3_recovery recovery;
+static uint64_t ts_acc_sensor_ns = 0U;
+static uint64_t ts_mag_sensor_ns = 0U;
 static uint64_t ts_gyro_sensor_ns = 0U;
 static uint64_t ts_baro_sensor_ns = 0U;
-static bool motion_state_moving = false;
-static uint8_t motion_on_streak = 0U;
-static uint8_t motion_off_streak = 0U;
-static uint8_t motion_smooth_window[BHI3_MOTION_SMOOTH_WINDOW_SAMPLES] = { 0 };
-static uint32_t motion_smooth_index = 0U;
-static uint32_t motion_smooth_count = 0U;
-static uint32_t motion_smooth_sum = 0U;
+static uint64_t ts_temperature_sensor_ns;
+static uint64_t ts_gyro_bias_sensor_ns;
+static struct bhi3_s_game_rotation pending_game_rotation;
 
-typedef struct bhi3_s_raw_log_context
+struct bhi3_s_pressure_window
 {
-    bool enabled;
-    FILE *fp;
-    uint64_t seq;
-    uint64_t last_flush_mono_ns;
-    char path[BHI3_RAW_PATH_MAX];
-} bhi3_s_raw_log_context;
-
-static bhi3_s_raw_log_context raw_log_ctx = {
-    .enabled = false,
-    .fp = NULL,
-    .seq = 0U,
-    .last_flush_mono_ns = 0U,
+    double sum_hpa;
+    uint32_t count;
+    bool started_at_boundary;
 };
-static pthread_mutex_t raw_log_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static struct bhi3_s_pressure_window pressure_window;
 
 typedef struct bhi3_s_context
 {
@@ -234,7 +109,17 @@ typedef struct bhi3_s_context
     bool ready;
     bool data_valid;
     int8_t last_error;
+    uint32_t fifo_latency_ms;
     struct bhi3_s_data latest_data;
+    uint64_t physical_sensors;
+    bool physical_sensors_valid;
+    struct bhi3_s_game_rotation game_rotation;
+    struct bhi3_s_diagnostic diagnostics[BHI3_DIAGNOSTIC_CAPACITY];
+    uint16_t diagnostic_count;
+    struct bhi3_s_debug_counts debug_counts;
+    uint64_t last_bias_callback_ns;
+    struct bhi3_s_recovery_event recovery_events[BHI3_RECOVERY_EVENT_CAPACITY];
+    uint16_t recovery_event_count;
 } bhi3_s_context;
 
 static bhi3_s_context ctx = {
@@ -289,9 +174,15 @@ static void bhi3_s_log_error(const char *fmt, ...)
     va_end(args);
 }
 
-int8_t bhi3_s_init(void)
+int8_t bhi3_s_init(uint32_t fifo_latency_ms)
 {
     int rc;
+
+    if (fifo_latency_ms == 0U || fifo_latency_ms > BHI3_MAX_FIFO_LATENCY_MS)
+    {
+        bhi3_s_log_error("[BHI3] FIFO report latency must be between 1 and %u ms.\n", BHI3_MAX_FIFO_LATENCY_MS);
+        return -1;
+    }
 
     if (!ctx.lock_initialized)
     {
@@ -316,9 +207,19 @@ int8_t bhi3_s_init(void)
     ctx.ready = false;
     ctx.data_valid = false;
     ctx.last_error = BHI360_OK;
+    ctx.fifo_latency_ms = fifo_latency_ms;
     memset(&ctx.latest_data, 0, sizeof(ctx.latest_data));
     ctx.latest_data.pressure_raw = NAN;
     ctx.latest_data.pressure = NAN;
+    ctx.latest_data.temperature = NAN;
+    ctx.latest_data.humidity = NAN;
+    ctx.physical_sensors_valid = false;
+    ctx.game_rotation.timestamp_ns = 0U;
+    ctx.diagnostic_count = 0U;
+    ctx.recovery_event_count = 0U;
+    recovery = (struct bhi3_recovery){0};
+    memset(&ctx.debug_counts, 0, sizeof(ctx.debug_counts));
+    ctx.last_bias_callback_ns = 0U;
     bhi3_s_reset_local_data();
     pthread_mutex_unlock(&ctx.lock);
 
@@ -346,6 +247,82 @@ void bhi3_s_read_data(bhi3_s_data *data)
 
     pthread_mutex_lock(&ctx.lock);
     *data = ctx.latest_data;
+    pthread_mutex_unlock(&ctx.lock);
+}
+
+int8_t bhi3_s_read_gyro_interval(struct gyro_interval *sample)
+{
+    if (!ctx.lock_initialized)
+        return 0;
+    pthread_mutex_lock(&ctx.lock);
+    int8_t result = ctx.last_error ? -1 : gyro_window_take(&gyro_window, sample);
+    pthread_mutex_unlock(&ctx.lock);
+    return result;
+}
+
+int8_t bhi3_s_read_physical_sensors(uint64_t *mask)
+{
+    if (!ctx.lock_initialized)
+        return -1;
+    pthread_mutex_lock(&ctx.lock);
+    *mask = ctx.physical_sensors;
+    const int8_t result = ctx.physical_sensors_valid ? 0 : -1;
+    pthread_mutex_unlock(&ctx.lock);
+    return result;
+}
+
+bool bhi3_s_take_game_rotation(struct bhi3_s_game_rotation *sample)
+{
+    if (!ctx.lock_initialized)
+        return false;
+    pthread_mutex_lock(&ctx.lock);
+    *sample = ctx.game_rotation;
+    ctx.game_rotation.timestamp_ns = 0U;
+    pthread_mutex_unlock(&ctx.lock);
+    return sample->timestamp_ns != 0U;
+}
+
+void bhi3_s_read_debug_counts(struct bhi3_s_debug_counts *counts)
+{
+    *counts = (struct bhi3_s_debug_counts){0};
+    if (!ctx.lock_initialized)
+        return;
+    pthread_mutex_lock(&ctx.lock);
+    *counts = ctx.debug_counts;
+    pthread_mutex_unlock(&ctx.lock);
+}
+
+uint16_t bhi3_s_take_diagnostics(struct bhi3_s_diagnostic *records)
+{
+    if (!ctx.lock_initialized)
+        return 0U;
+    pthread_mutex_lock(&ctx.lock);
+    const uint16_t count = ctx.diagnostic_count;
+    memcpy(records, ctx.diagnostics, count * sizeof(*records));
+    for (uint16_t i = 0; i < count; i++)
+        if (records[i].kind == BHI3_DIAGNOSTIC_BSX)
+            ctx.debug_counts.bias_taken++;
+    ctx.diagnostic_count = 0U;
+    pthread_mutex_unlock(&ctx.lock);
+    return count;
+}
+
+uint16_t bhi3_s_take_recovery_events(struct bhi3_s_recovery_event *events)
+{
+    if (!ctx.lock_initialized)
+        return 0U;
+    pthread_mutex_lock(&ctx.lock);
+    const uint16_t count = ctx.recovery_event_count;
+    memcpy(events, ctx.recovery_events, count * sizeof(*events));
+    ctx.recovery_event_count = 0U;
+    pthread_mutex_unlock(&ctx.lock);
+    return count;
+}
+
+static void bhi3_s_invalidate_gyro_interval(void)
+{
+    pthread_mutex_lock(&ctx.lock);
+    gyro_window_invalidate(&gyro_window);
     pthread_mutex_unlock(&ctx.lock);
 }
 
@@ -386,38 +363,6 @@ bool bhi3_s_is_bhi385(void)
     return BHI3_TARGET_IS_BHI385 != 0;
 }
 
-int8_t bhi3_s_raw_log_start(const char *path)
-{
-    return bhi3_s_raw_log_open(path);
-}
-
-void bhi3_s_raw_log_stop(void)
-{
-    bhi3_s_raw_log_close();
-}
-
-int8_t bhi3_s_raw_log_start_and_stop(const char *path)
-{
-    if (bhi3_s_raw_log_is_enabled())
-    {
-        bhi3_s_raw_log_stop();
-        return BHI360_OK;
-    }
-
-    return bhi3_s_raw_log_start(path);
-}
-
-bool bhi3_s_raw_log_is_enabled(void)
-{
-    bool enabled;
-
-    pthread_mutex_lock(&raw_log_lock);
-    enabled = raw_log_ctx.enabled && (raw_log_ctx.fp != NULL);
-    pthread_mutex_unlock(&raw_log_lock);
-
-    return enabled;
-}
-
 void bhi3_s_close(void)
 {
     if (!ctx.lock_initialized)
@@ -436,7 +381,6 @@ void bhi3_s_close(void)
     pthread_mutex_unlock(&ctx.lock);
 
     pthread_join(ctx.thread, NULL);
-    bhi3_s_raw_log_close();
 
     pthread_mutex_lock(&ctx.lock);
     ctx.thread_started = false;
@@ -445,12 +389,116 @@ void bhi3_s_close(void)
     pthread_mutex_unlock(&ctx.lock);
 }
 
+static int8_t bhi3_s_start_stream(void)
+{
+    struct bhi360_system_param_fifo_control capacity = { 0 };
+    int8_t result = bhi360_system_param_get_fifo_control(&capacity, &bhy);
+    bhi3_s_log_info("[BHI3] Startup: stage=fifo_capacity result=%d wake=%u nonwake=%u\n",
+                    result, capacity.wakeup_fifo_size, capacity.non_wakeup_fifo_size);
+    if (result != BHI360_OK)
+        return result;
+
+    const uint8_t gyro_ids[] = {
+        BHI360_SENSOR_ID_GYRO_RAW, BHI360_SENSOR_ID_GYRO_BIAS,
+    };
+    for (size_t i = 0; i < sizeof(gyro_ids) / sizeof(gyro_ids[0]); i++)
+    {
+        struct bhi360_virtual_sensor_conf_param_conf config = { 0 };
+        result = bhi360_virtual_sensor_conf_param_get_cfg(gyro_ids[i], &config, &bhy);
+        bhi3_s_log_info("[BHI3] Gyro configuration: id=%u result=%d rate=%.4f latency=%u event_size=%u\n",
+                        gyro_ids[i], result, config.sample_rate,
+                        (unsigned)config.latency, bhy.event_size[gyro_ids[i]]);
+        if (result != BHI360_OK && gyro_ids[i] == BHI360_SENSOR_ID_GYRO_RAW)
+            return result;
+    }
+    bhi3_s_log_info("[BHI3] Startup: stage=gyro_readback_done\n");
+
+    /* Start with the probe's fixed 500 ms poll, independent of the interrupt pin. */
+    bhi360_delay_us(BHI3_STARTUP_FIFO_DELAY_US, NULL);
+    result = bhi360_get_and_process_fifo(work_buffer, WORK_BUFFER_SIZE, &bhy);
+    struct bhi3_s_debug_counts counts;
+    bhi3_s_read_debug_counts(&counts);
+    bhi3_s_log_info("[BHI3] Startup: stage=first_poll_done result=%d id14_callbacks=%" PRIu64
+                    " id14_valid=%" PRIu64 "\n", result, counts.bias_callbacks, counts.bias_valid);
+    return result;
+}
+
+static void bhi3_s_recovery_event(uint8_t kind, uint8_t reason, int8_t error)
+{
+    const uint64_t now_ns = bhi3_s_time_ns(CLOCK_MONOTONIC);
+    struct bhi3_s_recovery_event event = {
+        .monotonic_ns = now_ns,
+        .duration_ns = recovery.attempts && kind != BHI3_EVENT_RESET
+                       ? now_ns - recovery.started_ns : 0U,
+        .attempt = recovery.attempts,
+        .kind = kind,
+        .reason = reason,
+        .error = error,
+    };
+    bhi3_s_log_warning("[BHI3] Recovery event: kind=%u reason=%u attempt=%u/%u error=%d duration=%.3fs\n",
+                      kind, reason, (unsigned)event.attempt, BHI3_RECOVERY_MAX_ATTEMPTS,
+                      error, (double)event.duration_ns / NS_PER_SEC);
+    pthread_mutex_lock(&ctx.lock);
+    if (ctx.recovery_event_count < BHI3_RECOVERY_EVENT_CAPACITY)
+        ctx.recovery_events[ctx.recovery_event_count++] = event;
+    pthread_mutex_unlock(&ctx.lock);
+}
+
+static void bhi3_s_request_recovery(uint8_t reason, int8_t error)
+{
+    if (!bhi3_recovery_request(&recovery, reason, error))
+        return;
+    if (reason == BHI3_REASON_RESET)
+        bhi3_s_recovery_event(BHI3_EVENT_RESET, reason, error);
+    pthread_mutex_lock(&ctx.lock);
+    ctx.ready = ctx.data_valid = false;
+    ctx.last_error = error;
+    pthread_mutex_unlock(&ctx.lock);
+}
+
+/* Called only outside FIFO parsing, with exclusive ownership of the device. */
+static bool bhi3_s_recover(void)
+{
+    if (!bhi3_recovery_begin(&recovery, bhi3_s_time_ns(CLOCK_MONOTONIC)))
+    {
+        bhi3_s_recovery_event(BHI3_EVENT_RECOVERY_EXHAUSTED, recovery.reason, recovery.error);
+        bhi3_s_mark_error(recovery.error);
+        return false;
+    }
+    bhi3_s_recovery_event(BHI3_EVENT_RECOVERY_STARTED, recovery.reason, recovery.error);
+    close_interfaces(intf);
+    pthread_mutex_lock(&ctx.lock);
+    bhi3_s_reset_local_data();
+    ctx.latest_data = bhi3_s_datas;
+    ctx.physical_sensors_valid = false;
+    ctx.game_rotation.timestamp_ns = 0U;
+    ctx.diagnostic_count = 0U;
+    pthread_mutex_unlock(&ctx.lock);
+
+    const int8_t result = bhi3_s_device_bootstrap();
+    recovery.monitoring = true;
+    recovery.booted_ns = bhi3_s_time_ns(CLOCK_MONOTONIC);
+    if (result != BHI360_OK)
+    {
+        bhi3_s_recovery_event(BHI3_EVENT_RECOVERY_FAILED, recovery.reason, result);
+        bhi3_s_request_recovery(recovery.reason, result);
+        return true;
+    }
+    pthread_mutex_lock(&ctx.lock);
+    ctx.ready = true;
+    pthread_mutex_unlock(&ctx.lock);
+    /* Success is reported only after timestamped acceleration and gyro resume. */
+    bhi3_s_publish_latest_data();
+    return true;
+}
+
 static void *bhi3_s_worker(void *arg)
 {
     (void)arg;
     int8_t rslt;
 
     rslt = bhi3_s_device_bootstrap();
+    recovery.monitoring = rslt == BHI360_OK;
     if (rslt != BHI360_OK)
     {
         bhi3_s_mark_error(rslt);
@@ -460,38 +508,48 @@ static void *bhi3_s_worker(void *arg)
     pthread_mutex_lock(&ctx.lock);
     ctx.ready = true;
     pthread_mutex_unlock(&ctx.lock);
+    /* Publish the first poll before waiting for the next FIFO notification. */
+    bhi3_s_publish_latest_data();
 
     while (bhi3_s_should_continue())
     {
-        if (!bhi3_wait_for_interrupt(INTERRUPT_WAIT_TIMEOUT_MS))
+        const bool interrupted = bhi3_wait_for_interrupt(ctx.fifo_latency_ms);
+        const uint64_t now = bhi3_s_time_ns(CLOCK_MONOTONIC);
+        if (bhi3_recovery_stream_timed_out(&recovery, now))
+            bhi3_s_request_recovery(BHI3_REASON_STREAM_TIMEOUT, BHI360_E_TIMEOUT);
+        if (recovery.pending)
         {
-            if (!BHI3_POLL_FIFO_WITHOUT_INTERRUPT)
-            {
-                continue;
-            }
+            const bool retry = bhi3_s_recover();
+            if (!retry)
+                break;
+            continue;
         }
-
-        do
+        if (!interrupted && !BHI3_POLL_FIFO_WITHOUT_INTERRUPT)
+        {
+            continue;
+        }
+        /* An asserted interrupt must not starve clock checks or recovery. */
+        for (unsigned batch = 0; batch < BHI3_FIFO_DRAIN_LIMIT; batch++)
         {
             rslt = bhi360_get_and_process_fifo(work_buffer, WORK_BUFFER_SIZE, &bhy);
             if (rslt != BHI360_OK)
             {
                 bhi3_s_report_api_error(rslt, &bhy);
-                bhi3_s_mark_error(rslt);
+                bhi3_s_request_recovery(BHI3_REASON_FIFO, rslt);
                 break;
             }
+            if (recovery.pending || !bhi3_s_should_continue() || !get_interrupt_status())
+                break;
         }
-        while (bhi3_s_should_continue() && get_interrupt_status());
 
-        if (rslt != BHI360_OK)
+        if (recovery.pending)
         {
-            break;
+            continue;
         }
 
         bhi3_s_publish_latest_data();
     }
 
-    bhi3_s_raw_log_close();
     close_interfaces(intf);
 
     pthread_mutex_lock(&ctx.lock);
@@ -509,16 +567,11 @@ static int8_t bhi3_s_device_bootstrap(void)
     uint8_t hintr_ctrl;
     uint8_t hif_ctrl;
     uint8_t boot_status;
-    struct bhi360_virtual_sensor_conf_param_conf sensor_conf_euler = { 0 };
-    struct bhi360_virtual_sensor_conf_param_conf sensor_conf_acc = { 0 };
-    struct bhi360_virtual_sensor_conf_param_conf sensor_conf_gyro = { 0 };
-    struct bhi360_virtual_sensor_conf_param_conf sensor_conf_mag = { 0 };
-    struct bhi360_virtual_sensor_conf_param_conf sensor_conf_gravity = { 0 };
-    struct bhi360_virtual_sensor_conf_param_conf sensor_conf_linear_acc = { 0 };
-    struct bhi360_virtual_sensor_conf_param_conf sensor_conf_temperature = { 0 };
     struct bhi360_virtual_sensor_conf_param_conf sensor_conf_pressure = { 0 };
-    struct bhi360_virtual_sensor_conf_param_conf sensor_conf_humidity = { 0 };
     bhi360_phy_sensor_ctrl_param_baro_type_2 baro_config = { 0 };
+
+    bhi3_s_log_info("[BHI3] Startup: stage=begin attempt=%u latency=%u\n",
+                    (unsigned)recovery.attempts, (unsigned)ctx.fifo_latency_ms);
 
 #ifdef BHI3_USE_I2C
     intf = BHI360_I2C_INTERFACE;
@@ -625,6 +678,7 @@ static int8_t bhi3_s_device_bootstrap(void)
         close_interfaces(intf);
         return rslt;
     }
+    bhi3_s_log_info("[BHI3] Startup: stage=firmware_booted\n");
 
     rslt = bhi360_get_kernel_version(&version, &bhy);
     if (rslt == BHI360_OK && version != 0)
@@ -665,7 +719,11 @@ static int8_t bhi3_s_device_bootstrap(void)
         return rslt;
     }
 
-    rslt = bhi360_register_fifo_parse_callback(BHI360_SENSOR_ID_ORI, parse_euler_data, NULL, &bhy);
+    rslt = bhi360_register_fifo_parse_callback(BHI360_SENSOR_ID_ACC_RAW, parse_acc_data, NULL, &bhy);
+    if (rslt == BHI360_OK)
+        rslt = bhi360_register_fifo_parse_callback(BHI360_SENSOR_ID_GYRO_RAW, parse_gyro_data, NULL, &bhy);
+    if (rslt == BHI360_OK)
+        rslt = bhi360_register_fifo_parse_callback(BHI3_SENSOR_ID_PRESSURE, parse_pressure, NULL, &bhy);
     if (rslt != BHI360_OK)
     {
         bhi3_s_report_api_error(rslt, &bhy);
@@ -673,70 +731,7 @@ static int8_t bhi3_s_device_bootstrap(void)
         return rslt;
     }
 
-    rslt = bhi360_register_fifo_parse_callback(BHI360_SENSOR_ID_ACC, parse_acc_data, NULL, &bhy);
-    if (rslt != BHI360_OK)
-    {
-        bhi3_s_report_api_error(rslt, &bhy);
-        close_interfaces(intf);
-        return rslt;
-    }
-
-    rslt = bhi360_register_fifo_parse_callback(BHI360_SENSOR_ID_GRA, parse_gravity_data, NULL, &bhy);
-    if (rslt != BHI360_OK)
-    {
-        bhi3_s_report_api_error(rslt, &bhy);
-        close_interfaces(intf);
-        return rslt;
-    }
-
-    rslt = bhi360_register_fifo_parse_callback(BHI360_SENSOR_ID_LACC, parse_linear_acc_data, NULL, &bhy);
-    if (rslt != BHI360_OK)
-    {
-        bhi3_s_report_api_error(rslt, &bhy);
-        close_interfaces(intf);
-        return rslt;
-    }
-
-    rslt = bhi360_register_fifo_parse_callback(BHI360_SENSOR_ID_GYRO, parse_gyro_data, NULL, &bhy);
-    if (rslt != BHI360_OK)
-    {
-        bhi3_s_report_api_error(rslt, &bhy);
-        close_interfaces(intf);
-        return rslt;
-    }
-
-    rslt = bhi360_register_fifo_parse_callback(BHI360_SENSOR_ID_MAG, parse_mag_data, NULL, &bhy);
-    if (rslt != BHI360_OK)
-    {
-        bhi3_s_report_api_error(rslt, &bhy);
-        close_interfaces(intf);
-        return rslt;
-    }
-
-    rslt = bhi360_register_fifo_parse_callback(BHI3_SENSOR_ID_PRESSURE, parse_pressure, NULL, &bhy);
-    if (rslt != BHI360_OK)
-    {
-        bhi3_s_report_api_error(rslt, &bhy);
-        close_interfaces(intf);
-        return rslt;
-    }
-
-    rslt = bhi360_register_fifo_parse_callback(BHI360_SENSOR_ID_TEMP, parse_temperature, NULL, &bhy);
-    if (rslt != BHI360_OK)
-    {
-        bhi3_s_report_api_error(rslt, &bhy);
-        close_interfaces(intf);
-        return rslt;
-    }
-
-    rslt = bhi360_register_fifo_parse_callback(BHI360_SENSOR_ID_HUM, parse_humidity, NULL, &bhy);
-    if (rslt != BHI360_OK)
-    {
-        bhi3_s_report_api_error(rslt, &bhy);
-        close_interfaces(intf);
-        return rslt;
-    }
-
+    bhi3_s_log_info("[BHI3] Startup: stage=callbacks_registered\n");
     rslt = bhi360_get_and_process_fifo(work_buffer, WORK_BUFFER_SIZE, &bhy);
     if (rslt != BHI360_OK)
     {
@@ -744,6 +739,7 @@ static int8_t bhi3_s_device_bootstrap(void)
         close_interfaces(intf);
         return rslt;
     }
+    bhi3_s_log_info("[BHI3] Startup: stage=boot_fifo_drained\n");
 
     rslt = bhi360_update_virtual_sensor_list(&bhy);
     if (rslt != BHI360_OK)
@@ -752,11 +748,20 @@ static int8_t bhi3_s_device_bootstrap(void)
         close_interfaces(intf);
         return rslt;
     }
+    bhi3_s_log_info("[BHI3] Startup: stage=virtual_sensor_list_ready\n");
 
-    bhi3_s_restore_calibration_profiles();
+    if (bhi360_system_param_get_physical_sensor_present(&bhy) == BHI360_OK)
+    {
+        uint64_t mask = 0U;
+        for (unsigned byte = 0; byte < sizeof(bhy.phy_present_buff); byte++)
+            mask |= (uint64_t)bhy.phy_present_buff[byte] << (8U * byte);
+        pthread_mutex_lock(&ctx.lock);
+        ctx.physical_sensors = mask;
+        ctx.physical_sensors_valid = true;
+        pthread_mutex_unlock(&ctx.lock);
+    }
 
-    const uint8_t event_index = (BHI360_META_EVENT_MAG_DISTORTION - 1U) / 4U;
-    const uint8_t event_shift = 2U * ((BHI360_META_EVENT_MAG_DISTORTION - 1U) % 4U);
+    const uint8_t meta_ids[] = {BHI360_META_EVENT_MAG_DISTORTION, BHI360_META_EVENT_FIFO_OVERFLOW};
     for (uint16_t param = BHI360_SYSTEM_PARAM_META_EVENT_CONTROL_NON_WAKE_UP_FIFO;
          param <= BHI360_SYSTEM_PARAM_META_EVENT_CONTROL_WAKE_UP_FIFO; param++)
     {
@@ -764,8 +769,14 @@ static int8_t bhi3_s_device_bootstrap(void)
         rslt = bhi360_system_param_get_meta_event_control(param, &meta_events, &bhy);
         if (rslt == BHI360_OK)
         {
-            /* Enable the event and its interrupt without changing other events. */
-            meta_events.group[event_index].as_uint8 |= (uint8_t)(3U << event_shift);
+            for (size_t i = 0; i < sizeof(meta_ids); i++)
+            {
+                const uint8_t index = (meta_ids[i] - 1U) / 4U;
+                const uint8_t shift = 2U * ((meta_ids[i] - 1U) % 4U);
+                /* Enable reporting and keep the existing overflow interrupt policy. */
+                const uint8_t flags = meta_ids[i] == BHI360_META_EVENT_FIFO_OVERFLOW ? 1U : 3U;
+                meta_events.group[index].as_uint8 |= (uint8_t)(flags << shift);
+            }
             rslt = bhi360_system_param_set_meta_event_control(param, &meta_events, &bhy);
         }
         if (rslt != BHI360_OK)
@@ -777,70 +788,42 @@ static int8_t bhi3_s_device_bootstrap(void)
     }
     bhi3_s_log_info("Enable magnetic distortion events (wake-up and non-wake-up).\r\n");
 
-    rslt = bhi3_s_set_sensor_rate_with_fallback(BHI360_SENSOR_ID_ORI, &sensor_conf_euler,
-                                                BHI3_SENSOR_PRIMARY_RATE_HZ, BHI3_SENSOR_FALLBACK_RATE_HZ);
-    if (rslt != BHI360_OK)
+    const struct {
+        uint8_t id;
+        float range;
+    } motion_sensors[] = {
+        { BHI360_SENSOR_ID_ACC_RAW, BHI3_ACC_RANGE_G },
+        { BHI360_SENSOR_ID_GYRO_RAW, BHI360_GYRO_2000DPS },
+    };
+    for (size_t i = 0; i < sizeof(motion_sensors) / sizeof(motion_sensors[0]); i++)
     {
-        close_interfaces(intf);
-        return rslt;
+        const uint8_t id = motion_sensors[i].id;
+        struct bhi360_virtual_sensor_conf_param_conf config = {
+            .sample_rate = BHI3_MOTION_RATE_HZ,
+            .latency = ctx.fifo_latency_ms,
+        };
+        rslt = bhi360_virtual_sensor_conf_param_set_cfg(id, &config, &bhy);
+        if (rslt == BHI360_OK)
+            rslt = bhi360_set_virt_sensor_range(id, motion_sensors[i].range, &bhy);
+        if (rslt != BHI360_OK)
+        {
+            bhi3_s_report_api_error(rslt, &bhy);
+            close_interfaces(intf);
+            return rslt;
+        }
     }
 
-    rslt = bhi3_s_set_sensor_rate_with_fallback(BHI360_SENSOR_ID_ACC, &sensor_conf_acc,
-                                                BHI3_SENSOR_PRIMARY_RATE_HZ, BHI3_SENSOR_FALLBACK_RATE_HZ);
-    if (rslt != BHI360_OK)
-    {
-        close_interfaces(intf);
-        return rslt;
-    }
-    rslt = bhi360_set_virt_sensor_range(BHI360_SENSOR_ID_ACC, BHI3_ACC_RANGE_G, &bhy);
-    if (rslt != BHI360_OK)
-    {
-        bhi3_s_report_api_error(rslt, &bhy);
-        close_interfaces(intf);
-        return rslt;
-    }
-
-    rslt = bhi3_s_set_sensor_rate_with_fallback(BHI360_SENSOR_ID_GRA, &sensor_conf_gravity,
-                                                BHI3_SENSOR_PRIMARY_RATE_HZ, BHI3_SENSOR_FALLBACK_RATE_HZ);
-    if (rslt != BHI360_OK)
-    {
-        close_interfaces(intf);
-        return rslt;
-    }
-
-    rslt = bhi3_s_set_sensor_rate_with_fallback(BHI360_SENSOR_ID_LACC, &sensor_conf_linear_acc,
-                                                BHI3_SENSOR_PRIMARY_RATE_HZ, BHI3_SENSOR_FALLBACK_RATE_HZ);
-    if (rslt != BHI360_OK)
-    {
-        close_interfaces(intf);
-        return rslt;
-    }
-
-    rslt = bhi3_s_set_sensor_rate_with_fallback(BHI360_SENSOR_ID_GYRO, &sensor_conf_gyro,
-                                                BHI3_SENSOR_PRIMARY_RATE_HZ, BHI3_SENSOR_FALLBACK_RATE_HZ);
-    if (rslt != BHI360_OK)
-    {
-        close_interfaces(intf);
-        return rslt;
-    }
-    rslt = bhi360_set_virt_sensor_range(BHI360_SENSOR_ID_GYRO, BHI360_GYRO_2000DPS, &bhy);
-    if (rslt != BHI360_OK)
-    {
-        bhi3_s_report_api_error(rslt, &bhy);
-        close_interfaces(intf);
-        return rslt;
-    }
-
-    sensor_conf_mag.sample_rate = BHI3_SENSOR_PRIMARY_RATE_HZ;
-    sensor_conf_mag.latency = 0;
-    rslt = bhi360_virtual_sensor_conf_param_set_cfg(BHI360_SENSOR_ID_MAG, &sensor_conf_mag, &bhy);
-    if (rslt != BHI360_OK)
-    {
-        bhi3_s_report_api_error(rslt, &bhy);
-        close_interfaces(intf);
-        return rslt;
-    }
-    bhi3_s_log_info("Enable %s at %.2fHz.\r\n", get_sensor_name(BHI360_SENSOR_ID_MAG), sensor_conf_mag.sample_rate);
+    const uint8_t mag_id = BHI360_SENSOR_ID_MAG_RAW;
+    const bool mag_available = bhi360_is_sensor_available(mag_id, &bhy);
+    struct bhi360_virtual_sensor_conf_param_conf mag_config = {
+        .sample_rate = BHI3_MOTION_RATE_HZ,
+        .latency = ctx.fifo_latency_ms,
+    };
+    int8_t mag_result = mag_available
+        ? bhi360_register_fifo_parse_callback(mag_id, parse_mag_data, NULL, &bhy)
+        : BHI360_E_INVALID_PARAM;
+    if (mag_result == BHI360_OK)
+        mag_result = bhi360_virtual_sensor_conf_param_set_cfg(mag_id, &mag_config, &bhy);
 
     baro_config.osr_p = 5;
     baro_config.osr_t = 1;
@@ -863,40 +846,179 @@ static int8_t bhi3_s_device_bootstrap(void)
         return rslt;
     }
 
-    sensor_conf_temperature.sample_rate = 1.0f;
-    sensor_conf_temperature.latency = 0;
-    rslt = bhi360_virtual_sensor_conf_param_set_cfg(BHI360_SENSOR_ID_TEMP, &sensor_conf_temperature, &bhy);
+    const struct {
+        uint8_t sensor_id;
+        float rate_hz;
+        bhi360_fifo_parse_callback_t callback;
+    } diagnostic_sensors[] = {
+        { BHI360_SENSOR_ID_TEMP, 1.0f, parse_temperature },
+        /* The BHI3 firmware exposes this virtual sensor at a fixed rate. */
+        { BHI360_SENSOR_ID_GYRO_BIAS, 1.5625f, parse_gyro_bias },
+        { BHI360_SENSOR_ID_GAMERV, BHI3_GAME_ROTATION_RATE_HZ, parse_game_rotation },
+    };
+    for (size_t i = 0; i < sizeof(diagnostic_sensors) / sizeof(diagnostic_sensors[0]); i++)
+    {
+        const uint8_t sensor_id = diagnostic_sensors[i].sensor_id;
+        struct bhi360_virtual_sensor_conf_param_conf config = {
+            .sample_rate = diagnostic_sensors[i].rate_hz,
+            .latency = ctx.fifo_latency_ms,
+        };
+        if (!bhi360_is_sensor_available(sensor_id, &bhy) ||
+            bhi360_register_fifo_parse_callback(sensor_id, diagnostic_sensors[i].callback, NULL, &bhy) != BHI360_OK ||
+            bhi360_virtual_sensor_conf_param_set_cfg(sensor_id, &config, &bhy) != BHI360_OK)
+            bhi3_s_log_warning("[BHI3] Diagnostic virtual sensor %u unavailable.\n", sensor_id);
+        else
+            bhi3_s_log_info("[BHI3] Enabled diagnostic virtual sensor %u at %.4f Hz.\n", sensor_id, config.sample_rate);
+    }
+
+    bhi3_s_log_info("[BHI3] Temperature source: virtual sensor %u.\n", BHI360_SENSOR_ID_TEMP);
+
+    struct bhi360_virtual_sensor_conf_param_conf humidity_config = {
+        .sample_rate = 1.0f,
+        .latency = ctx.fifo_latency_ms,
+    };
+    int8_t humidity_result = bhi360_register_fifo_parse_callback(BHI360_SENSOR_ID_HUM, parse_humidity, NULL, &bhy);
+    if (humidity_result == BHI360_OK)
+        humidity_result = bhi360_virtual_sensor_conf_param_set_cfg(BHI360_SENSOR_ID_HUM, &humidity_config, &bhy);
+    if (humidity_result == BHI360_OK)
+        bhi3_s_log_info("[BHI3] Enabled humidity at %.2f Hz.\n", humidity_config.sample_rate);
+    else
+        bhi3_s_log_warning("[BHI3] Humidity setup failed: %d.\n", humidity_result);
+
+    bhi3_s_log_info("FIFO report latency: %" PRIu32 " ms.\r\n", ctx.fifo_latency_ms);
+    bhi3_s_log_info("[BHI3] Startup: stage=virtual_sensors_enabled\n");
+    rslt = bhi3_s_start_stream();
+    bhi3_s_log_info("[BHI3] Uncalibrated magnetometer: id=%u advertised=%u config_result=%d first_poll_sample=%u\n",
+                    mag_id, (unsigned)mag_available, mag_result, (unsigned)(ts_mag_sensor_ns != 0U));
     if (rslt != BHI360_OK)
     {
         bhi3_s_report_api_error(rslt, &bhy);
         close_interfaces(intf);
         return rslt;
     }
-    bhi3_s_report_api_error(rslt, &bhy);
-    bhi3_s_log_info("Enable %s at %.2fHz.\r\n", get_sensor_name(BHI360_SENSOR_ID_TEMP), sensor_conf_temperature.sample_rate);
-
-    sensor_conf_humidity.sample_rate = 1.0f;
-    sensor_conf_humidity.latency = 0;
-    rslt = bhi360_virtual_sensor_conf_param_set_cfg(BHI360_SENSOR_ID_HUM, &sensor_conf_humidity, &bhy);
-    if (rslt != BHI360_OK)
-    {
-        bhi3_s_report_api_error(rslt, &bhy);
-        close_interfaces(intf);
-        return rslt;
-    }
-    bhi3_s_report_api_error(rslt, &bhy);
-    bhi3_s_log_info("Enable %s at %.2fHz.\r\n", get_sensor_name(BHI360_SENSOR_ID_HUM), sensor_conf_humidity.sample_rate);
-
+    bhi3_s_log_info("[BHI3] Startup: stage=complete attempt=%u\n", (unsigned)recovery.attempts);
     return rslt;
 }
 
 static void bhi3_s_publish_latest_data(void)
 {
+    if (recovery.pending)
+        return;
+    const bool bias_needs_timestamp = ts_gyro_bias_sensor_ns != 0U &&
+                                     bhi3_s_datas.gyro_bias_unix_ns == 0U;
+    const uint64_t source_times[] = {
+        ts_acc_sensor_ns, ts_mag_sensor_ns,
+        ts_gyro_sensor_ns, ts_baro_sensor_ns, ts_temperature_sensor_ns,
+        ts_gyro_bias_sensor_ns,
+    };
+    uint64_t *host_times[] = {
+        &bhi3_s_datas.acc_unix_ns, &bhi3_s_datas.mag_unix_ns,
+        &bhi3_s_datas.gyro_unix_ns, &bhi3_s_datas.pressure_unix_ns,
+        &bhi3_s_datas.temperature_unix_ns, &bhi3_s_datas.gyro_bias_unix_ns,
+    };
+    const unsigned int count = sizeof(source_times) / sizeof(source_times[0]);
+    bool need_clock = pending_game_rotation.timestamp_ns != 0U || diagnostics.count != 0U;
+    for (unsigned int i = 0; i < count; i++)
+        need_clock |= source_times[i] != 0U && *host_times[i] == 0U;
+    if (need_clock)
+    {
+        /* Pair the FIFO clock with the host clock once per new batch. */
+        struct bhi360_system_param_timestamp clocks = { 0 };
+        uint64_t before_mono = bhi3_s_time_ns(CLOCK_MONOTONIC);
+        uint64_t before_ns = bhi3_s_time_ns(CLOCK_REALTIME);
+        int8_t result = bhi360_system_param_get_timestamps(&clocks, &bhy);
+        uint64_t after_ns = bhi3_s_time_ns(CLOCK_REALTIME);
+        uint64_t after_mono = bhi3_s_time_ns(CLOCK_MONOTONIC);
+        uint64_t sensor_now_ns = clocks.cur_ts * BHI3_TIMESTAMP_TICK_NS;
+        const bool have_mono = result == BHI360_OK && before_mono && after_mono >= before_mono;
+        const bool have_utc = before_ns && after_ns >= before_ns;
+        const uint64_t host_now_ns = have_utc ? before_ns + (after_ns - before_ns) / 2U : 0;
+        if (have_mono && have_utc)
+        {
+            bhi3_recovery_clock_ok(&recovery);
+            for (unsigned int i = 0; i < count; i++)
+            {
+                if (source_times[i] != 0U && *host_times[i] == 0U && sensor_now_ns >= source_times[i])
+                {
+                    uint64_t age_ns = sensor_now_ns - source_times[i];
+                    if (age_ns < host_now_ns)
+                        *host_times[i] = host_now_ns - age_ns;
+                }
+            }
+            pthread_mutex_lock(&ctx.lock);
+            if (bias_needs_timestamp && bhi3_s_datas.gyro_bias_unix_ns != 0U)
+                ctx.debug_counts.bias_timestamped++;
+            for (uint16_t i = 0; i < diagnostics.count; i++)
+            {
+                struct bhi3_s_diagnostic record = diagnostics.records[i];
+                const uint64_t ts_ns = record.timestamp_ns;
+                if (ts_ns > sensor_now_ns || sensor_now_ns - ts_ns >= host_now_ns)
+                {
+                    ctx.debug_counts.clock_rejected++;
+                    diagnostics.dropped++;
+                    continue;
+                }
+                record.timestamp_ns = host_now_ns - (sensor_now_ns - ts_ns);
+                if (ctx.diagnostic_count < BHI3_DIAGNOSTIC_CAPACITY)
+                {
+                    ctx.diagnostics[ctx.diagnostic_count++] = record;
+                    if (record.kind == BHI3_DIAGNOSTIC_BSX)
+                        ctx.debug_counts.bias_queued++;
+                }
+                else
+                    diagnostics.dropped++;
+            }
+            diagnostics.count = 0U;
+            const uint64_t game_ts_ns = pending_game_rotation.timestamp_ns;
+            if (game_ts_ns)
+            {
+                if (game_ts_ns <= sensor_now_ns && sensor_now_ns - game_ts_ns < host_now_ns)
+                {
+                    ctx.game_rotation = pending_game_rotation;
+                    ctx.game_rotation.timestamp_ns = host_now_ns - (sensor_now_ns - game_ts_ns);
+                }
+                else
+                {
+                    ctx.debug_counts.clock_rejected++;
+                    diagnostics.dropped++;
+                }
+                pending_game_rotation.timestamp_ns = 0U;
+            }
+            pthread_mutex_unlock(&ctx.lock);
+
+        }
+        else
+        {
+            pthread_mutex_lock(&ctx.lock);
+            ctx.debug_counts.clock_errors++;
+            pthread_mutex_unlock(&ctx.lock);
+            if (bhi3_recovery_clock_failed(&recovery, bhi3_s_time_ns(CLOCK_MONOTONIC)))
+                bhi3_s_request_recovery(BHI3_REASON_CLOCK,
+                                       result == BHI360_OK ? BHI360_E_TIMEOUT : result);
+            return;
+        }
+    }
+
+    if (diagnostics.dropped)
+    {
+        pthread_mutex_lock(&ctx.lock);
+        ctx.debug_counts.dropped += diagnostics.dropped;
+        pthread_mutex_unlock(&ctx.lock);
+        bhi3_s_log_warning("[BHI3] Dropped %u diagnostic records/samples.\n", diagnostics.dropped);
+        diagnostics.dropped = 0U;
+    }
     pthread_mutex_lock(&ctx.lock);
     ctx.latest_data = bhi3_s_datas;
-    ctx.data_valid = true;
-    ctx.last_error = BHI360_OK;
+    ctx.data_valid = bhi3_s_datas.acc_unix_ns != 0U && bhi3_s_datas.gyro_unix_ns != 0U;
+    if (ctx.data_valid)
+        ctx.last_error = BHI360_OK;
+    const bool recovered = ctx.ready && ctx.data_valid && recovery.awaiting_data;
     pthread_mutex_unlock(&ctx.lock);
+    if (recovered)
+    {
+        recovery.awaiting_data = false;
+        bhi3_s_recovery_event(BHI3_EVENT_RECOVERED, recovery.reason, BHI360_OK);
+    }
 }
 
 static void bhi3_s_report_api_error(int8_t rslt, struct bhi360_dev *dev)
@@ -944,202 +1066,6 @@ static bool bhi3_s_should_continue(void)
     return running;
 }
 
-static float wrap_deg_360(float angle_deg)
-{
-    float wrapped = fmodf(angle_deg, 360.0f);
-
-    if (wrapped < 0.0f)
-    {
-        wrapped += 360.0f;
-    }
-
-    return wrapped;
-}
-
-static float wrap_deg_180(float angle_deg)
-{
-    float wrapped = fmodf(angle_deg + 180.0f, 360.0f);
-
-    if (wrapped < 0.0f)
-    {
-        wrapped += 360.0f;
-    }
-
-    return wrapped - 180.0f;
-}
-
-static void heading_filter_reset(void)
-{
-    heading_ema_initialized = false;
-    heading_ema_sin = 0.0f;
-    heading_ema_cos = 0.0f;
-    last_heading = 0.0f;
-}
-
-static float heading_filter_update(float raw_heading_deg)
-{
-    float normalized = wrap_deg_360(raw_heading_deg);
-    float raw_rad = normalized * DEG_TO_RAD;
-    float sample_sin = sinf(raw_rad);
-    float sample_cos = cosf(raw_rad);
-
-    if (!heading_ema_initialized)
-    {
-        heading_ema_sin = sample_sin;
-        heading_ema_cos = sample_cos;
-        heading_ema_initialized = true;
-    }
-    else
-    {
-        heading_ema_sin += HEADING_EMA_ALPHA_50HZ * (sample_sin - heading_ema_sin);
-        heading_ema_cos += HEADING_EMA_ALPHA_50HZ * (sample_cos - heading_ema_cos);
-    }
-
-    if ((fabsf(heading_ema_sin) < 1e-6f) && (fabsf(heading_ema_cos) < 1e-6f))
-    {
-        return last_heading;
-    }
-
-    last_heading = wrap_deg_360(atan2f(heading_ema_sin, heading_ema_cos) * RAD_TO_DEG);
-    return last_heading;
-}
-
-static void tilt_filter_reset(void)
-{
-    pitch_ema_initialized = false;
-    pitch_ema_sin = 0.0f;
-    pitch_ema_cos = 0.0f;
-    last_pitch = 0.0f;
-
-    roll_ema_initialized = false;
-    roll_ema_sin = 0.0f;
-    roll_ema_cos = 0.0f;
-    last_roll = 0.0f;
-}
-
-static float tilt_filter_update(float raw_angle_deg,
-                                bool *initialized,
-                                float *ema_sin,
-                                float *ema_cos,
-                                float *last_angle_deg)
-{
-    float normalized = wrap_deg_180(raw_angle_deg);
-    float raw_rad = normalized * DEG_TO_RAD;
-    float sample_sin = sinf(raw_rad);
-    float sample_cos = cosf(raw_rad);
-
-    if (!(*initialized))
-    {
-        *ema_sin = sample_sin;
-        *ema_cos = sample_cos;
-        *initialized = true;
-    }
-    else
-    {
-        *ema_sin += TILT_EMA_ALPHA_50HZ * (sample_sin - *ema_sin);
-        *ema_cos += TILT_EMA_ALPHA_50HZ * (sample_cos - *ema_cos);
-    }
-
-    if ((fabsf(*ema_sin) < 1e-6f) && (fabsf(*ema_cos) < 1e-6f))
-    {
-        return *last_angle_deg;
-    }
-
-    *last_angle_deg = wrap_deg_180(atan2f(*ema_sin, *ema_cos) * RAD_TO_DEG);
-    return *last_angle_deg;
-}
-
-static void motion_detector_reset(void)
-{
-    motion_state_moving = false;
-    motion_on_streak = 0U;
-    motion_off_streak = 0U;
-    memset(motion_smooth_window, 0, sizeof(motion_smooth_window));
-    motion_smooth_index = 0U;
-    motion_smooth_count = 0U;
-    motion_smooth_sum = 0U;
-    bhi3_s_datas.moving = 0U;
-}
-
-static void motion_detector_update(void)
-{
-    float linear_acc_norm;
-    float gyro_norm;
-    bool detect_on;
-    bool detect_off;
-    uint8_t motion_sample;
-
-    linear_acc_norm = sqrtf(
-        (bhi3_s_datas.linear_acc_x * bhi3_s_datas.linear_acc_x) +
-        (bhi3_s_datas.linear_acc_y * bhi3_s_datas.linear_acc_y) +
-        (bhi3_s_datas.linear_acc_z * bhi3_s_datas.linear_acc_z));
-    gyro_norm = sqrtf(
-        (bhi3_s_datas.gyro_x_raw * bhi3_s_datas.gyro_x_raw) +
-        (bhi3_s_datas.gyro_y_raw * bhi3_s_datas.gyro_y_raw) +
-        (bhi3_s_datas.gyro_z_raw * bhi3_s_datas.gyro_z_raw));
-
-    detect_on = (linear_acc_norm >= BHI3_MOTION_LACC_ON_G) ||
-                (gyro_norm >= BHI3_MOTION_GYRO_ON_RAD_S);
-    detect_off = (linear_acc_norm <= BHI3_MOTION_LACC_OFF_G) &&
-                 (gyro_norm <= BHI3_MOTION_GYRO_OFF_RAD_S);
-
-    if (motion_state_moving)
-    {
-        motion_on_streak = 0U;
-        if (detect_off)
-        {
-            if (motion_off_streak < BHI3_MOTION_OFF_COUNT)
-            {
-                motion_off_streak++;
-            }
-            if (motion_off_streak >= BHI3_MOTION_OFF_COUNT)
-            {
-                motion_state_moving = false;
-            }
-        }
-        else
-        {
-            motion_off_streak = 0U;
-        }
-    }
-    else
-    {
-        motion_off_streak = 0U;
-        if (detect_on)
-        {
-            if (motion_on_streak < BHI3_MOTION_ON_COUNT)
-            {
-                motion_on_streak++;
-            }
-            if (motion_on_streak >= BHI3_MOTION_ON_COUNT)
-            {
-                motion_state_moving = true;
-            }
-        }
-        else
-        {
-            motion_on_streak = 0U;
-        }
-    }
-
-    motion_sample = motion_state_moving ? 1U : 0U;
-    if (motion_smooth_count < BHI3_MOTION_SMOOTH_WINDOW_SAMPLES)
-    {
-        motion_smooth_window[motion_smooth_index] = motion_sample;
-        motion_smooth_sum += motion_sample;
-        motion_smooth_count++;
-    }
-    else
-    {
-        motion_smooth_sum -= motion_smooth_window[motion_smooth_index];
-        motion_smooth_window[motion_smooth_index] = motion_sample;
-        motion_smooth_sum += motion_sample;
-    }
-
-    motion_smooth_index = (motion_smooth_index + 1U) % BHI3_MOTION_SMOOTH_WINDOW_SAMPLES;
-    bhi3_s_datas.moving = ((motion_smooth_sum * 2U) >= motion_smooth_count) ? 1U : 0U;
-}
-
 static uint64_t bhi3_s_time_ns(clockid_t clock_id)
 {
     struct timespec ts;
@@ -1159,674 +1085,7 @@ static uint64_t bhi3_s_sensor_timestamp(const struct bhi360_fifo_parse_data_info
         return 0U;
     }
 
-    return (*callback_info->time_stamp) * UINT64_C(15625);
-}
-
-static uint64_t bhi3_s_sample_time_ns(const struct bhi360_fifo_parse_data_info *callback_info)
-{
-    uint64_t ts_ns = bhi3_s_sensor_timestamp(callback_info);
-
-    if (ts_ns != 0U)
-    {
-        return ts_ns;
-    }
-
-    return bhi3_s_time_ns(CLOCK_MONOTONIC);
-}
-
-
-static int8_t bhi3_s_raw_log_open(const char *requested_path)
-{
-    int path_len;
-    int written;
-    int err_no;
-    time_t now_sec;
-    struct tm now_tm;
-    int8_t rslt = BHI360_OK;
-
-    pthread_mutex_lock(&raw_log_lock);
-
-    if (raw_log_ctx.fp != NULL)
-    {
-        fflush(raw_log_ctx.fp);
-        fclose(raw_log_ctx.fp);
-    }
-
-    raw_log_ctx.fp = NULL;
-    raw_log_ctx.enabled = true;
-    raw_log_ctx.seq = 0U;
-    raw_log_ctx.last_flush_mono_ns = 0U;
-    raw_log_ctx.path[0] = '\0';
-
-    if ((requested_path != NULL) && (requested_path[0] != '\0'))
-    {
-        written = snprintf(raw_log_ctx.path, sizeof(raw_log_ctx.path), "%s", requested_path);
-        if ((written <= 0) || ((size_t)written >= sizeof(raw_log_ctx.path)))
-        {
-            bhi3_s_log_error(
-                "[BHI3] Invalid raw log path length: %d (max %zu)\n",
-                written,
-                sizeof(raw_log_ctx.path) - 1U);
-            rslt = BHI360_E_NULL_PTR;
-            goto raw_log_open_exit;
-        }
-    }
-    else
-    {
-        if ((mkdir("log", 0755) != 0) && (errno != EEXIST))
-        {
-            err_no = errno;
-            bhi3_s_log_error(
-                "[BHI3] Failed to create log directory 'log' (errno=%d: %s)\n",
-                err_no,
-                strerror(err_no));
-        }
-        if ((mkdir("log/bhi3", 0755) != 0) && (errno != EEXIST))
-        {
-            err_no = errno;
-            bhi3_s_log_error(
-                "[BHI3] Failed to create log directory 'log/bhi3' (errno=%d: %s)\n",
-                err_no,
-                strerror(err_no));
-        }
-
-        now_sec = (time_t)(bhi3_s_time_ns(CLOCK_REALTIME) / NS_PER_SEC);
-        if ((now_sec == (time_t)0) || (localtime_r(&now_sec, &now_tm) == NULL))
-        {
-            written = snprintf(raw_log_ctx.path, sizeof(raw_log_ctx.path), "log/bhi3/bhi3_raw_%ld.csv", (long)time(NULL));
-        }
-        else
-        {
-            written = snprintf(raw_log_ctx.path,
-                               sizeof(raw_log_ctx.path),
-                               "log/bhi3/bhi3_raw_%04d-%02d-%02d_%02d-%02d-%02d.csv",
-                               now_tm.tm_year + 1900,
-                               now_tm.tm_mon + 1,
-                               now_tm.tm_mday,
-                               now_tm.tm_hour,
-                               now_tm.tm_min,
-                               now_tm.tm_sec);
-        }
-
-        if ((written <= 0) || ((size_t)written >= sizeof(raw_log_ctx.path)))
-        {
-            bhi3_s_log_error("[BHI3] Failed to generate default raw log path.\n");
-            rslt = BHI360_E_NULL_PTR;
-            goto raw_log_open_exit;
-        }
-    }
-
-    raw_log_ctx.fp = fopen(raw_log_ctx.path, "w");
-    if (raw_log_ctx.fp == NULL)
-    {
-        err_no = errno;
-        bhi3_s_log_error(
-            "[BHI3] Cannot open raw log '%s' (errno=%d: %s)\n",
-            raw_log_ctx.path,
-            err_no,
-            strerror(err_no));
-        rslt = BHI360_E_IO;
-        goto raw_log_open_exit;
-    }
-
-    setvbuf(raw_log_ctx.fp, NULL, _IOLBF, 0);
-
-    path_len = fprintf(raw_log_ctx.fp,
-                       "seq,host_unix_ns,host_mono_ns,baro_sensor_ts_ns,ori_sensor_ts_ns,lacc_sensor_ts_ns,"
-                       "gra_sensor_ts_ns,gyro_sensor_ts_ns,heading_filtered_deg,heading_raw_deg,"
-                       "pitch_filtered_deg,pitch_raw_deg,roll_filtered_deg,roll_raw_deg,orientation_accuracy,"
-                       "acc_x_g,acc_y_g,acc_z_g,acc_accuracy,acc_x_raw_g,acc_y_raw_g,"
-                       "acc_z_raw_g,acc_rms_norm_g,linear_acc_x_g,linear_acc_y_g,linear_acc_z_g,"
-                       "linear_acc_accuracy,moving,gravity_x_g,gravity_y_g,gravity_z_g,gravity_accuracy,gyro_x_rad_s,"
-                       "gyro_y_rad_s,gyro_z_rad_s,gyro_integral_x_rad,gyro_integral_y_rad,gyro_integral_z_rad,"
-                       "gyro_accuracy,baro_raw_hpa\n");
-    if (path_len < 0)
-    {
-        bhi3_s_log_error("[BHI3] Failed to write raw log CSV header.\n");
-        fclose(raw_log_ctx.fp);
-        raw_log_ctx.fp = NULL;
-        rslt = BHI360_E_IO;
-        goto raw_log_open_exit;
-    }
-
-    fflush(raw_log_ctx.fp);
-    raw_log_ctx.last_flush_mono_ns = bhi3_s_time_ns(CLOCK_MONOTONIC);
-
-raw_log_open_exit:
-    if (rslt != BHI360_OK)
-    {
-        raw_log_ctx.enabled = false;
-        raw_log_ctx.seq = 0U;
-        raw_log_ctx.last_flush_mono_ns = 0U;
-        raw_log_ctx.path[0] = '\0';
-        if (raw_log_ctx.fp != NULL)
-        {
-            fclose(raw_log_ctx.fp);
-            raw_log_ctx.fp = NULL;
-        }
-    }
-
-    pthread_mutex_unlock(&raw_log_lock);
-
-    return rslt;
-}
-
-static void bhi3_s_raw_log_write_row(void)
-{
-    uint64_t host_unix_ns;
-    uint64_t host_mono_ns;
-    int ret;
-
-    pthread_mutex_lock(&raw_log_lock);
-
-    if (!raw_log_ctx.enabled || (raw_log_ctx.fp == NULL))
-    {
-        pthread_mutex_unlock(&raw_log_lock);
-        return;
-    }
-
-    host_unix_ns = bhi3_s_time_ns(CLOCK_REALTIME);
-    host_mono_ns = bhi3_s_time_ns(CLOCK_MONOTONIC);
-
-    ret = fprintf(raw_log_ctx.fp,
-                  "%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64
-                  ",%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%u,%.6f,%.6f,%.6f,%u,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%u,%u,%.6f,%.6f,"
-                  "%.6f,%u,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%u,%.6f\n",
-                  raw_log_ctx.seq++,
-                  host_unix_ns,
-                  host_mono_ns,
-                  ts_baro_sensor_ns,
-                  ts_ori_sensor_ns,
-                  ts_lacc_sensor_ns,
-                  ts_gra_sensor_ns,
-                  ts_gyro_sensor_ns,
-                  bhi3_s_datas.heading,
-                  bhi3_s_datas.heading_raw,
-                  bhi3_s_datas.pitch,
-                  bhi3_s_datas.pitch_raw,
-                  bhi3_s_datas.roll,
-                  bhi3_s_datas.roll_raw,
-                  (unsigned int)bhi3_s_datas.orientation_accuracy,
-                  bhi3_s_datas.acc_x,
-                  bhi3_s_datas.acc_y,
-                  bhi3_s_datas.acc_z,
-                  (unsigned int)bhi3_s_datas.acc_accuracy,
-                  bhi3_s_datas.acc_x_raw,
-                  bhi3_s_datas.acc_y_raw,
-                  bhi3_s_datas.acc_z_raw,
-                  bhi3_s_datas.acc_rms_norm,
-                  bhi3_s_datas.linear_acc_x,
-                  bhi3_s_datas.linear_acc_y,
-                  bhi3_s_datas.linear_acc_z,
-                  (unsigned int)bhi3_s_datas.linear_acc_accuracy,
-                  (unsigned int)bhi3_s_datas.moving,
-                  bhi3_s_datas.gravity_x,
-                  bhi3_s_datas.gravity_y,
-                  bhi3_s_datas.gravity_z,
-                  (unsigned int)bhi3_s_datas.gravity_accuracy,
-                  bhi3_s_datas.gyro_x_raw,
-                  bhi3_s_datas.gyro_y_raw,
-                  bhi3_s_datas.gyro_z_raw,
-                  bhi3_s_datas.gyro_x,
-                  bhi3_s_datas.gyro_y,
-                  bhi3_s_datas.gyro_z,
-                  (unsigned int)bhi3_s_datas.gyro_accuracy,
-                  bhi3_s_datas.pressure_raw);
-    if (ret < 0)
-    {
-        bhi3_s_log_error("[BHI3] Failed to write raw log row. Disabling raw log.\n");
-        if (raw_log_ctx.fp != NULL)
-        {
-            fflush(raw_log_ctx.fp);
-            fclose(raw_log_ctx.fp);
-            raw_log_ctx.fp = NULL;
-        }
-        raw_log_ctx.enabled = false;
-        raw_log_ctx.seq = 0U;
-        raw_log_ctx.last_flush_mono_ns = 0U;
-        raw_log_ctx.path[0] = '\0';
-        pthread_mutex_unlock(&raw_log_lock);
-        return;
-    }
-
-    if ((raw_log_ctx.last_flush_mono_ns == 0U) || ((host_mono_ns - raw_log_ctx.last_flush_mono_ns) >= NS_PER_SEC))
-    {
-        fflush(raw_log_ctx.fp);
-        raw_log_ctx.last_flush_mono_ns = host_mono_ns;
-    }
-
-    pthread_mutex_unlock(&raw_log_lock);
-}
-
-static void bhi3_s_raw_log_close(void)
-{
-    pthread_mutex_lock(&raw_log_lock);
-
-    if (raw_log_ctx.fp != NULL)
-    {
-        fflush(raw_log_ctx.fp);
-        fclose(raw_log_ctx.fp);
-        raw_log_ctx.fp = NULL;
-    }
-
-    raw_log_ctx.enabled = false;
-    raw_log_ctx.seq = 0U;
-    raw_log_ctx.last_flush_mono_ns = 0U;
-    raw_log_ctx.path[0] = '\0';
-
-    pthread_mutex_unlock(&raw_log_lock);
-}
-
-static int8_t bhi3_s_calib_prepare_directory(void)
-{
-    int err_no;
-
-    if ((mkdir("log", 0755) != 0) && (errno != EEXIST))
-    {
-        err_no = errno;
-        bhi3_s_log_error(
-            "[BHI3] Failed to create 'log' directory for calibration files (errno=%d: %s)\n",
-            err_no,
-            strerror(err_no));
-        return BHI360_E_IO;
-    }
-
-    if ((mkdir(BHI3_CALIB_DIR, 0755) != 0) && (errno != EEXIST))
-    {
-        err_no = errno;
-        bhi3_s_log_error(
-            "[BHI3] Failed to create '%s' directory for calibration files (errno=%d: %s)\n",
-            BHI3_CALIB_DIR,
-            err_no,
-            strerror(err_no));
-        return BHI360_E_IO;
-    }
-
-    return BHI360_OK;
-}
-
-static int8_t bhi3_s_calib_read_file(const char *path, uint8_t *buffer, uint32_t max_len, uint32_t *actual_len)
-{
-    FILE *file;
-    long file_size;
-    size_t read_size;
-
-    if ((path == NULL) || (buffer == NULL) || (actual_len == NULL))
-    {
-        return BHI360_E_NULL_PTR;
-    }
-
-    file = fopen(path, "rb");
-    if (file == NULL)
-    {
-        return BHI360_E_IO;
-    }
-
-    if (fseek(file, 0, SEEK_END) != 0)
-    {
-        fclose(file);
-        return BHI360_E_IO;
-    }
-
-    file_size = ftell(file);
-    if ((file_size < 0) || ((uint32_t)file_size > max_len))
-    {
-        fclose(file);
-        return BHI360_E_BUFFER;
-    }
-
-    if (fseek(file, 0, SEEK_SET) != 0)
-    {
-        fclose(file);
-        return BHI360_E_IO;
-    }
-
-    if (file_size == 0)
-    {
-        fclose(file);
-        *actual_len = 0U;
-        return BHI360_OK;
-    }
-
-    read_size = fread(buffer, sizeof(uint8_t), (size_t)file_size, file);
-    fclose(file);
-    if (read_size != (size_t)file_size)
-    {
-        return BHI360_E_IO;
-    }
-
-    *actual_len = (uint32_t)file_size;
-    return BHI360_OK;
-}
-
-static int8_t bhi3_s_calib_write_file(const char *path, const uint8_t *buffer, uint32_t actual_len)
-{
-    FILE *file;
-    size_t written_size;
-    int8_t rslt;
-
-    if ((path == NULL) || (buffer == NULL))
-    {
-        return BHI360_E_NULL_PTR;
-    }
-
-    if (actual_len == 0U)
-    {
-        return BHI360_E_INVALID_PARAM;
-    }
-
-    rslt = bhi3_s_calib_prepare_directory();
-    if (rslt != BHI360_OK)
-    {
-        return rslt;
-    }
-
-    file = fopen(path, "wb");
-    if (file == NULL)
-    {
-        return BHI360_E_IO;
-    }
-
-    written_size = fwrite(buffer, sizeof(uint8_t), actual_len, file);
-    fclose(file);
-    if (written_size != actual_len)
-    {
-        return BHI360_E_IO;
-    }
-
-    return BHI360_OK;
-}
-
-static const char *bhi3_s_calib_profile_path(uint8_t phys_sensor_id)
-{
-    switch (phys_sensor_id)
-    {
-        case BHI360_PHYS_SENSOR_ID_ACCELEROMETER:
-            return BHI3_CALIB_ACC_FILE;
-        case BHI360_PHYS_SENSOR_ID_GYROSCOPE:
-            return BHI3_CALIB_GYRO_FILE;
-        case BHI360_PHYS_SENSOR_ID_MAGNETOMETER:
-            return BHI3_CALIB_MAG_FILE;
-        default:
-            return NULL;
-    }
-}
-
-static const char *bhi3_s_calib_profile_label(uint8_t phys_sensor_id)
-{
-    switch (phys_sensor_id)
-    {
-        case BHI360_PHYS_SENSOR_ID_ACCELEROMETER:
-            return "accelerometer profile";
-        case BHI360_PHYS_SENSOR_ID_GYROSCOPE:
-            return "gyroscope profile";
-        case BHI360_PHYS_SENSOR_ID_MAGNETOMETER:
-            return "magnetometer profile";
-        default:
-            return NULL;
-    }
-}
-
-static uint16_t bhi3_s_calib_param_id(uint8_t phys_sensor_id)
-{
-    if (phys_sensor_id > BHI3_BSX_BLOCK_NUMBER_MASK)
-    {
-        return 0U;
-    }
-
-    return (uint16_t)(BHI360_BSX_CALIBRATE_STATE_BASE | phys_sensor_id);
-}
-
-static int8_t bhi3_s_set_bsx_state_from_blob(uint16_t param_id, const uint8_t *state_data, uint32_t state_len)
-{
-    bhi360_bsx_algo_param_state_exg bsx_state_exg[BHI360_BSX_STATE_MAX_BLOCKS] = { { 0 } };
-    uint32_t pos = 0U;
-    uint16_t block = 0U;
-    uint32_t remaining;
-
-    if (state_data == NULL)
-    {
-        return BHI360_E_NULL_PTR;
-    }
-
-    if ((state_len == 0U) || (state_len > BHI3_BSX_MAX_PAYLOAD_BYTES) || (state_len > UINT16_MAX))
-    {
-        return BHI360_E_BUFFER;
-    }
-
-    while ((pos < state_len) && (block < BHI360_BSX_STATE_MAX_BLOCKS))
-    {
-        remaining = state_len - pos;
-        bsx_state_exg[block].block_info = (uint8_t)(block & BHI3_BSX_BLOCK_NUMBER_MASK);
-        if (remaining <= BHI360_BSX_STATE_BLOCK_LEN)
-        {
-            bsx_state_exg[block].block_info |= BHI360_BSX_STATE_TRANSFER_COMPLETE;
-            bsx_state_exg[block].block_len = (uint8_t)remaining;
-        }
-        else
-        {
-            bsx_state_exg[block].block_len = BHI360_BSX_STATE_BLOCK_LEN;
-        }
-
-        bsx_state_exg[block].struct_len = (uint16_t)state_len;
-        memcpy(bsx_state_exg[block].state_data, &state_data[pos], bsx_state_exg[block].block_len);
-        pos += bsx_state_exg[block].block_len;
-        block++;
-    }
-
-    if (pos < state_len)
-    {
-        return BHI360_E_BUFFER;
-    }
-
-    return bhi360_bsx_algo_param_set_bsx_states(param_id, bsx_state_exg, &bhy);
-}
-
-static int8_t bhi3_s_get_bsx_state_to_blob(uint16_t param_id, uint8_t *state_data, uint32_t max_len, uint32_t *actual_len)
-{
-    bhi360_bsx_algo_param_state_exg bsx_state_exg[BHI360_BSX_STATE_MAX_BLOCKS] = { { 0 } };
-    uint32_t reported_len = 0U;
-    uint32_t copied_len = 0U;
-    int8_t rslt;
-    uint8_t block_len;
-
-    if ((state_data == NULL) || (actual_len == NULL))
-    {
-        return BHI360_E_NULL_PTR;
-    }
-
-    rslt = bhi360_bsx_algo_param_get_bsx_states(param_id, bsx_state_exg, sizeof(bsx_state_exg), &reported_len, &bhy);
-    if (rslt != BHI360_OK)
-    {
-        return rslt;
-    }
-
-    if (reported_len > max_len)
-    {
-        return BHI360_E_BUFFER;
-    }
-
-    for (uint16_t block = 0U; block < BHI360_BSX_STATE_MAX_BLOCKS; block++)
-    {
-        block_len = bsx_state_exg[block].block_len;
-        if (block_len > BHI360_BSX_STATE_BLOCK_LEN)
-        {
-            return BHI360_E_INVALID_PARAM;
-        }
-        if ((copied_len + block_len) > max_len)
-        {
-            return BHI360_E_BUFFER;
-        }
-
-        memcpy(&state_data[copied_len], bsx_state_exg[block].state_data, block_len);
-        copied_len += block_len;
-
-        if ((block_len == 0U) || ((bsx_state_exg[block].block_info & BHI360_BSX_STATE_TRANSFER_COMPLETE) != 0U))
-        {
-            break;
-        }
-    }
-
-    if ((reported_len != 0U) && (reported_len <= copied_len))
-    {
-        *actual_len = reported_len;
-    }
-    else
-    {
-        *actual_len = copied_len;
-    }
-
-    return BHI360_OK;
-}
-
-static int8_t bhi3_s_restore_param_from_file(uint16_t param_id,
-                                            const char *path,
-                                            const char *label,
-                                            bool missing_is_ok)
-{
-    uint8_t state_data[BHI3_BSX_MAX_PAYLOAD_BYTES] = { 0 };
-    uint32_t actual_len = 0U;
-    int8_t rslt;
-
-    if ((path == NULL) || (label == NULL))
-    {
-        return BHI360_E_NULL_PTR;
-    }
-
-    if ((access(path, F_OK) != 0) && missing_is_ok)
-    {
-        return BHI360_OK;
-    }
-
-    rslt = bhi3_s_calib_read_file(path, state_data, sizeof(state_data), &actual_len);
-    if (rslt != BHI360_OK)
-    {
-        bhi3_s_log_error("[BHI3] Failed to read %s from '%s' (err=%d)\n", label, path, rslt);
-        return rslt;
-    }
-
-    if (actual_len == 0U)
-    {
-        bhi3_s_log_error("[BHI3] %s file '%s' is empty.\n", label, path);
-        return BHI360_E_INVALID_PARAM;
-    }
-
-    rslt = bhi3_s_set_bsx_state_from_blob(param_id, state_data, actual_len);
-    if (rslt == BHI360_OK)
-    {
-        bhi3_s_log_info("[BHI3] Restored %s from '%s' (%" PRIu32 " bytes).\n", label, path, actual_len);
-    }
-    else
-    {
-        bhi3_s_report_api_error(rslt, &bhy);
-        bhi3_s_log_error("[BHI3] Failed to restore %s from '%s' (err=%d)\n", label, path, rslt);
-    }
-
-    return rslt;
-}
-
-static int8_t bhi3_s_save_param_to_file(uint16_t param_id, const char *path, const char *label)
-{
-    uint8_t state_data[BHI3_BSX_MAX_PAYLOAD_BYTES] = { 0 };
-    uint32_t actual_len = 0U;
-    int8_t rslt;
-
-    if ((path == NULL) || (label == NULL))
-    {
-        return BHI360_E_NULL_PTR;
-    }
-
-    rslt = bhi3_s_get_bsx_state_to_blob(param_id, state_data, sizeof(state_data), &actual_len);
-    if (rslt != BHI360_OK)
-    {
-        bhi3_s_report_api_error(rslt, &bhy);
-        bhi3_s_log_error("[BHI3] Failed to read %s from device (err=%d)\n", label, rslt);
-        return rslt;
-    }
-
-    rslt = bhi3_s_calib_write_file(path, state_data, actual_len);
-    if (rslt != BHI360_OK)
-    {
-        bhi3_s_log_error("[BHI3] Failed to write %s to '%s' (err=%d)\n", label, path, rslt);
-        return rslt;
-    }
-
-    bhi3_s_log_info("[BHI3] Saved %s to '%s' (%" PRIu32 " bytes).\n", label, path, actual_len);
-    return BHI360_OK;
-}
-
-static void bhi3_s_restore_calibration_profiles(void)
-{
-    static const uint8_t phys_sensors[] = {
-        BHI360_PHYS_SENSOR_ID_ACCELEROMETER,
-        BHI360_PHYS_SENSOR_ID_GYROSCOPE,
-        BHI360_PHYS_SENSOR_ID_MAGNETOMETER,
-    };
-    int8_t rslt;
-
-    rslt = bhi3_s_calib_prepare_directory();
-    if (rslt != BHI360_OK)
-    {
-        return;
-    }
-
-    for (uint8_t idx = 0U; idx < (uint8_t)(sizeof(phys_sensors) / sizeof(phys_sensors[0])); idx++)
-    {
-        uint8_t phys_sensor_id = phys_sensors[idx];
-        const char *path = bhi3_s_calib_profile_path(phys_sensor_id);
-        const char *label = bhi3_s_calib_profile_label(phys_sensor_id);
-        uint16_t param_id = bhi3_s_calib_param_id(phys_sensor_id);
-        if ((path == NULL) || (label == NULL) || (param_id == 0U))
-        {
-            continue;
-        }
-
-        (void)bhi3_s_restore_param_from_file(param_id, path, label, true);
-    }
-}
-
-static void bhi3_s_try_save_calibration_profile(uint8_t phys_sensor_id, uint8_t accuracy)
-{
-    uint8_t slot;
-    int8_t rslt;
-    const char *path = bhi3_s_calib_profile_path(phys_sensor_id);
-    const char *label = bhi3_s_calib_profile_label(phys_sensor_id);
-    uint16_t param_id = bhi3_s_calib_param_id(phys_sensor_id);
-
-    if ((accuracy != BHI3_CALIB_COMPLETED) || (path == NULL) || (label == NULL) || (param_id == 0U))
-    {
-        return;
-    }
-
-    switch (phys_sensor_id)
-    {
-        case BHI360_PHYS_SENSOR_ID_ACCELEROMETER:
-            slot = BHI3_CALIB_SLOT_ACC;
-            break;
-        case BHI360_PHYS_SENSOR_ID_GYROSCOPE:
-            slot = BHI3_CALIB_SLOT_GYRO;
-            break;
-        case BHI360_PHYS_SENSOR_ID_MAGNETOMETER:
-            slot = BHI3_CALIB_SLOT_MAG;
-            break;
-        default:
-            return;
-    }
-
-    if (calib_update_flags[slot] != BHI3_CALIB_DIRTY)
-    {
-        return;
-    }
-
-    rslt = bhi3_s_save_param_to_file(param_id, path, label);
-    if (rslt == BHI360_OK)
-    {
-        calib_update_flags[slot] = 0U;
-    }
-    else
-    {
-        return;
-    }
+    return (*callback_info->time_stamp) * BHI3_TIMESTAMP_TICK_NS;
 }
 
 static int8_t bhi3_s_set_sensor_rate_with_fallback(uint8_t sensor_id,
@@ -1841,7 +1100,7 @@ static int8_t bhi3_s_set_sensor_rate_with_fallback(uint8_t sensor_id,
         return BHI360_E_NULL_PTR;
     }
 
-    sensor_conf->latency = 0;
+    sensor_conf->latency = ctx.fifo_latency_ms;
     sensor_conf->sample_rate = primary_rate;
     rslt = bhi360_virtual_sensor_conf_param_set_cfg(sensor_id, sensor_conf, &bhy);
     if (rslt == BHI360_OK)
@@ -1873,30 +1132,21 @@ static int8_t bhi3_s_set_sensor_rate_with_fallback(uint8_t sensor_id,
 
 static void bhi3_s_reset_local_data(void)
 {
-    bhi3_s_raw_log_close();
-
-    orientation_accuracy_state = 0U;
-    acc_accuracy_state = 0U;
-    gravity_accuracy_state = 0U;
-    linear_acc_accuracy_state = 0U;
-    gyro_accuracy_state = 0U;
-    mag_accuracy_state = 0U;
-    memset(calib_update_flags, 0, sizeof(calib_update_flags));
-
-    ts_ori_sensor_ns = 0U;
-    ts_lacc_sensor_ns = 0U;
-    ts_gra_sensor_ns = 0U;
+    ts_acc_sensor_ns = 0U;
+    ts_mag_sensor_ns = 0U;
     ts_gyro_sensor_ns = 0U;
     ts_baro_sensor_ns = 0U;
+    ts_temperature_sensor_ns = ts_gyro_bias_sensor_ns = 0U;
+    pending_game_rotation.timestamp_ns = 0U;
+    memset(&diagnostics, 0, sizeof(diagnostics));
+    pressure_window = (struct bhi3_s_pressure_window){ 0 };
 
     memset(&bhi3_s_datas, 0, sizeof(bhi3_s_datas));
     bhi3_s_datas.pressure_raw = NAN;
     bhi3_s_datas.pressure = NAN;
-    memset(&acc_window, 0, sizeof(acc_window));
+    bhi3_s_datas.temperature = NAN;
+    bhi3_s_datas.humidity = NAN;
     memset(&gyro_window, 0, sizeof(gyro_window));
-    heading_filter_reset();
-    tilt_filter_reset();
-    motion_detector_reset();
 }
 
 static int8_t upload_firmware(uint8_t boot_stat, struct bhi360_dev *dev)
@@ -1941,252 +1191,73 @@ static int8_t upload_firmware(uint8_t boot_stat, struct bhi360_dev *dev)
     return BHI360_OK;
 }
 
-static void parse_euler_data(const struct bhi360_fifo_parse_data_info *callback_info, void *callback_ref)
-{
-    (void)callback_ref;
-    struct bhi360_event_data_orientation data;
-    float raw_heading;
-    float raw_pitch;
-    float raw_roll;
-
-    if (!callback_info || (callback_info->data_size != 7U))
-    {
-        return;
-    }
-
-    bhi360_event_data_parse_orientation(callback_info->data_ptr, &data);
-    raw_heading = wrap_deg_360(data.heading * 360.0f / 32768.0f);
-    raw_pitch = wrap_deg_180(data.pitch * 360.0f / 32768.0f);
-    raw_roll = wrap_deg_180(data.roll * 360.0f / 32768.0f);
-    bhi3_s_datas.heading_raw = raw_heading;
-    bhi3_s_datas.heading = heading_filter_update(raw_heading);
-    bhi3_s_datas.pitch_raw = raw_pitch;
-    bhi3_s_datas.roll_raw = raw_roll;
-    bhi3_s_datas.pitch = tilt_filter_update(raw_pitch,
-                                            &pitch_ema_initialized,
-                                            &pitch_ema_sin,
-                                            &pitch_ema_cos,
-                                            &last_pitch);
-    bhi3_s_datas.roll = tilt_filter_update(raw_roll,
-                                           &roll_ema_initialized,
-                                           &roll_ema_sin,
-                                           &roll_ema_cos,
-                                           &last_roll);
-    bhi3_s_datas.orientation_accuracy = orientation_accuracy_state;
-    ts_ori_sensor_ns = bhi3_s_sensor_timestamp(callback_info);
-}
-
 static void parse_acc_data(const struct bhi360_fifo_parse_data_info *callback_info, void *callback_ref)
 {
     (void)callback_ref;
+    if (!callback_info || callback_info->data_size != 7U)
+        return;
+    const uint64_t timestamp_ns = bhi3_s_sensor_timestamp(callback_info);
+    if (!timestamp_ns || timestamp_ns == ts_acc_sensor_ns)
+        return;
     struct bhi360_event_data_xyz data;
-    float scaling_factor = SCALING_FACTOR_INVALID_LIMIT;
-    float raw_x;
-    float raw_y;
-    float raw_z;
-    float mean_count;
-    uint64_t sample_ts_ns;
-
-    if (!callback_info)
-    {
-        bhi3_s_log_error("Null reference\r\n");
-        return;
-    }
-    if (callback_info->data_size != 7U)
-    {
-        return;
-    }
-
     bhi360_event_data_parse_xyz(callback_info->data_ptr, &data);
-    scaling_factor = get_sensor_dynamic_range_scaling(callback_info->sensor_id, (float)BHI3_ACC_RANGE_G);
-    raw_x = data.x * scaling_factor;
-    raw_y = data.y * scaling_factor;
-    raw_z = data.z * scaling_factor;
-    sample_ts_ns = bhi3_s_sample_time_ns(callback_info);
-
-    bhi3_s_datas.acc_x_raw = raw_x;
-    bhi3_s_datas.acc_y_raw = raw_y;
-    bhi3_s_datas.acc_z_raw = raw_z;
-
-    if (!acc_window.initialized)
-    {
-        acc_window.initialized = true;
-        acc_window.window_start_ns = sample_ts_ns;
-    }
-    else if ((sample_ts_ns > acc_window.window_start_ns) &&
-             ((sample_ts_ns - acc_window.window_start_ns) >= BHI3_WINDOW_NS))
-    {
-        acc_window.window_start_ns = sample_ts_ns;
-        acc_window.sum_x = 0.0f;
-        acc_window.sum_y = 0.0f;
-        acc_window.sum_z = 0.0f;
-        acc_window.sum_norm_sq = 0.0f;
-        acc_window.count = 0U;
-    }
-
-    acc_window.sum_x += raw_x;
-    acc_window.sum_y += raw_y;
-    acc_window.sum_z += raw_z;
-    acc_window.sum_norm_sq += (raw_x * raw_x) + (raw_y * raw_y) + (raw_z * raw_z);
-    acc_window.count += 1U;
-
-    mean_count = (float)acc_window.count;
-    bhi3_s_datas.acc_x = acc_window.sum_x / mean_count;
-    bhi3_s_datas.acc_y = acc_window.sum_y / mean_count;
-    bhi3_s_datas.acc_z = acc_window.sum_z / mean_count;
-    bhi3_s_datas.acc_rms_norm = sqrtf(acc_window.sum_norm_sq / mean_count);
-    bhi3_s_datas.acc_accuracy = acc_accuracy_state;
-}
-
-static void parse_gravity_data(const struct bhi360_fifo_parse_data_info *callback_info, void *callback_ref)
-{
-    (void)callback_ref;
-    struct bhi360_event_data_xyz data;
-    float scaling_factor = SCALING_FACTOR_INVALID_LIMIT;
-
-    if (!callback_info)
-    {
-        bhi3_s_log_error("Null reference\r\n");
-        return;
-    }
-    if (callback_info->data_size != 7U)
-    {
-        return;
-    }
-
-    bhi360_event_data_parse_xyz(callback_info->data_ptr, &data);
-    scaling_factor = (float)BHI360_ACCEL_8G / 32768.0f;
-    bhi3_s_datas.gravity_x = data.x * scaling_factor;
-    bhi3_s_datas.gravity_y = data.y * scaling_factor;
-    bhi3_s_datas.gravity_z = data.z * scaling_factor;
-    bhi3_s_datas.gravity_accuracy = gravity_accuracy_state;
-    ts_gra_sensor_ns = bhi3_s_sensor_timestamp(callback_info);
-}
-
-static void parse_linear_acc_data(const struct bhi360_fifo_parse_data_info *callback_info, void *callback_ref)
-{
-    (void)callback_ref;
-    struct bhi360_event_data_xyz data;
-    float scaling_factor = SCALING_FACTOR_INVALID_LIMIT;
-
-    if (!callback_info)
-    {
-        bhi3_s_log_error("Null reference\r\n");
-        return;
-    }
-    if (callback_info->data_size != 7U)
-    {
-        return;
-    }
-
-    bhi360_event_data_parse_xyz(callback_info->data_ptr, &data);
-    scaling_factor = (float)BHI360_ACCEL_8G / 32768.0f;
-    bhi3_s_datas.linear_acc_x = data.x * scaling_factor;
-    bhi3_s_datas.linear_acc_y = data.y * scaling_factor;
-    bhi3_s_datas.linear_acc_z = data.z * scaling_factor;
-    bhi3_s_datas.linear_acc_accuracy = linear_acc_accuracy_state;
-    motion_detector_update();
-    ts_lacc_sensor_ns = bhi3_s_sensor_timestamp(callback_info);
+    const float scale = get_sensor_dynamic_range_scaling(BHI360_SENSOR_ID_ACC_RAW, BHI3_ACC_RANGE_G);
+    const float acceleration[] = {data.x * scale, data.y * scale, data.z * scale};
+    memcpy(bhi3_s_datas.acceleration, acceleration, sizeof(acceleration));
+    ts_acc_sensor_ns = timestamp_ns;
+    bhi3_s_datas.acc_unix_ns = 0U;
 }
 
 static void parse_gyro_data(const struct bhi360_fifo_parse_data_info *callback_info, void *callback_ref)
 {
     (void)callback_ref;
+    if (!callback_info || callback_info->data_size != 7U)
+        return;
+    const uint64_t timestamp_ns = bhi3_s_sensor_timestamp(callback_info);
     struct bhi360_event_data_xyz data;
-    float scaling_factor = SCALING_FACTOR_INVALID_LIMIT;
-    float raw_x;
-    float raw_y;
-    float raw_z;
-    uint64_t sample_ts_ns;
-    float dt_sec;
-    bool reset_window = false;
-
-    if (!callback_info)
-    {
-        bhi3_s_log_error("Null reference\r\n");
-        return;
-    }
-    if (callback_info->data_size != 7U)
-    {
-        return;
-    }
-
     bhi360_event_data_parse_xyz(callback_info->data_ptr, &data);
-    scaling_factor = get_sensor_dynamic_range_scaling(callback_info->sensor_id, (float)BHI360_GYRO_2000DPS);
-    raw_x = data.x * scaling_factor * DEG_TO_RAD;
-    raw_y = data.y * scaling_factor * DEG_TO_RAD;
-    raw_z = data.z * scaling_factor * DEG_TO_RAD;
-    sample_ts_ns = bhi3_s_sample_time_ns(callback_info);
-
-    bhi3_s_datas.gyro_x_raw = raw_x;
-    bhi3_s_datas.gyro_y_raw = raw_y;
-    bhi3_s_datas.gyro_z_raw = raw_z;
-
-    if (!gyro_window.initialized)
+    if (!timestamp_ns || abs(data.x) >= 32760 || abs(data.y) >= 32760 || abs(data.z) >= 32760)
     {
-        gyro_window.initialized = true;
-        gyro_window.window_start_ns = sample_ts_ns;
-        gyro_window.prev_sample_ns = sample_ts_ns;
-        gyro_window.integral_x = 0.0f;
-        gyro_window.integral_y = 0.0f;
-        gyro_window.integral_z = 0.0f;
-    }
-    else
-    {
-        if (sample_ts_ns > gyro_window.prev_sample_ns)
-        {
-            dt_sec = (float)(sample_ts_ns - gyro_window.prev_sample_ns) / (float)NS_PER_SEC;
-            if ((dt_sec >= 0.0f) && (dt_sec <= 0.5f))
-            {
-                gyro_window.integral_x += raw_x * dt_sec;
-                gyro_window.integral_y += raw_y * dt_sec;
-                gyro_window.integral_z += raw_z * dt_sec;
-            }
-        }
-        gyro_window.prev_sample_ns = sample_ts_ns;
-
-        reset_window = (sample_ts_ns > gyro_window.window_start_ns) &&
-                       ((sample_ts_ns - gyro_window.window_start_ns) >= BHI3_WINDOW_NS);
+        bhi3_s_invalidate_gyro_interval();
+        return;
     }
 
-    bhi3_s_datas.gyro_x = gyro_window.integral_x;
-    bhi3_s_datas.gyro_y = gyro_window.integral_y;
-    bhi3_s_datas.gyro_z = gyro_window.integral_z;
-    bhi3_s_datas.gyro_accuracy = gyro_accuracy_state;
-    motion_detector_update();
-    ts_gyro_sensor_ns = bhi3_s_sensor_timestamp(callback_info);
-
-    if (reset_window)
+    const float scale = get_sensor_dynamic_range_scaling(BHI360_SENSOR_ID_GYRO_RAW,
+                                                         BHI360_GYRO_2000DPS) * DEG_TO_RAD;
+    const float velocity[] = {data.x * scale, data.y * scale, data.z * scale};
+    memcpy(bhi3_s_datas.angular_velocity, velocity, sizeof(velocity));
+    if (ts_gyro_sensor_ns != timestamp_ns)
+        bhi3_s_datas.gyro_unix_ns = 0U;
+    ts_gyro_sensor_ns = timestamp_ns;
+    if (!ts_acc_sensor_ns)
+        return;
+    if (timestamp_ns > ts_acc_sensor_ns + BHI3_ACCEL_ALIGNMENT_NS ||
+        ts_acc_sensor_ns > timestamp_ns + BHI3_ACCEL_ALIGNMENT_NS)
     {
-        gyro_window.window_start_ns = sample_ts_ns;
-        gyro_window.integral_x = 0.0f;
-        gyro_window.integral_y = 0.0f;
-        gyro_window.integral_z = 0.0f;
+        bhi3_s_invalidate_gyro_interval();
+        return;
     }
+
+    pthread_mutex_lock(&ctx.lock);
+    gyro_window_push(&gyro_window, timestamp_ns / 1000U, bhi3_s_datas.acceleration, velocity);
+    pthread_mutex_unlock(&ctx.lock);
 }
 
 static void parse_mag_data(const struct bhi360_fifo_parse_data_info *callback_info, void *callback_ref)
 {
     (void)callback_ref;
+    if (!callback_info || callback_info->data_size != 7U)
+        return;
+    const uint64_t timestamp_ns = bhi3_s_sensor_timestamp(callback_info);
+    if (!timestamp_ns || timestamp_ns == ts_mag_sensor_ns)
+        return;
     struct bhi360_event_data_xyz data;
-    float scaling_factor = SCALING_FACTOR_INVALID_LIMIT;
-
-    if (!callback_info)
-    {
-        bhi3_s_log_error("Null reference\r\n");
-        return;
-    }
-    if (callback_info->data_size != 7U)
-    {
-        return;
-    }
-
     bhi360_event_data_parse_xyz(callback_info->data_ptr, &data);
-    scaling_factor = get_sensor_dynamic_range_scaling(callback_info->sensor_id, BHI3_MAG_RANGE_UT);
-    bhi3_s_datas.mag_x = data.x * scaling_factor;
-    bhi3_s_datas.mag_y = data.y * scaling_factor;
-    bhi3_s_datas.mag_z = data.z * scaling_factor;
-    bhi3_s_datas.mag_accuracy = mag_accuracy_state;
+    const float scale = get_sensor_dynamic_range_scaling(BHI360_SENSOR_ID_MAG_RAW, BHI3_MAG_RANGE_UT);
+    const float magnetic[] = {data.x * scale, data.y * scale, data.z * scale};
+    memcpy(bhi3_s_datas.magnetic, magnetic, sizeof(magnetic));
+    ts_mag_sensor_ns = timestamp_ns;
+    bhi3_s_datas.mag_unix_ns = 0U;
 }
 
 static void parse_pressure(const struct bhi360_fifo_parse_data_info *callback_info, void *callback_ref)
@@ -2205,55 +1276,121 @@ static void parse_pressure(const struct bhi360_fifo_parse_data_info *callback_in
     }
 
     /* 1 LSB = 1/128 Pa; convert to hPa. */
-    pressure_hpa = (float)BHI360_LE2U24(callback_info->data_ptr) / 12800.0f;
+    const uint32_t pressure_counts = BHI360_LE2U24(callback_info->data_ptr);
+    pressure_hpa = (float)pressure_counts / 12800.0f;
 
-    if (pressure_hpa == 0.0f)
+    const uint64_t sample_ns = bhi3_s_sensor_timestamp(callback_info);
+    bhi3_s_datas.pressure_raw = pressure_hpa == 0.0f ? NAN : pressure_hpa;
+    if (sample_ns == 0U || pressure_hpa == 0.0f)
     {
-        bhi3_s_datas.pressure_raw = NAN;
         bhi3_s_datas.pressure = NAN;
+        pressure_window = (struct bhi3_s_pressure_window){ 0 };
+        ts_baro_sensor_ns = 0U;
+        bhi3_s_datas.pressure_unix_ns = 0U;
         return;
     }
-
-    bhi3_s_datas.pressure_raw = pressure_hpa;
-    bhi3_s_datas.pressure = pressure_hpa;
-    ts_baro_sensor_ns = bhi3_s_sensor_timestamp(callback_info);
-    bhi3_s_raw_log_write_row();
-}
-
-static void parse_temperature(const struct bhi360_fifo_parse_data_info *callback_info, void *callback_ref)
-{
-    (void)callback_ref;
-
-    if (!callback_info)
-    {
-        bhi3_s_log_error("Null reference\r\n");
-        return;
-    }
-    if (callback_info->data_size != 3U)
+    if (sample_ns == ts_baro_sensor_ns)
     {
         return;
     }
-
-    /* 1 LSB = 1/100 degree Celsius. */
-    bhi3_s_datas.temperature = (float)BHI360_LE2S16(callback_info->data_ptr) / 100.0f;
+    if (ts_baro_sensor_ns == 0U || sample_ns < ts_baro_sensor_ns ||
+        sample_ns - ts_baro_sensor_ns > BHI3_PRESSURE_MAX_GAP_NS)
+    {
+        bhi3_s_datas.pressure = NAN;
+        pressure_window = (struct bhi3_s_pressure_window){ 0 };
+    }
+    else if (sample_ns / NS_PER_SEC != ts_baro_sensor_ns / NS_PER_SEC)
+    {
+        /* The crossing sample closes the old window and belongs to the new one. */
+        bhi3_s_datas.pressure = pressure_window.started_at_boundary ?
+            (float)(pressure_window.sum_hpa / pressure_window.count) : NAN;
+        pressure_window = (struct bhi3_s_pressure_window){ .started_at_boundary = true };
+    }
+    pressure_window.sum_hpa += pressure_hpa;
+    pressure_window.count++;
+    ts_baro_sensor_ns = sample_ns;
+    bhi3_s_datas.pressure_unix_ns = 0U;
 }
 
 static void parse_humidity(const struct bhi360_fifo_parse_data_info *callback_info, void *callback_ref)
 {
     (void)callback_ref;
-
-    if (!callback_info)
-    {
-        bhi3_s_log_error("Null reference\r\n");
+    if (!callback_info || callback_info->data_size != 2U)
         return;
-    }
-    if (callback_info->data_size != 2U)
-    {
-        return;
-    }
 
     /* 1 LSB = 1 percent relative humidity. */
     bhi3_s_datas.humidity = (float)callback_info->data_ptr[0];
+}
+
+static void parse_gyro_bias(const struct bhi360_fifo_parse_data_info *callback_info, void *callback_ref)
+{
+    (void)callback_ref;
+    pthread_mutex_lock(&ctx.lock);
+    ctx.debug_counts.bias_callbacks++;
+    if (callback_info && callback_info->data_size == 7U)
+    {
+        ctx.debug_counts.bias_valid++;
+        const uint64_t now = bhi3_s_time_ns(CLOCK_MONOTONIC);
+        if (ctx.last_bias_callback_ns && now >= ctx.last_bias_callback_ns)
+        {
+            const uint64_t gap = now - ctx.last_bias_callback_ns;
+            if (gap > ctx.debug_counts.bias_max_callback_gap_ns)
+                ctx.debug_counts.bias_max_callback_gap_ns = gap;
+        }
+        ctx.last_bias_callback_ns = now;
+    }
+    pthread_mutex_unlock(&ctx.lock);
+    if (!callback_info || callback_info->data_size != 7U)
+        return;
+    struct bhi360_event_data_xyz data;
+    bhi360_event_data_parse_xyz(callback_info->data_ptr, &data);
+    const float scale = get_sensor_dynamic_range_scaling(BHI360_SENSOR_ID_GYRO_BIAS,
+                                                        (float)BHI360_GYRO_2000DPS) * DEG_TO_RAD;
+    bhi3_s_datas.gyro_bias[0] = data.x * scale;
+    bhi3_s_datas.gyro_bias[1] = data.y * scale;
+    bhi3_s_datas.gyro_bias[2] = data.z * scale;
+    uint8_t status_id = BHI360_SENSOR_ID_GYRO_BIAS;
+    if (!diagnostics.accuracy_seen[status_id])
+        status_id = BHI360_SENSOR_ID_GYRO;
+    bhi3_s_datas.gyro_bias_accuracy = diagnostics.accuracy_seen[status_id]
+        ? diagnostics.accuracy[status_id] : BHI3_DIAGNOSTIC_ACCURACY_UNKNOWN;
+    ts_gyro_bias_sensor_ns = bhi3_s_sensor_timestamp(callback_info);
+    bhi3_s_datas.gyro_bias_unix_ns = 0U;
+    struct bhi3_s_diagnostic record = {
+        .timestamp_ns = ts_gyro_bias_sensor_ns, .kind = BHI3_DIAGNOSTIC_BSX,
+        .sensor_id = BHI360_SENSOR_ID_GYRO_BIAS,
+        .accuracy = bhi3_s_datas.gyro_bias_accuracy,
+    };
+    memcpy(record.offset, bhi3_s_datas.gyro_bias, sizeof(record.offset));
+    bhi3_diagnostics_record(&diagnostics, record);
+}
+
+static void parse_game_rotation(const struct bhi360_fifo_parse_data_info *callback_info, void *callback_ref)
+{
+    (void)callback_ref;
+    if (!callback_info || callback_info->data_size != 11U)
+        return;
+    const uint64_t ts_ns = bhi3_s_sensor_timestamp(callback_info);
+    struct bhi360_event_data_quaternion data;
+    bhi360_event_data_parse_quaternion(callback_info->data_ptr, &data);
+    if (!ts_ns)
+        return;
+    const float scale = 1.0f / 16384.0f;
+    pending_game_rotation = (struct bhi3_s_game_rotation){
+        .timestamp_ns = ts_ns,
+        .quaternion = { data.w * scale, data.x * scale, data.y * scale, data.z * scale },
+        .accuracy_rad = data.accuracy == 0U ? NAN : data.accuracy * scale,
+    };
+}
+
+static void parse_temperature(const struct bhi360_fifo_parse_data_info *callback_info, void *callback_ref)
+{
+    (void)callback_ref;
+    if (!callback_info || callback_info->data_size != 3U)
+        return;
+    bhi3_s_datas.temperature = (float)BHI360_LE2S16(callback_info->data_ptr) / 100.0f;
+    ts_temperature_sensor_ns = bhi3_s_sensor_timestamp(callback_info);
+    bhi3_s_datas.temperature_unix_ns = 0U;
 }
 
 static const char *bhi3_s_accuracy_name(uint8_t accuracy)
@@ -2282,9 +1419,7 @@ static void parse_meta_event(const struct bhi360_fifo_parse_data_info *callback_
     const char *event_text;
 
     if ((callback_info == NULL) || (callback_info->data_ptr == NULL) || (callback_info->data_size < 3U))
-    {
         return;
-    }
 
     meta_event_type = callback_info->data_ptr[0];
     byte1 = callback_info->data_ptr[1];
@@ -2316,86 +1451,13 @@ static void parse_meta_event(const struct bhi360_fifo_parse_data_info *callback_
             break;
         case BHI360_META_EVENT_SENSOR_STATUS:
         {
-            uint8_t prev_accuracy = 0U;
-            uint8_t save_phys_sensor_id = 0U;
-
+            bhi3_diagnostics_accuracy(&diagnostics, bhi3_s_sensor_timestamp(callback_info), byte1, byte2);
             bhi3_s_log_info("%s Accuracy for sensor id %u (%s) changed to %u (%s)\r\n",
                             event_text,
                             byte1,
                             get_sensor_name(byte1),
                             byte2,
                             bhi3_s_accuracy_name(byte2));
-            switch (byte1)
-            {
-                case BHI360_SENSOR_ID_ORI:
-                case BHI360_SENSOR_ID_ORI_WU:
-                    orientation_accuracy_state = byte2;
-                    bhi3_s_datas.orientation_accuracy = orientation_accuracy_state;
-                    break;
-                case BHI360_SENSOR_ID_ACC:
-                case BHI360_SENSOR_ID_ACC_WU:
-                case BHI360_SENSOR_ID_ACC_RAW:
-                case BHI360_SENSOR_ID_ACC_RAW_WU:
-                case BHI360_SENSOR_ID_ACC_BIAS:
-                case BHI360_SENSOR_ID_ACC_BIAS_WU:
-                    prev_accuracy = acc_accuracy_state;
-                    acc_accuracy_state = byte2;
-                    bhi3_s_datas.acc_accuracy = acc_accuracy_state;
-                    save_phys_sensor_id = BHI360_PHYS_SENSOR_ID_ACCELEROMETER;
-                    if ((byte2 == BHI3_CALIB_COMPLETED) && (prev_accuracy != BHI3_CALIB_COMPLETED))
-                    {
-                        calib_update_flags[BHI3_CALIB_SLOT_ACC] = BHI3_CALIB_DIRTY;
-                    }
-                    break;
-                case BHI360_SENSOR_ID_GRA:
-                case BHI360_SENSOR_ID_GRA_WU:
-                    gravity_accuracy_state = byte2;
-                    bhi3_s_datas.gravity_accuracy = gravity_accuracy_state;
-                    break;
-                case BHI360_SENSOR_ID_LACC:
-                case BHI360_SENSOR_ID_LACC_WU:
-                    linear_acc_accuracy_state = byte2;
-                    bhi3_s_datas.linear_acc_accuracy = linear_acc_accuracy_state;
-                    break;
-                case BHI360_SENSOR_ID_GYRO:
-                case BHI360_SENSOR_ID_GYRO_WU:
-                case BHI360_SENSOR_ID_GYRO_RAW:
-                case BHI360_SENSOR_ID_GYRO_RAW_WU:
-                case BHI360_SENSOR_ID_GYRO_BIAS:
-                case BHI360_SENSOR_ID_GYRO_BIAS_WU:
-                    prev_accuracy = gyro_accuracy_state;
-                    gyro_accuracy_state = byte2;
-                    bhi3_s_datas.gyro_accuracy = gyro_accuracy_state;
-                    save_phys_sensor_id = BHI360_PHYS_SENSOR_ID_GYROSCOPE;
-                    if ((byte2 == BHI3_CALIB_COMPLETED) && (prev_accuracy != BHI3_CALIB_COMPLETED))
-                    {
-                        calib_update_flags[BHI3_CALIB_SLOT_GYRO] = BHI3_CALIB_DIRTY;
-                    }
-                    break;
-                case BHI360_SENSOR_ID_MAG:
-                case BHI360_SENSOR_ID_MAG_WU:
-                case BHI360_SENSOR_ID_MAG_RAW:
-                case BHI360_SENSOR_ID_MAG_RAW_WU:
-                case BHI360_SENSOR_ID_MAG_BIAS:
-                case BHI360_SENSOR_ID_MAG_BIAS_WU:
-                    prev_accuracy = mag_accuracy_state;
-                    mag_accuracy_state = byte2;
-                    bhi3_s_datas.mag_accuracy = mag_accuracy_state;
-                    save_phys_sensor_id = BHI360_PHYS_SENSOR_ID_MAGNETOMETER;
-                    if ((byte2 == BHI3_CALIB_COMPLETED) && (prev_accuracy != BHI3_CALIB_COMPLETED))
-                    {
-                        calib_update_flags[BHI3_CALIB_SLOT_MAG] = BHI3_CALIB_DIRTY;
-                    }
-                    break;
-                default:
-                    break;
-            }
-
-            if (save_phys_sensor_id != 0U)
-            {
-                bhi3_s_try_save_calibration_profile(save_phys_sensor_id, byte2);
-            }
-
             break;
         }
         case BHI360_META_EVENT_SENSOR_ERROR:
@@ -2409,9 +1471,11 @@ static void parse_meta_event(const struct bhi360_fifo_parse_data_info *callback_
             break;
         case BHI360_META_EVENT_IMU_SATURATION:
             bhi3_s_log_warning("%s IMU saturation for sensor id %u\r\n", event_text, byte1);
+            bhi3_s_invalidate_gyro_interval();
             break;
         case BHI360_META_EVENT_FIFO_OVERFLOW:
             bhi3_s_log_warning("%s FIFO overflow\r\n", event_text);
+            bhi3_s_invalidate_gyro_interval();
             break;
         case BHI360_META_EVENT_DYNAMIC_RANGE_CHANGED:
             bhi3_s_log_info("%s Dynamic range changed for sensor id %u (%s)\r\n", event_text, byte1, get_sensor_name(byte1));
@@ -2424,6 +1488,7 @@ static void parse_meta_event(const struct bhi360_fifo_parse_data_info *callback_
             break;
         case BHI360_META_EVENT_RESET:
             bhi3_s_log_warning("%s Reset event\r\n", event_text);
+            bhi3_s_request_recovery(BHI3_REASON_RESET, BHI360_E_IO);
             break;
         case BHI360_META_EVENT_INTERNAL_STATUS:
             /* Ignore repetitive internal status event to avoid noisy logging. */
@@ -2437,7 +1502,7 @@ static void parse_meta_event(const struct bhi360_fifo_parse_data_info *callback_
 #ifndef NOUSE_MAIN
 int main(void)
 {
-    bhi3_s_init();
+    bhi3_s_init(BHI3_DEFAULT_FIFO_LATENCY_MS);
     return 0;
 }
 #endif

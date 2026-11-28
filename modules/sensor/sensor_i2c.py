@@ -2,19 +2,17 @@ from datetime import datetime
 from importlib import import_module
 import asyncio
 import math
-import os
-from pathlib import Path
 import time
 
 import numpy as np
 
 from modules.app_logger import app_logger
-from modules.board_config import BridgeType, I2CDevice, get_bhi3_s_heading_corr
+from modules.board_config import BridgeType, I2CDevice
 from modules.utils.altitude import TOTAL_ASCENT_THRESHOLD, update_altitude_reference
 from .sensor import Sensor
 from .sensor_imu import G, SensorIMU
-from modules.utils.sensor_samples import AccelerationSample
-from .i2c.detection import i2c_addr_present as _i2c_addr_present
+from modules.utils.sensor_samples import AccelerationSample, MagneticSample
+from .i2c.detection import detect_bhi3, i2c_addr_present as _i2c_addr_present
 
 # I2C
 _SENSOR_I2C = False
@@ -27,13 +25,6 @@ if _SENSOR_I2C:
     app_logger.info("  I2C")
 
 # I2C addresses for Cython-based helpers (keep in sync with corresponding C headers).
-BHI3_I2C_ADDR = 0x28
-BHI3_CHIP_ID_REG = 0x2B
-BHI360_CHIP_ID = 0x7A
-BHI385_CHIP_ID = 0x7C
-BHI3_HELPER_DIR = Path(__file__).resolve().parent / "i2c/cython/bhi3_shuttle_board_3"
-BHI3_HELPER_GLOB = "bhi3_s_helper*.so"
-BHI3_TARGET_MARKER = BHI3_HELPER_DIR / "__pycache__" / "bhi3_s_helper.target"
 BMP5_I2C_ADDRS = (0x46, 0x47)
 BMP5_I2C_ADDR = BMP5_I2C_ADDRS[0]
 BMI270_I2C_ADDRS = (0x68, 0x69)
@@ -41,81 +32,6 @@ BMI270_I2C_ADDR = BMI270_I2C_ADDRS[0]
 BMM150_I2C_ADDRS = (0x10, 0x11, 0x12, 0x13)
 BMM150_I2C_ADDR = BMM150_I2C_ADDRS[0]
 BMM350_I2C_ADDR = 0x14
-
-
-def _normalize_bhi3_target(target):
-    target = (target or "").strip().lower()
-    if target in ("360", "bhi360", "385", "bhi385"):
-        return f"bhi{target[-3:]}"
-    return ""
-
-
-def _bhi3_target_sensor_name(target):
-    target = _normalize_bhi3_target(target)
-    if target == "bhi360":
-        return "BHI360"
-    if target == "bhi385":
-        return "BHI385"
-    return "BHI3_S"
-
-
-def _remove_bhi3_helper_extensions():
-    for path in BHI3_HELPER_DIR.glob(BHI3_HELPER_GLOB):
-        path.unlink(missing_ok=True)
-
-
-def _write_bhi3_target_marker(target):
-    try:
-        BHI3_TARGET_MARKER.parent.mkdir(exist_ok=True)
-        BHI3_TARGET_MARKER.write_text(f"{target}\n")
-    except OSError:
-        pass
-
-
-def _prepare_bhi3_build_target():
-    chip_id = None
-    if _SENSOR_I2C:
-        bus = None
-        try:
-            bus = smbus2.SMBus(1)
-            chip_id = bus.read_byte_data(BHI3_I2C_ADDR, BHI3_CHIP_ID_REG)
-        except Exception:
-            chip_id = None
-        finally:
-            if bus is not None:
-                try:
-                    bus.close()
-                except Exception:
-                    pass
-
-    detected_target = ""
-    if chip_id == BHI360_CHIP_ID:
-        detected_target = "bhi360"
-    elif chip_id == BHI385_CHIP_ID:
-        detected_target = "bhi385"
-
-    env_target = _normalize_bhi3_target(os.environ.get("BHI3_TARGET", ""))
-    target = detected_target or env_target
-    if not target:
-        return ""
-
-    if env_target and detected_target and env_target != detected_target:
-        app_logger.warning(
-            f"BHI3_TARGET={env_target} does not match chip id 0x{chip_id:02X}; using {detected_target}"
-        )
-
-    os.environ["BHI3_TARGET"] = target
-    try:
-        marker_target = _normalize_bhi3_target(BHI3_TARGET_MARKER.read_text().strip())
-    except OSError:
-        marker_target = ""
-
-    if marker_target != target and any(BHI3_HELPER_DIR.glob(BHI3_HELPER_GLOB)):
-        _remove_bhi3_helper_extensions()
-
-    if chip_id is not None:
-        app_logger.info(f"BHI3 chip id 0x{chip_id:02X}; target {target}")
-    return target
 
 
 class SensorI2C(SensorIMU, Sensor):
@@ -406,26 +322,22 @@ class SensorI2C(SensorIMU, Sensor):
         return sensor_name
 
     def _bhi3_s_log_name(self):
-        return _bhi3_target_sensor_name(self.bhi3_s_target)
+        return "BHI385" if self.sensor_bhi3_s.is_bhi385 else "BHI360"
 
     def set_bhi3_s(self):
-        self.bhi3_s_target = ""
-        if self.detect_bhi3_s_c():
-            self.available_sensors["MOTION"]["BHI3_S"] = True
-            self.sensor["i2c_imu"] = self.sensor_bhi3_s
-            self.motion_sensor["ACC"] = True
-            self.motion_sensor["GYRO"] = True
-            # BHI3 handles magnetometer fusion internally for its orientation sensor.
-            # Keep MAG disabled to bypass the generic Python heading/tilt path.
-            self.motion_sensor["MAG"] = False
-            self.sensor_label["MAG"] = ""
-            self.available_sensors["PRESSURE"]["BHI3_S"] = True  # includes BMP581 and BME688
-            self.sensor["i2c_baro_temp"] = self.sensor_bhi3_s
-            self.bhi3_s_heading_corr = get_bhi3_s_heading_corr(
-                self.config.G_IMU_MAG_AXIS_SWAP_XY["STATUS"],
-                self.config.G_IMU_MAG_AXIS_CONVERSION["STATUS"],
-                self.config.G_IMU_MAG_AXIS_CONVERSION["COEF"],
-            )
+        try:
+            sensor = detect_bhi3(self.config.G_BHI3_FIFO_LATENCY_MS)
+        except (ImportError, OSError) as error:
+            app_logger.debug("BHI3 probe failed: %s", error)
+            return
+        if sensor is None:
+            return
+        self.sensor_bhi3_s = sensor
+        self.available_sensors["MOTION"]["BHI3_S"] = True
+        self.available_sensors["PRESSURE"]["BHI3_S"] = True
+        self.sensor["i2c_imu"] = self.sensor["i2c_baro_temp"] = sensor
+        self.motion_sensor.update(ACC=True, GYRO=True, MAG=True)
+        self.sensor_label["MAG"] = "BHI3_S_RAW"
 
     def set_sensors(self):
         # barometic pressure & temperature sensor
@@ -535,6 +447,9 @@ class SensorI2C(SensorIMU, Sensor):
 
     async def update_motion(self):
         reader = self._gyro_interval_reader
+        if self.available_sensors["MOTION"].get("BHI3_S"):
+            await self._update_bhi3_motion(reader)
+            return
         if reader is None or self.do_mag_calibration:
             await super().update_motion()
             return
@@ -557,6 +472,37 @@ class SensorI2C(SensorIMU, Sensor):
             self.integrate_gyro(dt_us / 1_000_000)
         self.read_mag()
         self.calc_motion()
+
+    async def _update_bhi3_motion(self, reader):
+        self._set_motion_dt(self.motion_interval)
+        try:
+            interval = await asyncio.to_thread(reader)
+        except OSError as error:
+            app_logger.debug("BHI3 gyro: %s", error)
+            interval = None
+        if self.quit_status:
+            return
+        (acc, acc_ns), (mag, mag_ns) = self.sensor["i2c_imu"].motion_samples
+        acceleration = AccelerationSample.from_reading(acc, datetime.fromtimestamp(acc_ns / 1e9)) if acc_ns else None
+        magnetic = MagneticSample.from_reading(mag, datetime.fromtimestamp(mag_ns / 1e9)) if mag_ns else None
+        if acceleration is not None:
+            self.values["acc_raw"] = np.asarray(acceleration.value)
+            self._process_acc()
+        if interval is not None:
+            _, rate, dt_us, _, _ = interval
+            self.values["gyro_raw"] = self.change_axis(np.asarray(rate))
+            self.values["gyro_mod"] = self.values["gyro_raw"].copy()
+            self.integrate_gyro(dt_us / 1_000_000)
+        if magnetic is not None:
+            self.values["mag_raw"] = np.asarray(magnetic.value)
+            self._process_mag()
+        if acceleration is not None and magnetic is not None:
+            self.calc_motion()
+            self.values["heading_magnetic_timestamp"] = magnetic.observed_at
+
+    async def close_bhi3(self):
+        if self.available_sensors["MOTION"].get("BHI3_S"):
+            await asyncio.to_thread(self.sensor["i2c_imu"].close)
 
     async def start(self):
         # One owner schedules both paths; only motion consumes IMU queues.
@@ -696,11 +642,10 @@ class SensorI2C(SensorIMU, Sensor):
                 )
 
         if sp.get("BHI3_S"):
-            self.values["temperature"] = round(baro.temperature, 1)
-            self.values["pressure"] = baro.pressure
-            self.values["pressure_raw"] = self.values["pressure"]
-            # Keep compatibility for downstream users that read pressure_mod.
-            self.values["pressure_mod"] = self.values["pressure"]
+            temperature, stamp = baro.temperature_sample
+            self.values["temperature"] = round(temperature, 1) if stamp else np.nan
+            self.values["pressure"] = self.values["pressure_mod"] = baro.pressure
+            self.values["pressure_raw"] = baro.pressure_raw
             self.values["humidity"] = baro.humidity
             get_discomfort_index()
             return
@@ -897,57 +842,6 @@ class SensorI2C(SensorIMU, Sensor):
             self.sensor_button_shim.set_pixel(0x00, 0x00, 0x00)
             await asyncio.sleep(0.5)
             t -= 1
-
-    def detect_bhi3_s_c(self):
-        if not _i2c_addr_present(BHI3_I2C_ADDR):
-            return False
-        try:
-            bhi3_target = _prepare_bhi3_build_target()
-            # Prefer a prebuilt Cython extension if available.
-            try:
-                from .i2c.cython.bhi3_shuttle_board_3.bhi3_s_helper import BHI3_S
-            except Exception:
-                import pyximport
-                pyximport.install(inplace=True, language_level=3)
-                from .i2c.cython.bhi3_shuttle_board_3.bhi3_s_helper import BHI3_S
-
-            self.sensor_bhi3_s = BHI3_S(1)
-            if not self.sensor_bhi3_s.status:
-                self.sensor_bhi3_s.close()
-                del self.sensor_bhi3_s
-                return False
-
-            # Wait briefly so bootstrap can report failure before use.
-            for _ in range(20):  # ~1s
-                if self.sensor_bhi3_s.last_error != 0:
-                    break
-                if self.sensor_bhi3_s.ready:
-                    break
-                time.sleep(0.05)
-
-            if self.sensor_bhi3_s.last_error != 0:
-                self.sensor_bhi3_s.close()
-                del self.sensor_bhi3_s
-                return False
-
-            sensor_is_bhi385 = self.sensor_bhi3_s.is_bhi385
-
-            if bhi3_target:
-                is_target_bhi385 = bhi3_target == "bhi385"
-                if sensor_is_bhi385 != is_target_bhi385:
-                    self.sensor_bhi3_s.close()
-                    del self.sensor_bhi3_s
-                    _remove_bhi3_helper_extensions()
-                    return False
-                _write_bhi3_target_marker(bhi3_target)
-
-            self.bhi3_s_target = bhi3_target or (
-                "bhi385" if sensor_is_bhi385 else "bhi360"
-            )
-
-            return True
-        except:
-            return False
 
     def detect_pressure_bmp280(self):
         try:
