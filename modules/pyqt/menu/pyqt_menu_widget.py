@@ -23,6 +23,7 @@ from .pyqt_menu_button import MenuButton
 
 
 class MenuWidget(QtWidgets.QWidget):
+    BUTTON_CLASS = MenuButton
     config = None
     # Button_Config page mode while this page is shown.
     button_mode = "MENU"
@@ -142,7 +143,9 @@ class MenuWidget(QtWidgets.QWidget):
 
             if vertical and name == "":
                 continue
-            self.buttons[name] = MenuButton(button_type, name, self.config, icon=icon)
+            self.buttons[name] = self.BUTTON_CLASS(
+                button_type, name, self.config, icon=icon
+            )
 
             if func is not None:
                 self.buttons[name].clicked.connect(func)

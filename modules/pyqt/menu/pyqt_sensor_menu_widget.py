@@ -5,7 +5,9 @@ from math import isfinite
 from modules.app_logger import app_logger
 from modules.qt._qt_qtwidgets import QT_ALIGN_CENTER, QtCore, QtWidgets, QtGui, qasync
 from modules.pyqt.components import SECONDARY_BACKGROUND_COLOR, icons
+from modules.pyqt.components.battery_indicator import SensorBatteryIndicator
 from modules.sensor.ble.identity import format_ble_identity
+from .pyqt_menu_button import MenuButton
 from .pyqt_menu_widget import MenuWidget, ListWidget, ListItemWidget
 
 STATUS_CONNECTED = "connected"
@@ -378,7 +380,29 @@ class ProtocolIconLabel(QtWidgets.QLabel):
         self.setPixmap(icons.get_pixmap(icon_cls, self.ICON_SIZE, color))
 
 
+class SensorMenuButton(MenuButton):
+    def paintEvent(self, event):
+        option = QtWidgets.QStyleOptionButton()
+        self.initStyleOption(option)
+        content = self.style().subElementRect(
+            QtWidgets.QStyle.SubElement.SE_PushButtonContents, option, self
+        )
+        right = self.width()
+        layout = self.layout()
+        for index in range(layout.count()):
+            widget = layout.itemAt(index).widget()
+            if widget is not None and widget.isVisible():
+                right = min(right, widget.x() - layout.spacing())
+        option.text = self.fontMetrics().elidedText(
+            self.text(), QtCore.Qt.TextElideMode.ElideRight, max(0, right - content.x())
+        )
+        painter = QtWidgets.QStylePainter(self)
+        painter.drawControl(QtWidgets.QStyle.ControlElement.CE_PushButton, option)
+        painter.end()
+
+
 class SensorMenuWidget(MenuWidget):
+    BUTTON_CLASS = SensorMenuButton
     PAGE_ROLES = {
         "Heart Rate": "HR",
         "Speed": "SPD",
@@ -404,6 +428,7 @@ class SensorMenuWidget(MenuWidget):
             )
         )
         self.status_indicators = {}
+        self.battery_indicators = {}
         for page, role in self.PAGE_ROLES.items():
             indicator = ConnectionStatusIndicator(
                 self.get_role_connection_status(role),
@@ -413,6 +438,11 @@ class SensorMenuWidget(MenuWidget):
             button_layout.insertStretch(0, 1)
             button_layout.insertWidget(1, indicator)
             self.status_indicators[page] = indicator
+            battery = SensorBatteryIndicator(self.buttons[page])
+            button_layout.insertWidget(1, battery)
+            self.battery_indicators[page] = battery
+
+        self.update_connection_statuses()
 
         self.status_timer = QtCore.QTimer(parent=self)
         self.status_timer.setInterval(500)
@@ -434,6 +464,20 @@ class SensorMenuWidget(MenuWidget):
         for page, role in self.PAGE_ROLES.items():
             self.status_indicators[page].set_status(
                 self.get_role_connection_status(role)
+            )
+            paired = self.config.is_sensor_configured(role)
+            values = {}
+            if paired:
+                if self.config.sensor_uses(role, self.config.SENSOR_PROTOCOL_BLE):
+                    values = self.sensor_ble.values.get(role, {})
+                else:
+                    values = self.sensor_ant.values.get(
+                        self.config.get_ant_id_type(role), {}
+                    )
+            self.battery_indicators[page].set_reading(
+                paired,
+                values.get("battery_percentage"),
+                values.get("battery_status"),
             )
 
 
