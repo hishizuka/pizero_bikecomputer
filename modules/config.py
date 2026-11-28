@@ -179,6 +179,9 @@ class Config:
     # G_AUTOSTOP_CUTOFF = 0
     G_AUTOSTOP_CUTOFF = 4.0 * 1000 / 3600
 
+    # Allow acceleration-based motion as fallback evidence for GPS auto pause.
+    G_AUTOSTOP_USE_M_STAT = True
+
     # wheel circumference [m] (overwritten from menu)
     # 700x23c: 2.096, 700x25c: 2.105, 700x28c: 2.136
     G_WHEEL_CIRCUMFERENCE = 2.105

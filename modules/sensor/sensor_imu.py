@@ -1013,6 +1013,14 @@ class SensorIMU:
             return window
         return None
 
+    def autopause_motion(self, now):
+        window = self.current_motion_window(now)
+        if window is not None:
+            return window.evidence
+        if self.config.G_AUTOSTOP_USE_M_STAT:
+            return self.acceleration_motion(now)
+        return MotionState.UNKNOWN
+
     def read_bhi3_s(self):
         acceleration, magnetic = self._read_bhi3_samples()
         if acceleration is not None:

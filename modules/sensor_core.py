@@ -28,6 +28,7 @@ from modules.utils.wind import (
     get_wind_impact,
 )
 from .sensor.gps import get_sensor_gps_class
+from .sensor.autopause import GPSAutoPause
 from .sensor.ride_inputs import RideSensorInputs, timestamp_age
 from .utils.sensor_samples import SpeedSample
 from .utils.gps_position_quality import (
@@ -172,6 +173,7 @@ class SensorCore:
         self._openmeteo_wind_task = None
         self._openmeteo_wind_result = (np.nan, np.nan, None)
         self.config = config
+        self._gps_autopause = None
         self.gps_position_quality = GPSPositionQuality()
         self.wheel_circumference_estimator = WheelCircumferenceEstimator()
         self.heading_fusion = HeadingFusion()
@@ -459,6 +461,7 @@ class SensorCore:
 
     # reset accumulated values
     def reset(self):
+        self._gps_autopause = None
         self.sensor_gps.reset()
         self.sensor_ant.reset()
         self.sensor_ble.reset()
@@ -734,7 +737,42 @@ class SensorCore:
         now = datetime.now()
         inputs = self._snapshot_heading_inputs(gps=self._heading_gps_inputs)
         wheel = self._heading_wheel_observation(now)
+        self._update_auto_pause(wheel)
         self._update_heading(now, inputs=inputs, wheel=wheel)
+
+    def _update_auto_pause(self, wheel: SpeedSample[datetime] | None, *, demo_speed=np.nan):
+        config = self.config
+        if (
+            not config.G_AUTOSTOP_STATUS
+            or config.G_MANUAL_STATUS != "START"
+            or config.logger is None
+        ):
+            self._gps_autopause = None
+            return
+
+        cutoff = config.G_AUTOSTOP_CUTOFF
+        running = config.G_STOPWATCH_STATUS == "START"
+        if wheel is not None or not self.sensor_gps.is_real:
+            self._gps_autopause = None
+            next_running = running
+            if wheel is not None:
+                next_running = wheel.value >= cutoff
+            elif math.isfinite(demo_speed):
+                next_running = demo_speed >= cutoff
+        else:
+            if self._gps_autopause is None:
+                self._gps_autopause = GPSAutoPause()
+            now = time.monotonic()
+            next_running = self._gps_autopause.update(
+                running=running,
+                observation=self.sensor_gps.speed_observation,
+                now=now,
+                cutoff=cutoff,
+                max_age=2 * config.G_GPS_INTERVAL,
+                evidence=self.sensor_i2c.autopause_motion(now),
+            )
+        if next_running != running:
+            config.logger.start_and_stop()
 
     def _heading_wheel_observation(self, now):
         wheel = self.ride_inputs.wheel(now)
@@ -1160,57 +1198,10 @@ class SensorCore:
             calc_elapsed_ms = (time.perf_counter() - calc_start_perf) * 1000.0
             post_start_perf = time.perf_counter()
 
-            # toggle auto stop
+            auto_pause_wheel = None
             if self.config.G_AUTOSTOP_STATUS:
-                # ANT+ or GPS speed is available
-                if not np.isnan(spd) and self.config.G_MANUAL_STATUS == "START":
-                    # speed from ANT+ or GPS
-                    flag_spd = False
-                    if spd >= self.config.G_AUTOSTOP_CUTOFF:
-                        flag_spd = True
-
-                    # use moving status of accelerometer because of excluding erroneous speed values when stopping
-                    flag_moving = False
-                    if i2c["m_stat"] == 1:
-                        flag_moving = True
-
-                    # flag_moving is not considered (set True) as follows,
-                    # accelerometer is not available (nan)
-                    # ANT+ speed sensor is available
-                    if (
-                        np.isnan(i2c["m_stat"])
-                        or wheel_distance_source in wheel_sources
-                        or self.config.G_DUMMY_OUTPUT
-                    ):
-                        flag_moving = True
-
-                    if (
-                        self.config.G_STOPWATCH_STATUS == "STOP"
-                        and flag_spd
-                        and flag_moving
-                        and self.config.logger is not None
-                    ):
-                        self.config.logger.start_and_stop()
-                    elif (
-                        self.config.G_STOPWATCH_STATUS == "START"
-                        and (not flag_spd or not flag_moving)
-                        and self.config.logger is not None
-                    ):
-                        self.config.logger.start_and_stop()
-
-                # ANT+ or GPS speed is not available
-                elif np.isnan(spd) and self.config.G_MANUAL_STATUS == "START":
-                    # stop recording if speed is broken
-                    if (
-                        (
-                            wheel is not None
-                            or self.sensor_ble.is_sensor_available("SPD")
-                            or "timestamp" in gps
-                        )
-                        and self.config.G_STOPWATCH_STATUS == "START"
-                        and self.config.logger is not None
-                    ):
-                        self.config.logger.start_and_stop()
+                auto_pause_wheel = self._heading_wheel_observation(now_time)
+            self._update_auto_pause(auto_pause_wheel, demo_speed=spd)
 
             # Ambient light is shared by independent display and ANT+ light controls.
             is_dark = False
