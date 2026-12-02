@@ -12,6 +12,7 @@ from .ant import ant_device_heartrate
 from .ant import ant_device_speed_cadence
 from .ant import ant_device_power
 from .ant import ant_device_light
+from .ant import ant_device_radar
 from .ant import ant_device_ctrl
 from .ant import ant_device_temperature
 from .ant import ant_device_multiscan
@@ -294,6 +295,15 @@ class SensorANT(Sensor):
             ant_name, self.config.SENSOR_PROTOCOL_ANT
         )
 
+    def get_radar_snapshot(self):
+        radar_id = self.config.get_ant_id_type("RDR")
+        if not radar_id:
+            return None
+        device = self.device.get(radar_id)
+        if device is None or not self.is_transport_available():
+            return ant_device_radar.RADAR_UNAVAILABLE
+        return device.get_snapshot()
+
     @staticmethod
     def _has_recent_data(device, now=None):
         timestamp = device.last_data_timestamp
@@ -503,6 +513,7 @@ class SensorANT(Sensor):
                 0x7B: ant_device_speed_cadence.ANT_Device_Speed,
                 0x0B: ant_device_power.ANT_Device_Power,
                 0x23: ant_device_light.ANT_Device_Light,
+                0x28: ant_device_radar.ANT_Device_Radar,
                 0x10: ant_device_ctrl.ANT_Device_CTRL,
                 0x19: ant_device_temperature.ANT_Device_Temperature,
             }[ant_type]

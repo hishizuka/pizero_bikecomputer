@@ -115,6 +115,9 @@ class ScreenWidget(QtWidgets.QWidget):
         for i in range(self.max_height + 1):
             self.layout.setRowStretch(i, 1)
 
+    def create_layout_widget(self, name):
+        return None
+
     def add_items(self):
         # set borders
         for pos in self.item_layout.values():
@@ -125,13 +128,20 @@ class ScreenWidget(QtWidgets.QWidget):
                 self.max_width = max(self.max_width, pos[3] - 1)
 
         for key, pos in self.item_layout.items():
-            bottom_flag = pos[0] == self.max_height
-            right_flag = pos[1] == self.max_width
-            if len(pos) == 4:
-                bottom_flag |= pos[2] in (-1, self.max_height + 1)
-                right_flag |= pos[3] in (-1, self.max_width + 1)
-
             if key.endswith("GraphWidget"):
+                continue
+
+            row, column = pos[:2]
+            if len(pos) == 4:
+                bottom = self.max_height + 1 if pos[2] == -1 else pos[2]
+                right = self.max_width + 1 if pos[3] == -1 else pos[3]
+            else:
+                bottom, right = row + 1, column + 1
+            grid_position = (row, column, bottom - row, right - column)
+
+            widget = self.create_layout_widget(key)
+            if widget is not None:
+                self.layout.addWidget(widget, *grid_position)
                 continue
 
             getter = self.config.gui.gui_config.G_ITEM_DEF[key][1]
@@ -144,25 +154,13 @@ class ScreenWidget(QtWidgets.QWidget):
                 config=self.config,
                 name=key,
                 font_size=self.font_size,
-                bottom_flag=bottom_flag,
-                right_flag=right_flag,
+                bottom_flag=row == self.max_height or bottom == self.max_height + 1,
+                right_flag=column == self.max_width or right == self.max_width + 1,
             )
             item.value_getter = partial(getter, self)
 
             self.items.append(item)
-
-            if len(pos) == 4:
-                bottom = self.max_height + 1 if pos[2] == -1 else pos[2]
-                right = self.max_width + 1 if pos[3] == -1 else pos[3]
-                self.layout.addLayout(
-                    item,
-                    pos[0],
-                    pos[1],
-                    bottom - pos[0],
-                    right - pos[1],
-                )
-            else:
-                self.layout.addLayout(item, pos[0], pos[1])
+            self.layout.addLayout(item, *grid_position)
 
     # This handles by default items displays, but each screen can implement its own logic
     def update_display(self):

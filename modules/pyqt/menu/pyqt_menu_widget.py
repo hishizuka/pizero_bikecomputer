@@ -123,6 +123,7 @@ class MenuWidget(QtWidgets.QWidget):
 
     def add_buttons(self, buttons):
         n = len(buttons)
+        grid_rows = max(4, (n + 1) // 2)
         vertical = True
         if self.parent().size().height() < self.parent().size().width():
             vertical = False
@@ -157,7 +158,9 @@ class MenuWidget(QtWidgets.QWidget):
             if layout_type == QtWidgets.QVBoxLayout:
                 self.menu_layout.addWidget(self.buttons[name])
             else:
-                self.menu_layout.addWidget(self.buttons[name], i % 4, i // 4)
+                self.menu_layout.addWidget(
+                    self.buttons[name], i % grid_rows, i // grid_rows
+                )
                 i += 1
 
         # add dummy buttons to fit 4x2 (horizontal) or 8x1 (vertical) layouts.

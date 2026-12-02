@@ -409,6 +409,7 @@ class SensorMenuWidget(MenuWidget):
         "Cadence": "CDC",
         "Power": "PWR",
         "Light": "LGT",
+        "Radar": "RDR",
         "Control": "CTRL",
         "Temperature": "TEMP",
     }
@@ -836,6 +837,11 @@ class PowerMenuWidget(SensorConnectionMenuWidget):
 
 class TemperatureMenuWidget(SensorConnectionMenuWidget):
     SENSOR_ROLE = "TEMP"
+
+
+class RadarMenuWidget(SensorConnectionMenuWidget):
+    SENSOR_ROLE = "RDR"
+
 
 
 class SpeedMenuWidget(SensorConnectionMenuWidget):

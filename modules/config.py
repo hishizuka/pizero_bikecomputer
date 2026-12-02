@@ -193,13 +193,14 @@ class Config:
     SENSOR_PROTOCOL_BLE = "BLE"
 
     # Logical sensor bindings (overwritten with setting.conf)
-    G_SENSOR_ROLE_ORDER = ("HR", "SPD", "CDC", "PWR", "LGT", "CTRL", "TEMP")
+    G_SENSOR_ROLE_ORDER = ("HR", "SPD", "CDC", "PWR", "LGT", "RDR", "CTRL", "TEMP")
     G_SENSOR_ROLE_NAMES = {
         "HR": "HeartRate",
         "SPD": "Speed",
         "CDC": "Cadence",
         "PWR": "Power",
         "LGT": "Light",
+        "RDR": "Radar",
         "CTRL": "Control",
         "TEMP": "Temperature",
     }
@@ -209,6 +210,7 @@ class Config:
         "CDC": (0x79, 0x7A, 0x0B),
         "PWR": (0x0B,),
         "LGT": (0x23,),
+        "RDR": (0x28,),
         "CTRL": (0x10,),
         "TEMP": (0x19,),
     }
@@ -219,6 +221,7 @@ class Config:
         0x7B: "Speed",
         0x0B: "Power",
         0x23: "Light",
+        0x28: "Radar",
         0x10: "Control",
         0x19: "Temperature",
     }
@@ -228,6 +231,7 @@ class Config:
         "CDC": ("CSCS", "CPS"),
         "PWR": ("CPS",),
         "LGT": ("BONTRAGER_FLARE_RT",),
+        "RDR": (),
         "CTRL": ("ZWIFT_CLICK_V2",),
         "TEMP": (),
     }

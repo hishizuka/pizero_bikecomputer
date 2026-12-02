@@ -9,6 +9,7 @@ MAIN:
     Dist.: [2, 0]
     Work: [2, 1]
     Asc. / Dsc.: [2, 2]
+    # Radar: [3, 0, 4, -1]  # Optional full-width radar row (PyQt)
 
 GPS:
   STATUS: true

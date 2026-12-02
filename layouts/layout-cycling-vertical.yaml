@@ -10,6 +10,7 @@ MAIN:
     Ascent: [3, 1]
     Work: [4, 0]
     Timer: [4, 1]
+    # Radar: [5, 0, 6, -1]  # Optional full-width radar row (PyQt)
 
 GPS:
   STATUS: true
