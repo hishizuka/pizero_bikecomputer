@@ -220,7 +220,6 @@ class LiveTrackSample:
     accumulated_power_j: float | None
     ascent_m: float | None
     heading_gps_deg: int | None
-    heading_magnetic_deg: int | None
     satellite_count: int | None
     temperature_c: float | None
     activity_start_timestamp: int | None = None
@@ -271,7 +270,6 @@ def build_livetrack_sample(config):
         display_timestamp = datetime.fromtimestamp(timestamp).strftime("%m/%d %H:%M")
 
     heading_gps_deg = _finite_int(gps.get("heading_gps_deg"))
-    heading_magnetic_deg = _finite_int(i2c.get("heading_magnetic_deg"))
 
     position_valid = _finite_number(gps["position_basic_valid"]) == 1
 
@@ -292,7 +290,6 @@ def build_livetrack_sample(config):
         accumulated_power_j=_finite_number(integrated.get("accumulated_power")),
         ascent_m=_finite_number(i2c.get("total_ascent")),
         heading_gps_deg=heading_gps_deg,
-        heading_magnetic_deg=heading_magnetic_deg,
         satellite_count=_finite_int(gps.get("used_sats")),
         temperature_c=_finite_number(integrated.get("temperature")),
         activity_start_timestamp=_finite_int(logger_values.get("start_time")),
