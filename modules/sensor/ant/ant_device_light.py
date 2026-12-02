@@ -1,11 +1,20 @@
 import array
 import asyncio
 import threading
-from datetime import datetime
+from dataclasses import dataclass
 
 from modules.app_logger import app_logger
-from modules.sensor.light_control import LightControlState, LightState
+from modules.sensor.light_control import LightControlState
+
 from . import ant_device
+
+
+@dataclass(eq=False, slots=True)
+class _PendingSetting:
+    mode: str
+    payload: array.array
+    response: asyncio.Event | None = None
+    sent: bool = False
 
 
 class ANT_Device_Light(ant_device.ANT_Device):
@@ -16,10 +25,8 @@ class ANT_Device_Light(ant_device.ANT_Device):
         "transmission_type": 0x00,
         "channel_type": 0x00,  # Channel.Type.BIDIRECTIONAL_RECEIVE,
     }
-    elements = ()
     metadata_pages = (0x50, 0x51, 0x13)
     battery_page = 0x13
-    page_34_count = 0
     # Bike Lights profile Rev 2.0 (section 5.4.1) suggests retrying a command
     # (using the same sequence number) if the sequence number in Data Page 1
     # does not match the sequence number that was sent.
@@ -27,18 +34,34 @@ class ANT_Device_Light(ant_device.ANT_Device):
     auto_light_min_duration = 5  # [s]
     controller_id = 0x5A
 
-    light_modes = {
-        "bontrager_flare_rt": {
-            "OFF": (0, 0x01),
-            "STEADY_HIGH": (1, 0x06),  # mode 1, 4.5 hours
-            "STEADY_MID": (5, 0x16),  # mode 5, 13.5 hours
-            "FLASH_HIGH": (7, 0x1E),  # mode 7, 6 hours
-            "FLASH_MID": (8, 0x22),  # mode 8, 12 hours
-            "FLASH_LOW": (63, 0xFE),  # mode 63, 15 hours
-        },
+    flare_rt_model = (81, 1)
+    sr_mini_model = (115, 30)
+    light_profiles = {
+        flare_rt_model: (
+            "FLASH_LOW",
+            {
+                "OFF": 0,
+                "STEADY_HIGH": 1,  # 4.5 hours
+                "STEADY_MID": 5,  # 13.5 hours
+                "FLASH_HIGH": 7,  # 6 hours
+                "FLASH_MID": 8,  # 12 hours
+                "FLASH_LOW": 63,  # 15 hours
+            },
+        ),
+        sr_mini_model: (
+            "CUSTOM",
+            {
+                "OFF": 0,
+                "STEADY_HIGH": 2,
+                "STEADY_MID": 3,
+                "DAY_FLASH": 7,
+                "NIGHT_FLASH": 6,
+                "CUSTOM": 63,
+                "COMET_FLASH": 62,
+                "WATERFALL_FLASH": 61,
+            },
+        ),
     }
-    light_name = "bontrager_flare_rt"
-    default_on_mode = "FLASH_LOW"
 
     battery_levels = {
         0x00: "Not Use",
@@ -51,20 +74,20 @@ class ANT_Device_Light(ant_device.ANT_Device):
         0x07: "Invalid",
     }
 
-    pickle_key = "ant+_lgt_values"
-
     def init_value(self):
         self.state_lock = threading.RLock()
+        self.light_model = self.flare_rt_model
+        default_mode, modes = self.light_profiles[self.flare_rt_model]
+        # Keep the existing button and automatic-light requests across models.
         self.light_control = LightControlState(
-            self.light_modes[self.light_name],
-            self.default_on_mode,
+            modes,
+            default_mode,
             auto_min_duration=self.auto_light_min_duration,
         )
         self._pending_light_setting = None
         self.page_34_count = 0
         self._light_index = 0
         self._send_task = None
-        self._workers_stopping = False
         super().init_value()
 
     def setup_channel_extra(self):
@@ -75,9 +98,8 @@ class ANT_Device_Light(ant_device.ANT_Device):
 
     def _queue_send(self, payload, pending=None):
         """Enqueue payload on the configured event loop in a thread-safe way."""
-        self.config.loop.call_soon_threadsafe(
-            self.send_queue.put_nowait, (payload, pending)
-        )
+        item = payload if pending is None else pending
+        self.config.loop.call_soon_threadsafe(self.send_queue.put_nowait, item)
 
     def _send_queued(self, pending):
         # Check in the executor too: a command can become obsolete while waiting.
@@ -85,12 +107,14 @@ class ANT_Device_Light(ant_device.ANT_Device):
             with self.state_lock:
                 if self._pending_light_setting is not pending:
                     return
-                # Another controller may have formed a network since queuing.
-                data = self._build_light_setting_payload(
-                    pending["mode"], pending["seq_no"]
-                )
-                pending["light_index"] = data[1]
-            return self._send_acknowledged(data)
+                # The light index or model may have been discovered since queuing.
+                payload = pending.payload
+                code = self._light_mode_code(pending.mode)
+                if (payload[1], payload[6]) != (self._light_index, code):
+                    payload = pending.payload = payload[:]
+                    payload[1], payload[6] = self._light_index, code
+                pending.sent = True
+            self._send_acknowledged(payload)
 
     async def send_worker(self):
         while True:
@@ -98,20 +122,20 @@ class ANT_Device_Light(ant_device.ANT_Device):
             if item is None:
                 self.send_queue.task_done()
                 break
-            data, pending = item
             try:
-                if pending is None:
-                    sent = await self.send_acknowledged(data)
+                if not isinstance(item, _PendingSetting):
+                    sent = await self.send_acknowledged(item)
                     if not sent and not self._closing and self.is_transport_available():
                         app_logger.error(
                             "ANT+ light acknowledged_data retry exhausted: [%s]",
-                            bytes(data).hex(" "),
+                            bytes(item).hex(" "),
                         )
                     continue
+                pending = item
                 with self.state_lock:
                     if self._pending_light_setting is not pending:
                         continue
-                    pending["response"] = asyncio.Event()
+                    response = pending.response = asyncio.Event()
                 for attempt in range(self.ack_retry_max):
                     try:
                         # openant waits for a radio event; keep it off the UI loop.
@@ -125,7 +149,7 @@ class ANT_Device_Light(ant_device.ANT_Device):
                     # ACK loss and missing state share one total send budget.
                     try:
                         await asyncio.wait_for(
-                            pending["response"].wait(), self.light_retry_timeout
+                            response.wait(), self.light_retry_timeout
                         )
                     except TimeoutError:
                         pass
@@ -136,14 +160,14 @@ class ANT_Device_Light(ant_device.ANT_Device):
                             self._finish_pending_setting("failed")
                             app_logger.error(
                                 "ANT+ light command retry exhausted: %s",
-                                pending["mode"],
+                                pending.mode,
                             )
                         else:
                             app_logger.warning(
                                 "ANT+ light command unconfirmed (attempt %s/%s): %s",
                                 attempt + 1,
                                 self.ack_retry_max,
-                                pending["mode"],
+                                pending.mode,
                             )
             finally:
                 self.send_queue.task_done()
@@ -153,14 +177,13 @@ class ANT_Device_Light(ant_device.ANT_Device):
             pending = self._pending_light_setting
             self._pending_light_setting = None
             self.values["command_status"] = status
-            if pending is not None and pending["response"] is not None:
-                self.config.loop.call_soon_threadsafe(pending["response"].set)
+            if pending is not None and pending.response is not None:
+                self.config.loop.call_soon_threadsafe(pending.response.set)
 
     def reset_value(self):
         with self.state_lock:
             self.light_control.reset(self.config.G_AUTO_LIGHT)
             self.values["pre_light_mode"] = None
-            self.values["changed_timestamp"] = None
             self._sync_light_control_values()
             self._finish_pending_setting("idle")
             self.values["actual_light_mode"] = None
@@ -182,68 +205,75 @@ class ANT_Device_Light(ant_device.ANT_Device):
             self.reset_value()
 
     def _stop_workers(self):
-        if self._workers_stopping:
-            return
-        self._workers_stopping = True
-        self._finish_pending_setting("idle")
-        if self._send_task is not None and not self._send_task.done():
-            self.config.loop.call_soon_threadsafe(self.send_queue.put_nowait, None)
+        with self.state_lock:
+            self._finish_pending_setting("idle")
+            task, self._send_task = self._send_task, None
+            if task is not None and not task.done():
+                self.config.loop.call_soon_threadsafe(self.send_queue.put_nowait, None)
 
     def delete(self):
         self._closing = True
         self._stop_workers()
         super().delete()
 
-    def get_light_mode(self, m):
-        for k, v in self.light_modes[self.light_name].items():
-            if m == v[0]:
-                return k
+    def get_light_mode(self, mode_number):
+        _, modes = self.light_profiles[self.light_model]
+        for mode, number in modes.items():
+            if number == mode_number:
+                return mode
 
     def on_data(self, data):
-        if data[0] == 0x01:
+        page = data[0]
+        if page == 0x01:
             if data[1] not in (0, 1):
                 return
-            mode = self.get_light_mode(data[6] >> 2)
+            mode_number = data[6] >> 2
             seq_no = data[4]
             with self.state_lock:
+                mode = self.get_light_mode(mode_number)
                 self._light_index = data[1]
                 self.values["actual_light_mode"] = mode
                 self.values["battery_status"] = self.battery_levels[
                     (data[2] >> 5) & 0b111
                 ]
-                # Data Page 1 (Table 7-3): Light Type is 3 bits (2:4)
-                self.light_type = (data[2] >> 2) & 0b00111
-
                 pending = self._pending_light_setting
-                if (
-                    pending is not None
-                    and data[1] == pending["light_index"]
-                    and seq_no == pending["seq_no"]
-                ):
+                if pending is None or data[1] != pending.payload[1]:
+                    return
+                mode_matches = mode_number == (pending.payload[6] >> 2)
+                if self.light_model == self.sr_mini_model and seq_no == 0xFF:
+                    # SR mini can report the new mode without echoing the sequence.
+                    if pending.sent and mode_matches:
+                        self._finish_pending_setting("success")
+                elif seq_no == pending.payload[3]:
                     # A matching sequence confirms receipt, even if another
                     # controller changed the mode (Bike Lights 5.4.1).
-                    if mode != pending["mode"]:
+                    if not mode_matches:
                         app_logger.warning(
                             "ANT+ light command observed but state mismatch: "
-                            f"requested={pending['mode']}, actual={mode}, "
+                            f"requested={pending.mode}, actual={mode}, "
                             f"seq_no={seq_no}"
                         )
                     self._finish_pending_setting(
-                        "success" if mode == pending["mode"] else "state_mismatch"
+                        "success" if mode_matches else "state_mismatch"
                     )
-        elif data[0] == 0x13 and data[1] == self._light_index and data[2] & 0x07 == 0:
+        elif page == 0x13 and data[1] == self._light_index and data[2] & 0x07 == 0:
             self.values["battery_percentage"] = (
                 data[7] if data[7] <= 100 else self.config.G_SENSOR_NULLVALUE
             )
-        # Common Data Page 80 (0x50): Manufacturer’s Information
-        elif data[0] == 0x50 and not self.values["stored_page"][0x50]:
-            self.setCommonPage80(data, self.values)
-        # Common Data Page 81 (0x51): Product Information
-        elif data[0] == 0x51 and not self.values["stored_page"][0x51]:
-            self.setCommonPage81(data, self.values)
+        elif page in (0x50, 0x51) and not self.values["stored_page"][page]:
+            with self.state_lock:
+                self.set_common_info_page(data)
+                if page == 0x50:
+                    model = self.values["manu_id"], self.values["model_num"]
+                    if model in self.light_profiles:
+                        self.light_model = model
+
+    def _light_mode_code(self, mode):
+        default_mode, modes = self.light_profiles[self.light_model]
+        number = modes.get(mode, modes[default_mode])
+        return ((number << 2) | 0x02) if number else 0x01
 
     def _build_light_setting_payload(self, mode, seq_no):
-        light_code = self.light_modes[self.light_name][mode][1]
         return array.array(
             "B",
             [
@@ -253,7 +283,7 @@ class ANT_Device_Light(ant_device.ANT_Device):
                 seq_no,
                 self.controller_id,
                 0x10,
-                light_code,
+                self._light_mode_code(mode),
                 0xFF,  # No beam adjustment (Table 7-39)
             ],
         )
@@ -282,17 +312,10 @@ class ANT_Device_Light(ant_device.ANT_Device):
         with self.state_lock:
             self._finish_pending_setting("idle")
             self.page_34_count = (self.page_34_count + 1) % 256
-            seq_no = self.page_34_count
-            self.values["changed_timestamp"] = datetime.now()
-            pending = self._pending_light_setting = {
-                "mode": mode,
-                "seq_no": seq_no,
-                "light_index": self._light_index,
-                "response": None,
-            }
+            payload = self._build_light_setting_payload(mode, self.page_34_count)
+            pending = self._pending_light_setting = _PendingSetting(mode, payload)
             self.values["command_status"] = "pending"
 
-        payload = self._build_light_setting_payload(mode, seq_no)
         self._queue_send(payload, pending)
 
     def send_light_mode(self, mode, auto=False):
@@ -321,7 +344,6 @@ class ANT_Device_Light(ant_device.ANT_Device):
         self.values["light_state"] = self.light_control.state
         self.values["button_state"] = self.light_control.button_state
         self.values["auto_state"] = self.light_control.auto_state
-        self.values["auto_on_timestamp"] = self.light_control.auto_on_timestamp
 
     def change_light_mode(self):
         with self.state_lock:

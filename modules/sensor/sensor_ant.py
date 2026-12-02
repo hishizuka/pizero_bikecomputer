@@ -250,13 +250,9 @@ class SensorANT(Sensor):
         self.searcher.set_main_ant_device(self.device)
 
     def _drop_runtime_devices(self):
-        devices = list({id(dv): dv for dv in self.device.values()}.values())
-        for dv in devices:
-            if isinstance(dv, ant_device_light.ANT_Device_Light):
-                try:
-                    dv.send_queue.put_nowait(None)
-                except Exception:
-                    pass
+        for device in self.device.values():
+            if isinstance(device, ant_device_light.ANT_Device_Light):
+                device._stop_workers()
         self.device.clear()
 
     def _ensure_node_started(self):
@@ -428,6 +424,10 @@ class SensorANT(Sensor):
 
         if entries:
             app_logger.info("ANT+ battery_status: " + ", ".join(entries))
+
+    async def close(self):
+        # A sender can hold its lock while awaiting a radio callback on this loop.
+        await asyncio.to_thread(self.quit)
 
     def quit(self):
         if self.node is None:

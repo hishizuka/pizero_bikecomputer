@@ -414,6 +414,13 @@ class ANT_Device:
     ##############
     # ANT+ pages #
     ##############
+    def set_common_info_page(self, data):
+        """Store Common Data Page 80 or 81 in the device's values."""
+        if data[0] == 0x50:
+            self.setCommonPage80(data, self.values)
+        else:
+            self.setCommonPage81(data, self.values)
+
     def setCommonPage80(self, data, values):
         values["hw_ver"], values["manu_id"], values["model_num"] = self.structPattern[
             0x50

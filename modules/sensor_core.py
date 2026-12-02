@@ -438,7 +438,7 @@ class SensorCore:
         self.sensor_i2c.quit()
         await self.sensor_i2c.close_bhi3()
         await self.sensor_i2c.wait_mag_calibration_log()
-        self.sensor_ant.quit()
+        await self.sensor_ant.close()
         await self.sensor_ble.close()
         await self.sensor_gps.quit()
         await self.sensor_gpio.quit()
