@@ -874,6 +874,7 @@ class SensorCore:
 
         sensor = config.G_SENSORS["SPD"]
         route = f"{sensor['PROTOCOL']}:{sensor['ID']}"
+        now_s = time.monotonic()
         if sensor["PROTOCOL"] == config.SENSOR_PROTOCOL_ANT:
             route += f":0x{sensor['TYPE']:02x}"
             timestamp_key = (
@@ -882,9 +883,10 @@ class SensorCore:
             age = timestamp_age(now, wheel_data, timestamp_key)
         else:
             measured_at = wheel_data["measured_at"]
-            age = None if measured_at is None else time.monotonic() - measured_at
+            age = None if measured_at is None else now_s - measured_at
 
         gps = self.values["GPS"]
+        gps_observation = self.sensor_gps.speed_observation
         result = estimator.collect(
             route,
             wheel_data["speed"],
@@ -895,6 +897,11 @@ class SensorCore:
             gps["heading_gps_deg"],
             gps["speed_acc"],
             current_mm=round(config.G_WHEEL_CIRCUMFERENCE * 1000),
+            now_s=now_s,
+            gps_age=(
+                now_s - gps_observation.observed_at
+                if gps_observation is not None else None
+            ),
         )
         if result is not None:
             config.logger.apply_wheel_circumference_estimate(now, result)
