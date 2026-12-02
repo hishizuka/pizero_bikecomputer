@@ -225,12 +225,9 @@ class ANT_Device_Power(ant_device.ANT_Device):
 
             setValue(data, "torque_eff", 2)
             setValue(data, "pedal_sm", 4)
-        # Common Data Page 80 (0x50): Manufacturer’s Information
-        elif data[0] == 0x50 and not self.values["stored_page"][0x50]:
-            self.setCommonPage80(data, self.values)
-        # Common Data Page 81 (0x51): Product Information
-        elif data[0] == 0x51 and not self.values["stored_page"][0x51]:
-            self.setCommonPage81(data, self.values)
+        # Common Data Pages 80 and 81: Manufacturer and product information
+        elif data[0] in (0x50, 0x51) and not self.values["stored_page"][data[0]]:
+            self.set_common_info_page(data)
         # Common Data Page 82 (0x52): Battery Status
         elif data[0] == 0x52:
             self.set_battery_page(data, self.values)
