@@ -827,16 +827,13 @@ static int8_t bhi3_s_device_bootstrap(void)
     }
 
     const uint8_t mag_id = BHI360_SENSOR_ID_MAG_RAW;
-    const bool mag_available = bhi360_is_sensor_available(mag_id, &bhy);
     struct bhi360_virtual_sensor_conf_param_conf mag_config = {
         .sample_rate = BHI3_MOTION_RATE_HZ,
         .latency = ctx.fifo_latency_ms,
     };
-    int8_t mag_result = mag_available
-        ? bhi360_register_fifo_parse_callback(mag_id, parse_mag_data, NULL, &bhy)
-        : BHI360_E_INVALID_PARAM;
-    if (mag_result == BHI360_OK)
-        mag_result = bhi360_virtual_sensor_conf_param_set_cfg(mag_id, &mag_config, &bhy);
+    if (bhi360_is_sensor_available(mag_id, &bhy) &&
+        bhi360_register_fifo_parse_callback(mag_id, parse_mag_data, NULL, &bhy) == BHI360_OK)
+        (void)bhi360_virtual_sensor_conf_param_set_cfg(mag_id, &mag_config, &bhy);
 
     baro_config.osr_p = 5;
     baro_config.osr_t = 1;
