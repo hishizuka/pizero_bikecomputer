@@ -46,6 +46,12 @@ _GYRO_CALIBRATION_MAX_RATE_STD = math.radians(0.05)  # Per-axis SD of interval m
 _GYRO_CALIBRATION_MAX_ACC_STD = 0.02  # g per axis
 
 
+def _trim_motion_window(samples, cutoff):
+    # Retain the sample at or just before the window's left edge.
+    while len(samples) > 1 and samples[1][0] <= cutoff:
+        samples.popleft()
+
+
 def motion_event_counts_since(totals, baseline):
     return tuple(
         current - previous if current >= previous else np.nan
@@ -88,13 +94,11 @@ class MotionUpdate:
 class SensorIMU:
     """Share IMU processing while each transport owns its observations."""
 
+    G_MOTION_VERTICAL_VARIANCE_THRESHOLD_G2 = 0.015**2  # 15 mg standard deviation.
     MAG_CALIBRATION_MOTION_INTERVAL_S = 0.1
     axis_test = None
     imu_db = None
-    motion_source = None
     supports_gyro_intervals = False
-    moving_threshold = 0
-    moving_threshold_min = 0
     motion_elements = (
         "pitch",
         "roll",
@@ -115,7 +119,6 @@ class SensorIMU:
         "mag_center",
         "mag_scale",
         "mag",
-        "acc_variance",
     )
 
     mag_calibration_log = None
@@ -145,6 +148,7 @@ class SensorIMU:
         self._native_gyro_seq = 0
         self._pitch_roll_measure_after_s = None
         self._pitch_roll_calibration_details = {}
+        self._pitch_roll_variance_min_order = 0
         self.motion_sensor = {
             "ACC": False,
             "GYRO": False,
@@ -245,7 +249,6 @@ class SensorIMU:
         self._quiet_since = None
         self._m_stat_observed_s = None
         self.values["m_stat"] = np.nan
-        self.values["acc_variance"] = np.full(3, np.nan)
 
     def _clear_heading_observations(self):
         self._magnetic = None
@@ -484,13 +487,18 @@ class SensorIMU:
             ]
         if not self.supports_gyro_intervals:
             self._heading_yaw.reset()
+            if self.values["m_stat"] == MotionState.STATIONARY:
+                self.values["m_stat"] = MotionState.STOPPED
             return None
         if self.do_mag_calibration or self.do_pitch_roll_calibration:
             self._heading_yaw.reset(physical=True)
             return HeadingMotionResult("CALIBRATING")
         now_s = time.monotonic()
-        acceleration_motion = self.acceleration_motion(now_s)
-        return self._heading_yaw.update(
+        motion = self.acceleration_motion(now_s)
+        if stationary_inputs is not None:
+            # Log acceleration evidence before gyro confirmation.
+            stationary_inputs = (*stationary_inputs, max(motion, MotionState.STOPPED).name)
+        result = self._heading_yaw.update(
             intervals=intervals,
             observations=observations,
             now_s=now_s,
@@ -502,12 +510,17 @@ class SensorIMU:
             stationary=stationary,
             stop_end_evidence=stop_end_evidence,
             temperature=self._stationary_gyro_temperature(),
-            stationary_inputs=(
-                (*stationary_inputs, acceleration_motion.name)
-                if stationary_inputs is not None
-                else None
-            ),
+            stationary_inputs=stationary_inputs,
         )
+        if motion <= MotionState.STOPPED:
+            self.values["m_stat"] = (
+                MotionState.STATIONARY
+                if self._heading_yaw.is_stationary(now_s, self.motion_observation_max_gap)
+                else MotionState.STOPPED
+            )
+        elif motion is MotionState.UNKNOWN:
+            self.values["m_stat"] = np.nan
+        return result
 
     def _stationary_gyro_temperature(self):
         return self._imu_temperature
@@ -768,11 +781,10 @@ class SensorIMU:
             or (boundary is not None and received_at <= boundary)
         ):
             return
-        self._motion_window = None
-        samples = self._motion_event_samples
         if totals is None:
             self._reset_motion_event_window()
             return
+        samples = self._motion_event_samples
         if samples:
             previous_ms, previous_totals = samples[-1]
             if (
@@ -784,15 +796,14 @@ class SensorIMU:
         # Use controller time for the rate and host receipt time for freshness.
         samples.append((ts_ms, totals))
         cutoff = ts_ms - MOTION_EVENT_WINDOW_MS
-        while len(samples) > 1 and samples[1][0] <= cutoff:
-            samples.popleft()
+        _trim_motion_window(samples, cutoff)
         start_ms, baseline = samples[0]
         any_count, no_count = motion_event_counts_since(totals, baseline)
         self.values["any_motion"], self.values["no_motion"] = any_count, no_count
-        if start_ms <= cutoff:
-            self._motion_window = MotionWindow(
-                received_at, ts_ms - start_ms, any_count, no_count
-            )
+        self._motion_window = (
+            MotionWindow(received_at, ts_ms - start_ms, any_count, no_count)
+            if start_ms <= cutoff else None
+        )
 
     def acceleration_motion(self, now):
         if (
@@ -801,16 +812,10 @@ class SensorIMU:
             or not 0 <= now - self._m_stat_observed_s <= self.motion_observation_max_gap
         ):
             return MotionState.UNKNOWN
-        if self.values["m_stat"] == 0:
-            return MotionState.STILL
-        if self.values["m_stat"] == 1 and self._quiet_since is None:
-            return MotionState.MOVING
-        # While confirming stillness, m_stat is 1 without movement evidence.
-        return MotionState.UNKNOWN
+        state = self.values["m_stat"]
+        return MotionState.UNKNOWN if math.isnan(state) else state
 
     def current_motion_window(self, now):
-        if self.motion_source is None:
-            return None
         window = self._motion_window
         if window is not None and 0 <= now - window.observed_s <= self.motion_observation_max_gap:
             return window
@@ -1225,7 +1230,7 @@ class SensorIMU:
             rate = np.linalg.norm(np.subtract(gyro_sample[0], reference_bias))
             if not rate <= rate_limit:
                 self._reset_motion_history()
-                self.values["m_stat"] = 1
+                self.values["m_stat"] = MotionState.MOVING
                 self._m_stat_observed_s = observed_s
                 return
         if observations:
@@ -1236,32 +1241,38 @@ class SensorIMU:
         observations.append((observed_at, acceleration.value))
         self._m_stat_observed_s = observed_s
 
-        # Retain the observation at or just before the window's left edge.
         cutoff = observed_at - G_MOTION_WINDOW_SECONDS
-        while len(observations) > 1 and observations[1][0] <= cutoff:
-            observations.popleft()
+        _trim_motion_window(observations, cutoff)
         variance = np.var([sample[1] for sample in observations], axis=0)
-        if observations[0][0] <= cutoff:
-            self.update_moving_threshold(variance)
+        vertical_variance = variance[Z]
+        if observations[0][0] <= cutoff and np.all(variance != 0):
+            # Learn the mounting calibration's noise floor from full windows.
+            self._pitch_roll_variance_min_order = min(
+                self._pitch_roll_variance_min_order, np.floor(np.log10(vertical_variance))
+            )
 
-        if variance[Z] < self.moving_threshold or (
-            self.do_pitch_roll_calibration and variance[Z] == 0
-        ):
+        if vertical_variance < self.G_MOTION_VERTICAL_VARIANCE_THRESHOLD_G2:
             if self._quiet_since is None:
                 self._quiet_since = observed_at
-            self.values["m_stat"] = int(
-                observed_at < self._quiet_since + G_MOTION_WINDOW_SECONDS
+            self.values["m_stat"] = (
+                MotionState.STOPPED
+                if observed_at >= self._quiet_since + G_MOTION_WINDOW_SECONDS
+                else np.nan
             )
         else:
             self._quiet_since = None
-            self.values["m_stat"] = 1
+            self.values["m_stat"] = MotionState.MOVING
 
         if self.do_pitch_roll_calibration:
-            self.calibrate_pitch_roll_if_stopped(observed_at, gyro_sample)
+            self.calibrate_pitch_roll_if_stopped(observed_at, gyro_sample, vertical_variance)
 
-    def calibrate_pitch_roll_if_stopped(self, observed_at, gyro_sample):
+    def calibrate_pitch_roll_if_stopped(
+        self, observed_at, gyro_sample, vertical_variance,
+    ):
         observations = self._pitch_roll_observations
-        if self._quiet_since is None:
+        order = self._pitch_roll_variance_min_order
+        threshold = pow(10, 0.57 * order) if order < 0 else 0.0
+        if not (vertical_variance == 0 or vertical_variance < threshold):
             observations.clear()
             return
         if self.calibrates_gyro and gyro_sample is None:
@@ -1280,7 +1291,6 @@ class SensorIMU:
         if any(sample is not None for sample in gyro_samples):
             if None in gyro_samples:
                 self._reset_motion_history()
-                self.values["m_stat"] = 1
                 return
             rates, durations = zip(*gyro_samples, strict=True)
             rate_sd = np.std(rates, axis=0)
@@ -1288,7 +1298,7 @@ class SensorIMU:
                 acceleration_sd > _GYRO_CALIBRATION_MAX_ACC_STD
             ):
                 self._reset_motion_history()
-                self.values["m_stat"] = 1
+                self.values["m_stat"] = MotionState.MOVING
                 return
             if self.host_gyro_bias is not None:
                 bias = tuple(map(float, np.average(rates, axis=0, weights=durations)))
@@ -1344,18 +1354,6 @@ class SensorIMU:
 
     def _gyro_calibration_temperature(self):
         return self.values["imu_temperature"], self.values["imu_temperature_source"]
-
-    def update_moving_threshold(self, variance):
-        if np.any(variance == 0):
-            return
-
-        variance_order = np.floor(np.log10(variance))
-        self.values["acc_variance"] = variance_order
-        o = variance_order[Z]
-        # if np.sum(variance_order == o) >= 2 and o < self.moving_threshold_min:
-        if o < self.moving_threshold_min:
-            self.moving_threshold_min = o
-            self.moving_threshold = pow(10, 0.57 * o)
 
     def modified_acc(self, sample: AccelerationSample, observed_at, gyro_sample=None):
         if not self.motion_sensor["ACC"]:

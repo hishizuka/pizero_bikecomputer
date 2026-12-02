@@ -1030,7 +1030,8 @@ class SensorCore:
                 )
 
             wheel = inputs.wheel(now_time)
-            spd, _ = inputs.speed(now_time, wheel, gps, i2c["m_stat"])
+            acceleration_motion = self.sensor_i2c.acceleration_motion(time.monotonic())
+            spd, _ = inputs.speed(now_time, wheel, gps, acceleration_motion)
             wheel_distance_source = (
                 DistanceSource.NONE if wheel is None else wheel.distance_source
             )

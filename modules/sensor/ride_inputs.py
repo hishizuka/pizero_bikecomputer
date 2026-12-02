@@ -5,6 +5,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
+from modules.sensor.motion_state import MotionState
 from modules.utils.gps_position_quality import DistanceSource
 from modules.utils.sensor_samples import SpeedSample
 
@@ -164,14 +165,16 @@ class RideSensorInputs:
             )
         return None
 
-    def speed(self, now, wheel, gps, moving):
+    def speed(self, now, wheel, gps, motion: MotionState):
         gps_speed = gps["speed"]
         if wheel is not None:
             if wheel.use_measured_speed:
                 return wheel.data["speed"], wheel.speed_age
             # A silent ANT+ wheel only falls back to GPS with evidence of motion.
             if wheel.protocol == "ANT+" and (
-                wheel.packet_recent or moving != 1 or not (gps_speed > 0)
+                wheel.packet_recent
+                or motion is not MotionState.MOVING
+                or not (gps_speed > 0)
             ):
                 return 0, wheel.speed_age
         if not math.isnan(gps_speed):

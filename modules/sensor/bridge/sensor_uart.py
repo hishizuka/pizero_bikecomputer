@@ -34,8 +34,6 @@ _UART_SENSOR_SETTINGS = {
 
 
 class SensorUARTBridge(SensorI2C):
-    motion_source = "s800_bmi270_uart"
-
     @property
     def motion_observation_interval(self):
         return self.bridge.active_period_ms / 1000

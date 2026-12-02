@@ -42,11 +42,10 @@ class GPSAutoPause:
             else:
                 self._below, self._above = 0, self._above + 1
 
-        can_pause = evidence != MotionState.MOVING and (
-            speed < cutoff or evidence == MotionState.STILL
-        )
+        stopped = evidence <= MotionState.STOPPED
+        can_pause = evidence != MotionState.MOVING and (speed < cutoff or stopped)
         # A third positive GPS fix can override stillness on a smooth road.
-        resume_samples = 3 if evidence == MotionState.STILL else 2
+        resume_samples = 3 if stopped else 2
         if (running and self._below >= 2 and can_pause) or (
             not running and self._above >= resume_samples
         ):

@@ -13,7 +13,7 @@ from time import monotonic, time_ns
 from modules.app_logger import app_logger
 
 IMU_COORDINATE_VERSION = 1
-IMU_DB_SCHEMA_VERSION = 19
+IMU_DB_SCHEMA_VERSION = 20  # Motion uses stationary=0, stopped=1 and moving=2.
 
 _TABLES = {
     "session": "utc_ns INTEGER, monotonic_s REAL, coordinate_version INTEGER",

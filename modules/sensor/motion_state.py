@@ -1,4 +1,4 @@
-"""Motion evidence from the S800 BMI270 counters."""
+"""Motion states and evidence from the S800 BMI270 counters."""
 
 from dataclasses import dataclass
 from enum import IntEnum
@@ -9,9 +9,10 @@ _BMI270_MOTION_REFERENCE = 50  # Status reads per second at the normal IMU rate.
 
 
 class MotionState(IntEnum):
-    UNKNOWN = 0
-    STILL = 1
+    STATIONARY = 0
+    STOPPED = 1
     MOVING = 2
+    UNKNOWN = 3
 
 
 @dataclass(frozen=True)
@@ -28,7 +29,7 @@ class MotionWindow:
         any_scaled = self.any_count * 5 * 1000
         no_scaled = self.no_count * 5 * 1000
         if any_scaled <= reference and no_scaled >= 4 * reference:
-            return MotionState.STILL
+            return MotionState.STOPPED
         if any_scaled >= reference and no_scaled <= reference:
             return MotionState.MOVING
         return MotionState.UNKNOWN

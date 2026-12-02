@@ -332,6 +332,14 @@ class SynchronizedYaw:
         angle = math.degrees(math.atan2(math.hypot(*np.cross(first, last)), first @ last))
         return np.std(rates, axis=0), np.std(accelerations, axis=0), angle
 
+    def is_stationary(self, now_s, max_age_s):
+        stop = self._stillness
+        return (
+            stop is not None
+            and stop.candidate_end_s is not None
+            and 0 <= now_s - stop.last_at <= max_age_s
+        )
+
     def _finish_bias(self, stop, observed_at):
         samples, duration = stop.candidate, stop.candidate_us
         stop.candidate, stop.candidate_us = [], 0
