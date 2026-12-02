@@ -1033,7 +1033,12 @@ button template (S800: A/C move, D select, B back); a readable
   installed) returns to the launcher. A crash also returns to it with the reason.
   `systemctl stop`, restart and Power Off do not show it.
 
-Install it on the device after `pizero_bikecomputer.service`:
+In `install.sh`, answer Yes to **Install services?** and **Install the boot
+launcher?**. If the board in `setting.conf` is set to `auto`, select the preset
+that matches the device's GPIO buttons when prompted. Keep the existing boot
+settings only if `sharp-drm` is already configured.
+
+To install the launcher separately after `pizero_bikecomputer.service`:
 
 ```
 $ bash scripts/install/install-launcher.sh
@@ -1051,6 +1056,50 @@ that it releases the display and the GPIO lines:
 ```
 $ sudo systemctl stop pizero_launcher
 ```
+
+##### Tailcat remote SSH
+
+On the Pi, answer Yes to **Install the Tailcat binary for remote SSH?** in
+`install.sh`. It uses a working system installation if one exists. Otherwise,
+it installs the [latest stable Tailcat release](https://github.com/tailscale/tailcat/releases/latest)
+and checks downloaded binaries against the release's SHA-256 digest. On the
+original Pi Zero W/WH (ARMv6), it builds the same release from source if an
+ARMv6 binary is unavailable. The build takes time and needs temporary space
+for Go and its build cache. Enable the boot launcher to use the **Remote SSH**
+control. If the launcher is already installed, rerun `install-launcher.sh`
+to update its controls.
+
+Install Tailcat on the Mac separately. Generate a client key once and save
+the printed `nodekey:…` public key. The same Mac public key can be registered on
+more than one device.
+
+```sh
+tailcat genkey --client --key=client-default
+```
+
+Open an existing SSH connection to the Pi, such as BLE SSH, as the user who
+runs the launcher. With Internet access on the Pi, run the following command
+with the Mac's actual public key in place of `nodekey:…`.
+
+```sh
+/usr/local/libexec/pizero-tailcat pair 'nodekey:…'
+```
+
+Copy the returned `tc…` address into the Mac's `~/.ssh/config`. Treat this
+address as a secret. Use the Pi's SSH username and, if you have already pinned
+its host key under a different name, set that name with `HostKeyAlias`.
+
+```sshconfig
+Host bike-tailcat
+    User YOUR_PI_USER
+    ProxyCommand tailcat 'tc…' 22
+```
+
+Turn **Remote SSH** on in **Maintenance**, then connect from the Mac with
+`ssh bike-tailcat`. The same SSH credentials apply. Tailcat stays on through
+launcher and ride-app switches until turned off or the Pi shuts down. To
+replace the Mac key, first turn **Remote SSH** off and repeat `pair` with the new
+public key. The Pi keeps its existing `tc…` address.
 
 # Usage
 

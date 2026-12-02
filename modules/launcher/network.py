@@ -27,12 +27,24 @@ COMMAND_TIMEOUT_SEC = 10
 # Let BlueZ power the controller after an rfkill unblock.
 BLUETOOTH_UNBLOCK_WAIT_SEC = 2
 PAN_INTERFACE = "bnep0"
+TAILCAT_CONTROL = "/usr/local/libexec/pizero-tailcat"
+TAILCAT_UNIT = "pizero_tailcat.service"
+SYSTEMCTL = "/usr/bin/systemctl"
+TAILCAT_ROWS = {
+    "on": PathRow("tailcat", "ON", "Incoming SSH via Tailcat"),
+    "off": PathRow("tailcat", "OFF", "Tailcat · Mac key registered"),
+    "starting": PathRow("tailcat", "…", "Starting Tailcat"),
+    "unpaired": PathRow("tailcat", "OFF", "Register Mac key over SSH", enabled=False),
+    "missing": PathRow("tailcat", "—", "Tailcat not installed", enabled=False),
+    "unavailable": PathRow("tailcat", "—", "Tailcat unavailable", enabled=False),
+    "setup": PathRow("tailcat", "—", "Update launcher installation", enabled=False),
+}
 
 
 def _run(command):
     """Run a command; return None on success or a short error message."""
-    if os.geteuid() == 0 and command[0] == "sudo":
-        command = command[1:]
+    if command[0] == "sudo" and os.geteuid() == 0:
+        command = command[2:] if command[1] == "-n" else command[1:]
     try:
         result = subprocess.run(
             command, capture_output=True, text=True, timeout=COMMAND_TIMEOUT_SEC
@@ -57,7 +69,41 @@ class NetworkPaths:
             self._wifi_row(),
             self._bt_row(bluetooth_blocked),
             self._tunnel_row(bluetooth_blocked),
+            TAILCAT_ROWS[self._tailcat_state()],
         )
+
+    def _tailcat_state(self):
+        try:
+            state = subprocess.check_output(
+                [TAILCAT_CONTROL, "status"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=COMMAND_TIMEOUT_SEC,
+            ).strip()
+        except FileNotFoundError:
+            return "setup"
+        except (OSError, subprocess.SubprocessError):
+            return "unavailable"
+        return state if state in TAILCAT_ROWS else "unavailable"
+
+    def _toggle_tailcat(self):
+        state = self._tailcat_state()
+        row = TAILCAT_ROWS[state]
+        if not row.enabled:
+            return row.detail
+        command = ["sudo", "-n", SYSTEMCTL]
+        stop = [*command, "stop", TAILCAT_UNIT]
+        if state != "off":
+            return _run(stop)
+        if error := _run([*command, "start", TAILCAT_UNIT]):
+            return error
+        for _ in range(20):
+            if self._tailcat_state() == "on":
+                return None
+            if _run([SYSTEMCTL, "is-active", "--quiet", TAILCAT_UNIT]):
+                return "Tailcat could not start"
+            time.sleep(0.5)
+        return _run(stop) or "Tailcat start timed out"
 
     def _wifi_row(self):
         blocked = rfkill_blocked("wlan")
@@ -149,4 +195,6 @@ class NetworkPaths:
             if asyncio.run(service.apply()):
                 return None
             return service.error or "rpi-ble-tunnel operation failed"
+        if name == "tailcat":
+            return self._toggle_tailcat()
         raise ValueError(f"unknown network path: {name}")

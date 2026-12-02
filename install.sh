@@ -6,7 +6,7 @@ set -euo pipefail
 # 1. Creates a Python virtual environment, installs necessary
 #    packages, and prepares the system for running pizero_bikecomputer
 #    application.
-# 2. Optionally installs pizero_bikecomputer.service and sensor packages.
+# 2. Optionally installs services, the boot launcher, Tailcat, and sensor packages.
 #
 # This script is based on the instructions from the pizero_bikecomputer
 # foud here: https://qiita.com/hishi/items/46619b271daaa9ad41b3
@@ -307,6 +307,7 @@ fi
 if [[ "$install_pyqt6" == "true" && "$display_profile" != "spidev" ]]; then
     prompt_and_store "Install optional memory-lcd-drm DMA-BUF presenter (experimental; GUI unchanged)?" install_dmabuf_presenter
 fi
+install_launcher=false
 prompt_and_store "Install services?" install_services
 if [[ "$install_services" == "true" ]]; then
     echo "Select service display:"
@@ -319,7 +320,11 @@ if [[ "$install_services" == "true" ]]; then
         service_display_prompt+=", default $service_display_default"
     fi
     choose_number "$service_display_prompt]" 2 "$service_display_default" service_display
+    if [[ "$display_profile" == "drm" || "$display_profile" == "existing" ]]; then
+        prompt_and_store "Install the boot launcher (sharp-drm MIP and GPIO buttons)?" install_launcher
+    fi
 fi
+prompt_and_store "Install the Tailcat binary for remote SSH?" install_tailcat
 set -e
 TARGET_USER="${SUDO_USER:-${LOGNAME:-$USER}}"
 BOOT_CONFIG_FILE="/boot/firmware/config.txt"
@@ -632,6 +637,10 @@ fi
 # Install Services
 #############################################################
 
+if [[ "$install_tailcat" == "true" ]]; then
+    bash scripts/install/install-tailcat.sh
+fi
+
 if [[ "$install_services" == "true" ]]; then
 
     # GPS service configuration
@@ -656,7 +665,8 @@ if [[ "$install_services" == "true" ]]; then
     if [[ -n "${VIRTUAL_ENV:-}" ]]; then
         script="$VIRTUAL_ENV/bin/python $script"
     else
-        echo "No virtualenv used/activated. Default python will be used"
+        echo "No virtual environment active. Using the current Python 3 interpreter."
+        script="$(command -v python3) $script"
     fi
 
     after=""
@@ -704,7 +714,9 @@ if [[ "$install_services" == "true" ]]; then
         content="${content/@ENVIRONMENT@/$envs}"
         printf '%s\n' "$content" | sudo tee "$o_service_file" > /dev/null
         sudo systemctl daemon-reload
-        sudo systemctl enable pizero_bikecomputer
+        if ! systemctl is-enabled --quiet pizero_launcher.service; then
+            sudo systemctl enable pizero_bikecomputer
+        fi
     fi
 
     if [ -f "$i_post_exec_file" ]; then
@@ -715,6 +727,9 @@ if [[ "$install_services" == "true" ]]; then
         sudo chmod 755 "$o_post_exec_file"
     fi
 
+    if [[ "$install_launcher" == "true" ]]; then
+        bash scripts/install/install-launcher.sh --select-board
+    fi
 fi
 
 echo "✅ pizero_bikecomputer initial setup completed successfully! Please reboot."  # or "Now rebooting"

@@ -1,0 +1,8 @@
+[Unit]
+Description=Pi Zero Bikecomputer Tailcat maintenance listener
+
+[Service]
+User=@USER@
+Type=exec
+ExecStart=/usr/local/libexec/pizero-tailcat serve 22
+TimeoutStopSec=5s

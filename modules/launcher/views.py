@@ -25,9 +25,14 @@ HOME_ROWS = ((300, "maintenance", "Maintenance"), (364, "power", "Power"))
 SHEET_TOP = 214
 # Bottom row of the Power sheet and Maintenance (Cancel / Back).
 BOTTOM_ROW_Y = SHEET_TOP + 44 + 2 * 56
-PATH_ROW_H = 62
-PATH_ROWS_Y = (156, 218, 280)
-PATH_LABELS = {"wifi": "Wi-Fi", "bt": "BT tethering", "tunnel": "BLE tunnel"}
+PATH_TOP = 154
+PATH_ROW_H = 50
+PATH_LABELS = {
+    "wifi": "Wi-Fi",
+    "bt": "BT tethering",
+    "tunnel": "BLE tunnel",
+    "tailcat": "Remote SSH",
+}
 DETAIL_MAX_CHARS = 32
 
 
@@ -213,14 +218,14 @@ class Painter:
         color = BLACK if row.enabled else GRAY
         d.rounded_rectangle(box, 10, outline=color, width=2, fill=WHITE)
         d.text(
-            (MARGIN + 14, y + 18),
+            (MARGIN + 14, y + 15),
             PATH_LABELS[row.name],
             font=self.fonts.row,
             fill=color,
             anchor="lm",
         )
         d.text(
-            (self.width - MARGIN - 14, y + 18),
+            (self.width - MARGIN - 14, y + 15),
             row.value,
             font=self.fonts.body_bold,
             fill=color,
@@ -230,7 +235,7 @@ class Painter:
         if len(detail) > DETAIL_MAX_CHARS:
             detail = detail[: DETAIL_MAX_CHARS - 1] + "…"
         d.text(
-            (MARGIN + 14, y + 41),
+            (MARGIN + 14, y + 34),
             detail,
             font=self.fonts.small,
             fill=DARK_GRAY if row.enabled else GRAY,
@@ -265,8 +270,9 @@ class Painter:
             anchor="lm",
         )
         items = []
-        for i, (y, row) in enumerate(zip(PATH_ROWS_Y, paths)):
-            box = self._path_row(d, y, row, focused=focus == i)
+        for i, row in enumerate(paths):
+            y = PATH_TOP + i * PATH_ROW_H
+            box = self._path_row(d, y, row, focused=focus == i and row.enabled)
             items.append(Item(row.name, box, row.enabled))
         # Back sits where the Power sheet has Cancel.
         box = self._row(
