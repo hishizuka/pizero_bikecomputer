@@ -33,7 +33,10 @@ jobs:
         continue-on-error: true
         run: mypy --ignore-missing-imports --install-types --non-interactive .
       - name: Run unit tests
-        run: python -m pytest tests
+        run: |
+          if [ -n "$(git ls-files -- ':(glob)tests/**/test_*.py' ':(glob)tests/**/*_test.py')" ]; then
+            python -m pytest tests
+          fi
       - name: Check syntax upgrades with pyupgrade
         continue-on-error: true
         run: shopt -s globstar && pyupgrade --py37-plus **/*.py
