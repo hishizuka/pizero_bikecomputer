@@ -13,7 +13,7 @@ from time import monotonic, time_ns
 from modules.app_logger import app_logger
 
 IMU_COORDINATE_VERSION = 1
-IMU_DB_SCHEMA_VERSION = 20  # Motion uses stationary=0, stopped=1 and moving=2.
+IMU_DB_SCHEMA_VERSION = 21  # Motion uses stationary=0, stopped=1 and moving=2.
 
 _TABLES = {
     "session": "utc_ns INTEGER, monotonic_s REAL, coordinate_version INTEGER",
@@ -69,9 +69,6 @@ _TABLES = {
         "monotonic_s REAL, source TEXT, x REAL, y REAL, z REAL, "
         "raw_x INTEGER, raw_y INTEGER, raw_z INTEGER, accuracy INTEGER, "
         "imu_temperature_c REAL, reason TEXT"
-    ),
-    "game_rotation": (
-        "monotonic_s REAL, sensor TEXT, qw REAL, qx REAL, qy REAL, qz REAL, accuracy_rad REAL"
     ),
     "magnetic": (
         "observed_at REAL, received_at REAL, raw_x REAL, raw_y REAL, raw_z REAL, "
@@ -235,6 +232,15 @@ class ImuDB:
 
     def put_gnss_fix(self, **fields):
         self.put("gnss_fix", *(fields.get(column) for column in _GNSS_FIX_COLUMNS))
+
+    def put_rotation(self, kind, observation):
+        self.put(
+            "rotation", kind, *observation.quaternion_wxyz,
+            observation.azimuth_deg, observation.pitch_deg, observation.roll_deg,
+            observation.heading_accuracy_deg, observation.state, observation.reference_frame,
+            observation.measured_at_ns, observation.seq, observation.stream_epoch,
+            observation.source_id, observation.session_id, observation.clock_id,
+        )
 
     def flush(self):
         with self._enqueue_lock:

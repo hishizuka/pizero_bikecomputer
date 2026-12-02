@@ -14,6 +14,7 @@ from .sensor_imu import G as G
 from .sensor_imu import GyroInterval, MotionUpdate, SensorIMU
 from .i2c.detection import detect_sensors
 from .i2c.polled_gyro import PolledGyro
+from .rotation_vector import ROTATION_VECTOR_FRAMES, RotationVectorObservation
 
 _BMI270_OFFSET_RAD_S = math.radians(0.061)
 
@@ -604,16 +605,25 @@ class SensorI2C(SensorIMU, Sensor):
             return
         for observed_at, kind, details in recovery_events:
             db.put("event", observed_at, kind, details)
-        wall_to_monotonic = time.monotonic() - time.time_ns() / 1e9
+        wall_to_monotonic_ns = time.monotonic_ns() - time.time_ns()
         for stamp, kind, sensor_id, accuracy, offsets in diagnostics:
-            observed_at = stamp / 1e9 + wall_to_monotonic
+            observed_at = (stamp + wall_to_monotonic_ns) / 1e9
             if kind == "bhi3_bsx":
                 self._record_gyro_offset(kind, observed_at, offsets, accuracy=accuracy)
             else:
                 db.put("event", observed_at, kind, {"sensor_id": sensor_id, "accuracy": accuracy})
         if game_rotation is not None:
-            stamp, quaternion, accuracy = game_rotation
-            db.put("game_rotation", stamp / 1e9 + wall_to_monotonic, name, *quaternion, accuracy)
+            # Game rotation provides no absolute heading accuracy.
+            stamp, quaternion, _ = game_rotation
+            kind = "game_rotation_vector"
+            observation = RotationVectorObservation(
+                state="available",
+                reference_frame=ROTATION_VECTOR_FRAMES[kind],
+                measured_at_ns=stamp + wall_to_monotonic_ns,
+                source_id=name,
+                clock_id="host_monotonic",
+            ).with_quaternion(quaternion)
+            db.put_rotation(kind, observation)
 
     def _stationary_gyro_temperature(self):
         if self._i2c_imu_name == "BHI3_S":
