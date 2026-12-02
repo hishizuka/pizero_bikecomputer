@@ -1,6 +1,6 @@
 import numpy as np
 
-from modules.qt._qt_qtwidgets import pg, qasync
+from modules.qt._qt_qtwidgets import QtGui, pg, qasync
 from modules.pyqt.pyqt_screen_widget import ScreenWidget
 
 HOLIZONTAL_ITEMS = 4
@@ -19,6 +19,14 @@ def build_item_layout(elements, cols, widget_name):
 
 
 class ValueGraphWidget(ScreenWidget):
+    def __init__(self, parent, config):
+        width, height = config.display.resolution
+        cols = VERTICAL_ITEMS if width < height else HOLIZONTAL_ITEMS
+        layout, self.plot_y = build_item_layout(
+            self.elements, cols, type(self).__name__
+        )
+        super().__init__(parent, config, layout)
+
     def set_font_size(self, length):
         self.font_size = int(length / 7)
         self.set_minimum_size()
@@ -32,7 +40,6 @@ class ValueGraphWidget(ScreenWidget):
 
 class PerformanceGraphWidget(ValueGraphWidget):
     elements = ("Power", "HR", "W'bal(Norm)", "LapTime")
-    item_layout = {}
 
     # for Power
     # brush = pg.mkBrush(color=(0,160,255,64))
@@ -44,14 +51,6 @@ class PerformanceGraphWidget(ValueGraphWidget):
     pen2 = pg.mkPen(color=(255, 0, 0), width=2)
 
     def __init__(self, parent, config):
-        s = config.display.resolution
-        cols = VERTICAL_ITEMS if s[0] < s[1] else HOLIZONTAL_ITEMS
-        self.item_layout, plot_y = build_item_layout(
-            self.elements, cols, self.__class__.__name__
-        )
-        self.plot_x = 0
-        self.plot_y = plot_y
-
         self.display_item = config.G_GUI_PERFORMANCE_GRAPH_DISPLAY_ITEM
         self.item = {
             "POWER": {
@@ -80,7 +79,7 @@ class PerformanceGraphWidget(ValueGraphWidget):
         self.power_bar_x1 = np.asarray(self.plot_data_x1[1:], dtype=np.float32)
         self.empty_bar_data = np.asarray([], dtype=np.float32)
 
-        super().__init__(parent, config, self.item_layout)
+        super().__init__(parent, config)
 
     def setup_ui_extra(self):
         # 1st graph: POWER
@@ -134,7 +133,7 @@ class PerformanceGraphWidget(ValueGraphWidget):
         # p2 on p1
         self.p1.setZValue(-100)
 
-        self.layout.addWidget(plot, self.plot_y, self.plot_x, -1, -1)
+        self.layout.addWidget(plot, self.plot_y, 0, -1, -1)
         self._sync_overlay_view()
 
     def _sync_overlay_view(self):
@@ -199,8 +198,7 @@ class PerformanceGraphWidget(ValueGraphWidget):
 
 
 class AccelerationGraphWidget(ValueGraphWidget):
-    elements = ("Motion", "M_Stat")
-    item_layout = {}
+    elements = ("Motion", "M_Stat", "Any Motion", "No Motion")
 
     # for acc
     pen1 = pg.mkPen(color=(0, 0, 255), width=3)
@@ -209,16 +207,23 @@ class AccelerationGraphWidget(ValueGraphWidget):
 
     g_range = 0.3
 
-    def __init__(self, parent, config):
-        s = config.display.resolution
-        cols = VERTICAL_ITEMS if s[0] < s[1] else HOLIZONTAL_ITEMS
-        self.item_layout, plot_y = build_item_layout(
-            self.elements, cols, self.__class__.__name__
-        )
-        self.plot_x = 0
-        self.plot_y = plot_y
-
-        super().__init__(parent, config, self.item_layout)
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        for item in self.items:
+            label = item.label
+            text_width = label.fontMetrics().horizontalAdvance(label.text())
+            available_width = label.width() - 2
+            if text_width > available_width:
+                font = label.font()
+                font.setPixelSize(max(1, font.pixelSize() * available_width // text_width))
+                while (
+                    font.pixelSize() > 1
+                    and QtGui.QFontMetrics(font, label).horizontalAdvance(label.text())
+                    > available_width
+                ):
+                    font.setPixelSize(font.pixelSize() - 1)
+                label.setFont(font)
+        self.layout.activate()
 
     def setup_ui_extra(self):
         plot = pg.PlotWidget()
@@ -250,7 +255,7 @@ class AccelerationGraphWidget(ValueGraphWidget):
         plot.setXRange(0, self.config.G_GUI_ACC_TIME_RANGE)
         plot.setMouseEnabled(x=False, y=False)
 
-        self.layout.addWidget(plot, self.plot_y, self.plot_x, -1, -1)
+        self.layout.addWidget(plot, self.plot_y, 0, -1, -1)
         self._sync_overlay_views()
 
     def _sync_overlay_views(self):
@@ -267,60 +272,23 @@ class AccelerationGraphWidget(ValueGraphWidget):
     async def update_display(self):
         super().update_display()
 
-        X = 0
-        Y = 1
-        Z = 2
-
-        v = self.sensor.sensor_i2c.graph_values["g_acc"]
-        all_nan = {X: True, Y: True, Z: True}
-        for key in all_nan.keys():
-            chk = np.isnan(v[key])
-            if False in chk:
-                all_nan[key] = False
-        m = [x for x in v[0] if not np.isnan(x)]
-        median = None
-        if len(m):
-            median = m[-1]
-
-        if median is not None:
-            self.p1.setYRange(-self.g_range, self.g_range)
-            self.p2.setYRange(-self.g_range, self.g_range)
-            self.p3.setYRange(-self.g_range, self.g_range)
-
-        if not all_nan[X]:
-            self.acc_curve_x.setData(v[X])
-        else:
-            self.acc_curve_x.setData([])
-
-        if not all_nan[Y]:
-            self.acc_curve_y.setData(v[Y])
-        else:
-            self.acc_curve_y.setData([])
-
-        if not all_nan[Z]:
-            self.acc_curve_z.setData(v[Z])
-        else:
-            self.acc_curve_z.setData([])
+        samples = self.sensor.sensor_i2c.graph_values["g_acc"]
+        curves = self.acc_curve_x, self.acc_curve_y, self.acc_curve_z
+        for axis, curve in enumerate(curves):
+            data = samples[axis]
+            has_data = not np.isnan(data).all()
+            if axis == 0 and has_data:
+                for view in (self.p1, self.p2, self.p3):
+                    view.setYRange(-self.g_range, self.g_range)
+            curve.setData(data if has_data else [])
 
 
 class AltitudeGraphWidget(ValueGraphWidget):
     elements = ("Grade", "Grade(spd)", "Altitude", "Alt.(GPS)")
-    item_layout = {}
 
     # for altitude_raw
     pen1 = pg.mkPen(color=(0, 0, 0), width=2)
     pen2 = pg.mkPen(color=(255, 0, 0), width=3)
-
-    def __init__(self, parent, config):
-        s = config.display.resolution
-        cols = VERTICAL_ITEMS if s[0] < s[1] else HOLIZONTAL_ITEMS
-        self.item_layout, plot_y = build_item_layout(
-            self.elements, cols, self.__class__.__name__
-        )
-        self.plot_x = 0
-        self.plot_y = plot_y
-
-        super().__init__(parent, config, self.item_layout)
 
     def setup_ui_extra(self):
         plot = pg.PlotWidget()
@@ -348,7 +316,7 @@ class AltitudeGraphWidget(ValueGraphWidget):
         self.y_range = 15
         self.y_shift = 0  # self.y_ra  nge * 0.25
 
-        self.layout.addWidget(plot, self.plot_y, self.plot_x, -1, -1)
+        self.layout.addWidget(plot, self.plot_y, 0, -1, -1)
         self._sync_overlay_view()
 
     def _sync_overlay_view(self):

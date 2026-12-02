@@ -446,6 +446,14 @@ class GUI_Config:
         ),
         "Motion": (("1.1f", ""), lambda self: self.sensor.values["I2C"]["motion"]),
         "M_Stat": (("1.1f", ""), lambda self: self.sensor.values["I2C"]["m_stat"]),
+        "Any Motion": (
+            G_UNIT["Int"],
+            lambda self: self.sensor.values["I2C"]["any_motion"],
+        ),
+        "No Motion": (
+            G_UNIT["Int"],
+            lambda self: self.sensor.values["I2C"]["no_motion"],
+        ),
         "ACC_X": (
             G_UNIT["Acceleration"],
             lambda self: self.sensor.values["I2C"]["acc"][0],
