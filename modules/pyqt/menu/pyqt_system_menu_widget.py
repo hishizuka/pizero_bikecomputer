@@ -50,7 +50,7 @@ class SystemMenuWidget(MenuWidget):
         self.change_page("Network", preprocess=True)
 
     def display_settings(self):
-        self.change_page("Display", preprocess=True)
+        self.change_page("Display")
 
     def debug(self):
         self.change_page("Debug", preprocess=True)
@@ -97,7 +97,7 @@ class DisplayMenuWidget(MenuWidget):
             (
                 self.AUTO_BRIGHTNESS_BUTTON,
                 "toggle",
-                lambda: self.onoff_auto_brightness(True),
+                self.onoff_auto_brightness,
             ),
             (self.BRIGHTNESS_BUTTON, "submenu", self.brightness),
             (self.DITHERING_BUTTON, "submenu", self.dithering),
@@ -106,21 +106,15 @@ class DisplayMenuWidget(MenuWidget):
         self.add_buttons(button_conf)
         self.update_button_status()
 
-    def preprocess(self):
-        self.update_button_status()
-
     def showEvent(self, event):
         self.update_button_status()
         super().showEvent(event)
 
-    def onoff_auto_brightness(self, change=True):
+    def onoff_auto_brightness(self):
         display = self.config.display
-        if change:
-            display.set_auto_backlight(not display.use_auto_backlight)
-            self.config.setting.write_config()
-        self.buttons[self.AUTO_BRIGHTNESS_BUTTON].change_toggle(
-            display.use_auto_backlight
-        )
+        display.set_auto_backlight(not display.use_auto_backlight)
+        self.update_button_status()
+        self.config.setting.write_config()
 
     def brightness(self):
         self.change_page("Brightness", preprocess=True)
@@ -140,12 +134,15 @@ class DisplayMenuWidget(MenuWidget):
         has_brightness = display.has_backlight and bool(display.brightness_table)
         light_sensors = self.sensor_i2c.available_sensors["LIGHT"]
         self.buttons[self.AUTO_BRIGHTNESS_BUTTON].onoff_button(
-            display.allow_auto_backlight and any(light_sensors.values())
+            display.allow_auto_backlight
+            and (display.use_auto_backlight or any(light_sensors.values()))
         )
         self.buttons[self.AUTO_BRIGHTNESS_BUTTON].change_toggle(
             display.use_auto_backlight
         )
-        self.buttons[self.BRIGHTNESS_BUTTON].onoff_button(has_brightness)
+        self.buttons[self.BRIGHTNESS_BUTTON].onoff_button(
+            has_brightness and not display.use_auto_backlight
+        )
         self.buttons[self.DITHERING_BUTTON].onoff_button(bool(display.dithering_modes))
 
 
