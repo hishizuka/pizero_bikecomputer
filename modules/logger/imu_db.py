@@ -13,7 +13,7 @@ from time import monotonic, time_ns
 from modules.app_logger import app_logger
 
 IMU_COORDINATE_VERSION = 1
-IMU_DB_SCHEMA_VERSION = 21  # Motion uses stationary=0, stopped=1 and moving=2.
+IMU_DB_SCHEMA_VERSION = 22  # Motion uses stationary=0, stopped=1 and moving=2.
 
 _TABLES = {
     "session": "utc_ns INTEGER, monotonic_s REAL, coordinate_version INTEGER",
@@ -21,12 +21,6 @@ _TABLES = {
         "epoch INTEGER, seq INTEGER, ts_ms INTEGER, dt_us INTEGER, received_at REAL, "
         "continuous INTEGER, gx REAL, gy REAL, gz REAL, ax REAL, ay REAL, az REAL, "
         "ugx REAL, ugy REAL, ugz REAL, unpaired_samples INTEGER"
-    ),
-    "gyro_uncalibrated": (
-        "monotonic_s REAL, measured_at_ns INTEGER, seq INTEGER, stream_epoch INTEGER, "
-        "source_id TEXT, session_id TEXT, clock_id TEXT, "
-        "x REAL, y REAL, z REAL, bias_x REAL, bias_y REAL, bias_z REAL, "
-        "start_measured_at_ns INTEGER, dt_us INTEGER, gx REAL, gy REAL, gz REAL"
     ),
     "temperature": "monotonic_s REAL, source TEXT, sensor TEXT, value_c REAL",
     "pressure": (
