@@ -1,4 +1,5 @@
 import asyncio
+from functools import partial
 
 from modules.app_logger import app_logger
 from modules.qt._qt_qtwidgets import (
@@ -632,102 +633,59 @@ class ListItemWidget(QtWidgets.QWidget):
 
 class UploadActivityMenuWidget(MenuWidget):
     AUTO_UPLOAD_BUTTON = "Auto Upload"
-    AUTO_UPLOAD_SERVICE_BUTTONS = {
-        "STRAVA": "Strava",
-        "GARMIN": "Garmin",
-        "RWGPS": "Ride with GPS",
-    }
-    MANUAL_UPLOAD_BUTTONS = {
-        "STRAVA": "Upload to Strava",
-        "GARMIN": "Upload to Garmin",
-        "RWGPS": "Upload to Ride with GPS",
+    SERVICES = {
+        "RWGPS": ("Ride with GPS", icons.RideWithGPSIcon, 4, "rwgps_upload"),
+        "GARMIN": ("Garmin", icons.GarminIcon, 5, "garmin_upload"),
+        "STRAVA": ("Strava", icons.StravaIcon, 4, "strava_upload"),
     }
 
     def setup_menu(self):
-        button_conf = (
-            # Name(page_name), button_attribute, connected functions, icon
+        size = icons.BASE_LOGO_SIZE
+        automatic = [
+            (label, "toggle", partial(self.onoff_auto_upload_service, service))
+            for service, (label, _, _, _) in self.SERVICES.items()
+        ]
+        manual = [
             (
-                self.AUTO_UPLOAD_BUTTON,
-                "toggle",
-                lambda: self.onoff_auto_upload(True),
-            ),
-            (
-                self.AUTO_UPLOAD_SERVICE_BUTTONS["STRAVA"],
-                "toggle",
-                lambda: self.onoff_auto_upload_service("STRAVA", True),
-            ),
-            (
-                self.AUTO_UPLOAD_SERVICE_BUTTONS["GARMIN"],
-                "toggle",
-                lambda: self.onoff_auto_upload_service("GARMIN", True),
-            ),
-            (
-                self.AUTO_UPLOAD_SERVICE_BUTTONS["RWGPS"],
-                "toggle",
-                lambda: self.onoff_auto_upload_service("RWGPS", True),
-            ),
-            ("", None, None),
-            (
-                self.MANUAL_UPLOAD_BUTTONS["STRAVA"],
+                f"Upload to {label}",
                 "cloud_upload",
-                self.strava_upload,
-                (icons.StravaIcon(), (icons.BASE_LOGO_SIZE * 4, icons.BASE_LOGO_SIZE)),
-            ),
-            (
-                self.MANUAL_UPLOAD_BUTTONS["GARMIN"],
-                "cloud_upload",
-                self.garmin_upload,
-                (icons.GarminIcon(), (icons.BASE_LOGO_SIZE * 5, icons.BASE_LOGO_SIZE)),
-            ),
-            (
-                self.MANUAL_UPLOAD_BUTTONS["RWGPS"],
-                "cloud_upload",
-                self.rwgps_upload,
-                (
-                    icons.RideWithGPSIcon(),
-                    (icons.BASE_LOGO_SIZE * 4, icons.BASE_LOGO_SIZE),
-                ),
-            ),
+                partial(self._manual_upload, service),
+                (icon(), (size * width, size)),
+            )
+            for service, (label, icon, width, _) in self.SERVICES.items()
+        ]
+        self.add_buttons(
+            [
+                (self.AUTO_UPLOAD_BUTTON, "toggle", self.onoff_auto_upload),
+                *automatic,
+                ("", None, None),
+                *manual,
+            ]
         )
-        self.add_buttons(button_conf)
 
     def preprocess(self):
         for button in self.buttons.values():
             button.reset_loading_state()
-        self.onoff_auto_upload(False)
-        for service in self.AUTO_UPLOAD_SERVICE_BUTTONS:
-            self.onoff_auto_upload_service(service, False)
+        self.buttons[self.AUTO_UPLOAD_BUTTON].change_toggle(self.config.G_AUTO_UPLOAD)
+        for service, (label, _, _, _) in self.SERVICES.items():
+            self.buttons[label].change_toggle(self.config.G_AUTO_UPLOAD_SERVICE[service])
 
-    def onoff_auto_upload(self, change=True):
-        if change:
-            self.config.G_AUTO_UPLOAD = not self.config.G_AUTO_UPLOAD
-            self.config.setting.write_config()
+    def onoff_auto_upload(self):
+        self.config.G_AUTO_UPLOAD = not self.config.G_AUTO_UPLOAD
+        self.config.setting.write_config()
         self.buttons[self.AUTO_UPLOAD_BUTTON].change_toggle(self.config.G_AUTO_UPLOAD)
 
-    def onoff_auto_upload_service(self, service, change=True):
-        if change:
-            self.config.G_AUTO_UPLOAD_SERVICE[service] = (
-                not self.config.G_AUTO_UPLOAD_SERVICE[service]
-            )
-            self.config.setting.write_config()
-        button_name = self.AUTO_UPLOAD_SERVICE_BUTTONS[service]
-        self.buttons[button_name].change_toggle(
-            self.config.G_AUTO_UPLOAD_SERVICE[service]
-        )
+    def onoff_auto_upload_service(self, service):
+        statuses = self.config.G_AUTO_UPLOAD_SERVICE
+        statuses[service] = not statuses[service]
+        self.config.setting.write_config()
+        self.buttons[self.SERVICES[service][0]].change_toggle(statuses[service])
 
-    @qasync.asyncSlot()
-    async def strava_upload(self):
-        await self._manual_upload("STRAVA", self.config.api.strava_upload)
+    @qasync.asyncSlot(str)
+    async def _manual_upload(self, service):
+        label, _, _, method = self.SERVICES[service]
+        upload = getattr(self.config.api, method)
 
-    @qasync.asyncSlot()
-    async def garmin_upload(self):
-        await self._manual_upload("GARMIN", self.config.api.garmin_upload)
-
-    @qasync.asyncSlot()
-    async def rwgps_upload(self):
-        await self._manual_upload("RWGPS", self.config.api.rwgps_upload)
-
-    async def _manual_upload(self, service, upload):
         async def run():
             caller_name = f"manual_{service.lower()}_upload"
             async with self.config.network.bt_tethering_session(
@@ -737,7 +695,7 @@ class UploadActivityMenuWidget(MenuWidget):
                     return False
                 return await upload()
 
-        await self.buttons[self.MANUAL_UPLOAD_BUTTONS[service]].run(run)
+        await self.buttons[f"Upload to {label}"].run(run)
 
 
 class LiveTrackMenuWidget(MenuWidget):
