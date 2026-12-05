@@ -53,6 +53,8 @@ class HeadingMotionResult:
     magnetic_updates: tuple["HeadingMotionResult", ...] = ()
     pitch_rad: float = math.nan
     roll_rad: float = math.nan
+    magnetic_riding: bool = False
+    magnetic_gravity_phase_deg: float = math.nan
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,6 +75,7 @@ class _Span:
     velocity: np.ndarray
     yaw_deg: float
     segment: int
+    acceleration: tuple[float, float, float] | None
 
 
 @dataclass
@@ -107,6 +110,7 @@ class SynchronizedYaw:
     G_GRAVITY_MAX_TURN_WITHOUT_SPEED_RAD_S = 0.12
     G_GRAVITY_STABILITY_DOT = math.cos(math.radians(9))
     G_SPEED_MAX_AGE_S = 1.5
+    G_MAGNETIC_MIN_SPEED_MPS = 6 / 3.6
     G_BANK_WINDOW_S = 2.0
     G_MIN_HORIZONTAL = 0.2
     G_ROTATION_STEP_RAD = math.radians(10)
@@ -210,6 +214,20 @@ class SynchronizedYaw:
         # Navigation coordinates are north/west/up: compass yaw is clockwise.
         return -math.degrees(math.atan2(forward[1], forward[0]))
 
+    def _gravity_heading(self, vector, acceleration):
+        # Project the mounted bike's forward axis onto the measured horizontal plane.
+        if acceleration is None:
+            return math.nan
+        magnitude = np.linalg.norm(acceleration)
+        if not 0.9 <= magnitude <= 1.1:
+            return math.nan
+        up = np.asarray(acceleration) / magnitude
+        forward = self._forward - (self._forward @ up) * up
+        if np.linalg.norm(forward) < self.G_MIN_HORIZONTAL:
+            return math.nan
+        left = np.cross(up, forward)
+        return math.degrees(math.atan2(left @ vector, forward @ vector)) % 360
+
     def _advance(self, orientation, velocity, duration):
         steps = max(
             1,
@@ -258,6 +276,7 @@ class SynchronizedYaw:
                 np.zeros(3),
                 0.0,
                 self._segment,
+                interval.acceleration,
             )
         )
         self._prune_spans(end)
@@ -556,6 +575,7 @@ class SynchronizedYaw:
                 velocity,
                 self._yaw,
                 self._segment,
+                interval.acceleration,
             )
         )
         self._prune_spans(end)
@@ -573,7 +593,7 @@ class SynchronizedYaw:
                 temperature_c,
             )
 
-    def _at(self, timestamp):
+    def _at(self, timestamp, *, include_acceleration=False):
         for span in reversed(self._spans):
             if span.start_s - self.G_BOUNDARY_ERROR_S <= timestamp <= span.end_s + 1e-9:
                 duration = min(
@@ -583,7 +603,8 @@ class SynchronizedYaw:
                     span.orientation, span.velocity, duration
                 )
                 if math.isfinite(delta):
-                    return span.yaw_deg + delta, span.segment
+                    current = (span.yaw_deg + delta, span.segment)
+                    return (*current, span.acceleration) if include_acceleration else current
         return None
 
     def yaw_at_age(self, age_s, *, now_s):
@@ -767,6 +788,12 @@ class SynchronizedYaw:
                 self._pending.clear()
                 self._previous_mag = None
                 self._result = HeadingMotionResult("UNVERIFIED")
+        # An invalid current speed must not reuse a previously valid speed.
+        riding = (
+            speed_observation is not None
+            and speed_observation.is_fresh(now_s, self.G_SPEED_MAX_AGE_S)
+            and speed_observation.value >= self.G_MAGNETIC_MIN_SPEED_MPS
+        )
         while self._pending:
             sample = self._pending[0]
             timestamp = sample.ts_ms / 1000
@@ -775,13 +802,22 @@ class SynchronizedYaw:
             if not stale and (latest is None or timestamp > latest.ts_ms / 1000):
                 break
             self._pending.popleft()
-            current = None if stale else self._at(timestamp)
+            current = None if stale else self._at(timestamp, include_acceleration=True)
             field = tilt = math.nan
-            heading = math.nan
-            if magnetic_heading is not None:
-                bank = self._bank_angle(current, sample) if current is not None else None
+            heading = gravity_heading = math.nan
+            magnetic_riding = False
+            if magnetic_heading is not None and current is not None:
+                speed = self._speed_at(timestamp + self._offset) if riding else None
+                magnetic_riding = (
+                    speed is not None and speed.value >= self.G_MAGNETIC_MIN_SPEED_MPS
+                )
+                bank = self._bank_angle(current, sample)
                 if bank is not None:
                     heading, field, tilt = magnetic_heading(sample.value, bank)
+                    if not magnetic_riding:
+                        gravity_heading = self._gravity_heading(
+                            sample.value, current[2]
+                        )
             previous = self._previous_mag
             continuous = (
                 current is not None
@@ -811,6 +847,8 @@ class SynchronizedYaw:
                 magnetic_observed_at=(
                     sample.observed_at if magnetic_heading is not None else None
                 ),
+                magnetic_riding=magnetic_riding,
+                magnetic_gravity_phase_deg=gravity_heading,
             )
             magnetic_updates.append(self._result)
         gyro_age = (

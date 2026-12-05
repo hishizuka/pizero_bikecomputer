@@ -92,6 +92,7 @@ class MagneticHeadingCorrection:
     G_MAX_TURN_DEG_S = 1.5
     G_TARGET_GATE_DEG = 60.0
     G_RESIDUAL_GATE_DEG = 30.0
+    G_F1_MIN_BIN_SAMPLES = 5
     G_RESIDUAL_MIN_BIN_SAMPLES = 30
     G_READY_SAMPLES = 60
     G_CONFIRM_SAMPLES = 30
@@ -262,11 +263,19 @@ class MagneticHeadingCorrection:
             ):
                 self._history.popleft()
 
-    def correct_heading_for_motion(self, phase_deg):
-        """Evaluate a declination-free physical phase using this model revision."""
+    def uses_f1(self, phase_deg):
+        return (
+            self.ready
+            and math.isfinite(phase_deg)
+            and self.bin_samples[int((phase_deg % 360) // 45)]
+            >= self.G_F1_MIN_BIN_SAMPLES
+        )
+
+    def correct_heading_for_motion(self, phase_deg, declination_deg=0.0):
+        """Correct the physical phase with F1 or apply the magnetic declination."""
         return (
             (phase_deg - self.f1.predict(phase_deg)) % 360
-            if self.ready else phase_deg
+            if self.uses_f1(phase_deg) else (phase_deg + declination_deg) % 360
         )
 
     def learning_allowed(self, *, wheel_speed, wheel_available, gps_speed):
@@ -518,9 +527,10 @@ class MagneticHeadingCorrection:
                 tuple(self._teacher_evidence),
             )
         heading = (heading_magnetic_deg - heading_magnetic_declination_deg) % 360.0
+        uses_f1 = self.uses_f1(heading)
         corrected = (
             self.correct_heading_for_motion(heading)
-            if self.ready else heading_magnetic_deg
+            if uses_f1 else heading_magnetic_deg
         )
         self._update_ms.append((time.perf_counter() - update_start) * 1000.0)
         if clock >= self._last_debug_timestamp + self.G_DEBUG_INTERVAL_S:
@@ -535,7 +545,7 @@ class MagneticHeadingCorrection:
             self._debug_counts.clear()
             self._last_debug_timestamp = clock
         return MagneticHeadingCorrectionResult(
-            float(corrected), "F1" if self.ready else "NONE", self.samples,
+            float(corrected), "F1" if uses_f1 else "NONE", self.samples,
             int(self.bin_samples[int(heading // 45)]),
             tuple(self._teacher_evidence),
         )

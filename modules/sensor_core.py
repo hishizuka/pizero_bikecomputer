@@ -575,10 +575,7 @@ class SensorCore:
         i2c.update(pitch=pitch, roll=roll, grade_pitch=100 * math.tan(pitch))
 
         def correct_phase(phase):
-            return (
-                model.correct_heading_for_motion(phase)
-                if model.ready else (phase + declination) % 360
-            )
+            return model.correct_heading_for_motion(phase, declination)
 
         # Publish against the current model before learning from this update.
         if self.sensor_i2c.magnetometer_present is False:
@@ -604,14 +601,20 @@ class SensorCore:
                 else HeadingFusionResult(np.nan, "INVALID", "NO_GYRO", "UNVERIFIED")
             )
         else:
+            phase = motion.magnetic_phase_deg if magnetic_at is not None else np.nan
+            fallback_phase = (
+                motion.magnetic_gravity_phase_deg
+                if math.isfinite(motion.gyro_yaw_deg) and not motion.magnetic_riding
+                else phase
+            )
             heading = self.heading_fusion.update(
                 now=now,
                 motion=motion,
                 correct_phase=correct_phase,
-                magnetic_heading=correct_phase(magnetic_raw - declination),
+                magnetic_heading=correct_phase(phase),
                 magnetic_at=magnetic_at,
                 magnetic_field=motion.magnetic_field_ut,
-                model_ready=model.ready,
+                model_ready=model.uses_f1(fallback_phase),
                 physical_ready=physical_ready,
             )
         if (
@@ -677,9 +680,7 @@ class SensorCore:
                 generation=model.generation,
                 supports_gyro_intervals=supports_gyro_intervals,
                 physical_ready=physical_ready,
-                transform_heading=(
-                    model.correct_heading_for_motion if supports_gyro_intervals else None
-                ),
+                transform_heading=correct_phase if supports_gyro_intervals else None,
                 yaw_diagnostics=(
                     self.heading_fusion.yaw_diagnostics if supports_gyro_intervals
                     else ("NO_GYRO", None)

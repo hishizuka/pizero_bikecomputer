@@ -21,6 +21,7 @@ class HeadingFusionResult:
 class _YawReference:
     offset: float
     observed_at: float
+    provisional: bool = False
 
 
 class HeadingFusion:
@@ -68,12 +69,7 @@ class HeadingFusion:
 
     def _observe(self, sample, now_s, correct_phase):
         key = (sample.checked_epoch, sample.checked_seq)
-        if key == self._checked:
-            return False
-        if sample.magnetic_observed_at is None or not (
-            math.isfinite(sample.magnetic_phase_deg)
-            and math.isfinite(sample.magnetic_yaw_deg)
-        ):
+        if key == self._checked or sample.magnetic_observed_at is None:
             return False
         at = sample.magnetic_observed_at.timestamp()
         if (
@@ -81,17 +77,35 @@ class HeadingFusion:
             or sample.magnetic_segment != self._segment
         ):
             return False
+        self._checked = key
+        riding = sample.magnetic_riding
+        reference = self._reference
+        if not riding and reference is not None:
+            self._window.clear()
+            self._turn.clear()
+            self._last_sample = None
+            return False
+        phase = sample.magnetic_phase_deg if riding else sample.magnetic_gravity_phase_deg
+        if not (
+            math.isfinite(phase)
+            and math.isfinite(sample.magnetic_yaw_deg)
+            and (not riding or math.isfinite(sample.tilt_correction_deg))
+        ):
+            return False
         previous = self._last_sample
         if previous is not None and at <= previous[0]:
             return False
-        self._checked = key
-        self._last_sample = (at, sample.magnetic_phase_deg, sample.magnetic_yaw_deg)
-        if previous is not None and at - previous[0] > self.G_MAX_MAG_AGE_S:
+        self._last_sample = (at, phase, sample.magnetic_yaw_deg, riding)
+        if previous is not None and (
+            at - previous[0] > self.G_MAX_MAG_AGE_S or riding != previous[3]
+        ):
             self._window.clear()
             self._turn.clear()
             previous = None
-        heading = correct_phase(sample.magnetic_phase_deg)
-        reference = self._reference
+        heading = correct_phase(phase)
+        # Keep publishing the provisional offset while checking a fresh riding window.
+        if reference is not None and reference.provisional:
+            reference = None
         offset = (heading - sample.magnetic_yaw_deg) % 360
         residual = (
             get_angle_difference(offset, reference.offset)
@@ -103,7 +117,7 @@ class HeadingFusion:
             previous_offset = correct_phase(previous[1]) - previous[2]
             jump = abs(get_angle_difference(offset, previous_offset))
             if jump > self.G_MAGNETIC_JUMP_DEG and abs(residual) > self.G_REJECT_DEG:
-                self._fault_phase = sample.magnetic_phase_deg
+                self._fault_phase = phase
                 self.magnetic_rejected = True
                 self._window.clear()
                 self.magnetic_state = "REJECTED"
@@ -127,7 +141,7 @@ class HeadingFusion:
                 and abs(sample.delta_heading_deg)
                 > self.G_MAX_TURN_DEG_S * sample.delta_time_s
             )
-        if turning or abs(sample.tilt_correction_deg) > self.G_MAX_TILT_DEG:
+        if turning or (riding and abs(sample.tilt_correction_deg) > self.G_MAX_TILT_DEG):
             self._window.clear()
             self.magnetic_state = "TURN_HOLD"
             return False
@@ -139,7 +153,7 @@ class HeadingFusion:
         still_faulty = (
             reference is None
             and self._fault_phase is not None
-            and abs(get_angle_difference(sample.magnetic_phase_deg, self._fault_phase))
+            and abs(get_angle_difference(phase, self._fault_phase))
             < self.G_MAGNETIC_JUMP_DEG
         )
         if (reference is not None or still_faulty) and abs(residual) > limit:
@@ -151,7 +165,7 @@ class HeadingFusion:
             self.magnetic_state = "FIELD_OUTLIER"
             return False
 
-        self._window.append((at, sample.magnetic_phase_deg, sample.magnetic_yaw_deg))
+        self._window.append((at, phase, sample.magnetic_yaw_deg))
         while self._window and at - self._window[0][0] > self.G_MAGNETIC_HISTORY_S:
             self._window.popleft()
         while (
@@ -180,7 +194,7 @@ class HeadingFusion:
             candidate = (
                 reference.offset + max(-slew, min(slew, gain * correction))
             ) % 360
-        self._reference = _YawReference(candidate, at)
+        self._reference = _YawReference(candidate, at, provisional=not riding)
         self.magnetic_state = "RECOVERED" if self.magnetic_rejected else "ACCEPTED"
         self.magnetic_rejected = False
         self._fault_phase = None
@@ -223,8 +237,7 @@ class HeadingFusion:
         if motion is not None and math.isfinite(motion.gyro_yaw_deg):
             used = False
             for sample in motion.magnetic_updates or (motion,):
-                if math.isfinite(sample.tilt_correction_deg):
-                    used |= self._observe(sample, now_s, correct_phase)
+                used |= self._observe(sample, now_s, correct_phase)
             reference = self._reference
             if reference is not None:
                 heading = (motion.gyro_yaw_deg + reference.offset) % 360
@@ -237,6 +250,8 @@ class HeadingFusion:
                     self.magnetic_state,
                 )
             reason = "NO_REFERENCE"
+            if not motion.magnetic_riding:
+                magnetic_heading = correct_phase(motion.magnetic_gravity_phase_deg)
         elif motion is not None and motion.gyro_segment is not None:
             reason = "GYRO_STALE"
         self.yaw_diagnostics = (reason, None)
