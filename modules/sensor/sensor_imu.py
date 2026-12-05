@@ -41,7 +41,7 @@ _WMM_EPOCH = 2025
 _MAG_CALIBRATION_TIMEOUT_S = 300.0
 G_MOTION_QUEUE_SIZE = 64
 G_MOTION_WINDOW_SECONDS = 2.0
-_PITCH_ROLL_SETTLE_S = 2.0
+_STATIONARY_CALIBRATION_SETTLE_S = 2.0
 _GYRO_CALIBRATION_MAX_RATE = 0.05  # rad/s
 # LSM6DS3TR-C's typical zero-rate offset is specified per axis.
 _GYRO_CALIBRATION_INITIAL_RATE_LIMITS = {"LSM6DS3TRC": math.radians(6)}
@@ -128,6 +128,7 @@ class SensorIMU:
 
     mag_calibration_log = None
     do_pitch_roll_calibration = False
+    do_gyro_calibration = False
     mag_calib_ready = False
 
     # for graph
@@ -151,7 +152,7 @@ class SensorIMU:
         self._motion_event_after_s = None
         self._motion_event_epoch = 0
         self._native_gyro_seq = 0
-        self._pitch_roll_measure_after_s = None
+        self._stationary_calibration_measure_after_s = None
         self._pitch_roll_calibration_details = {}
         self._pitch_roll_variance_min_order = 0
         self._riding_roll_done = False
@@ -212,13 +213,29 @@ class SensorIMU:
 
     @property
     def can_calibrate_pitch_roll(self):
-        return not self.do_mag_calibration and (
+        return not (self.do_mag_calibration or self.do_gyro_calibration) and (
             self.motion_sensor["ACC"] or self.motion_sensor["QUATERNION"]
+        )
+
+    @property
+    def can_calibrate_gyro(self):
+        return (
+            self.calibrates_gyro
+            and self.motion_sensor["ACC"]
+            and not (self.do_mag_calibration or self.do_pitch_roll_calibration)
         )
 
     @property
     def calibrates_gyro(self):
         return self.host_gyro_bias is not None and self.supports_gyro_intervals
+
+    @property
+    def do_stationary_calibration(self):
+        return self.do_pitch_roll_calibration or self.do_gyro_calibration
+
+    @property
+    def calibrating_gyro(self):
+        return self.do_stationary_calibration and self.calibrates_gyro
 
     @property
     def motion_observation_interval(self):
@@ -248,8 +265,8 @@ class SensorIMU:
             self.pre_value[key] = np.full(3, np.nan)
         self.values["mag_scale"] = np.ones(3)
         self._quaternion_observation = None
-        if self.do_pitch_roll_calibration:
-            self._finish_pitch_roll_calibration("Calibration interrupted.")
+        if self.do_stationary_calibration:
+            self._finish_stationary_calibration("Calibration interrupted.")
         self.mag_calib_ready = False
         self._motion_dt = self.motion_interval
         self._reset_motion_history()
@@ -525,10 +542,7 @@ class SensorIMU:
                     self._heading_yaw.observe_clock(self._gyro_intervals[-1])
                     if magnetic is not None:
                         self._sync_native_magnetic(magnetic, gyro, update.gyro_read_at)
-                if (
-                    self.do_pitch_roll_calibration and self.calibrates_gyro
-                    and gyro.acceleration is not None
-                ):
+                if self.calibrating_gyro and gyro.acceleration is not None:
                     gyro_sample = gyro.angular_velocity, gyro.dt_us
             elif update.missing_gyro is not None:
                 update.missing_gyro()
@@ -603,7 +617,7 @@ class SensorIMU:
             if self.values["m_stat"] == MotionState.STATIONARY:
                 self.values["m_stat"] = MotionState.STOPPED
             return None
-        if self.do_mag_calibration or self.do_pitch_roll_calibration:
+        if self.do_mag_calibration or self.do_stationary_calibration:
             self._heading_yaw.reset(physical=True)
             return HeadingMotionResult("CALIBRATING")
         now_s = time.monotonic()
@@ -739,7 +753,7 @@ class SensorIMU:
         if self.do_mag_calibration:
             self.finish_mag_calibration()
             msg = "[MAG] calibration stopped"
-        elif not self.can_calibrate_mag:
+        elif self.do_stationary_calibration or not self.can_calibrate_mag:
             msg = "[MAG] calibration unavailable"
         else:
             self.mag_calibration_log = MagCalibrationLog(
@@ -838,36 +852,57 @@ class SensorIMU:
     async def wait_mag_calibration_log(self):
         await asyncio.gather(*self._mag_calibration_writes)
 
-    def _reset_pitch_roll_calibration(self, active):
+    def _reset_stationary_calibration(self, active, *, gyro_only):
         now = monotonic()
-        self.do_pitch_roll_calibration = active
-        self._pitch_roll_measure_after_s = now + _PITCH_ROLL_SETTLE_S if active else None
-        self.pause_riding_roll()
+        self.do_pitch_roll_calibration = active and not gyro_only
+        self.do_gyro_calibration = active and gyro_only
+        self._stationary_calibration_measure_after_s = (
+            now + _STATIONARY_CALIBRATION_SETTLE_S if active else None
+        )
+        if not gyro_only:
+            self.pause_riding_roll()
         self._reset_motion_event_window(after_s=now)
         self._reset_motion_history()
 
     def update_pitch_roll_calibration_state(self, show_popup=True):
-        if self.do_pitch_roll_calibration:
-            self._reset_pitch_roll_calibration(False)
-            msg = "[PITCH_ROLL] calibration canceled"
-        elif self.can_calibrate_pitch_roll:
-            self._reset_pitch_roll_calibration(True)
-            self._gyro_intervals.clear()
-            msg = "[PITCH_ROLL] calibration started"
-        else:
-            msg = "[PITCH_ROLL] calibration unavailable"
+        return self._update_stationary_calibration_state(show_popup, gyro_only=False)
 
+    def update_gyro_calibration_state(self, show_popup=True):
+        return self._update_stationary_calibration_state(show_popup, gyro_only=True)
+
+    def _update_stationary_calibration_state(self, show_popup, *, gyro_only):
+        if gyro_only:
+            active = self.do_gyro_calibration
+            available, label = self.can_calibrate_gyro, "GYRO"
+        else:
+            active = self.do_pitch_roll_calibration
+            available, label = self.can_calibrate_pitch_roll, "PITCH_ROLL"
+        if active:
+            self._reset_stationary_calibration(False, gyro_only=gyro_only)
+            result = "canceled"
+        elif available:
+            self._reset_stationary_calibration(True, gyro_only=gyro_only)
+            self._gyro_intervals.clear()
+            result = "started"
+        else:
+            result = "unavailable"
+
+        msg = f"[{label}] calibration {result}"
         if show_popup and self.config.gui is not None:
             self.config.gui.show_popup(msg, 5)
         app_logger.info(msg)
-        return self.do_pitch_roll_calibration
+        return result == "started"
 
-    def _finish_pitch_roll_calibration(self, error=None):
+    def _finish_stationary_calibration(self, error=None):
+        gyro_only = self.do_gyro_calibration
         m_stat = self.values["m_stat"]
-        self._reset_pitch_roll_calibration(False)
+        self._reset_stationary_calibration(False, gyro_only=gyro_only)
         if error is None:
             self.values["m_stat"] = m_stat
-        completed = getattr(self.config.gui, "pitch_roll_calibration_completed", None)
+        callback = (
+            "gyro_calibration_completed" if gyro_only else "pitch_roll_calibration_completed"
+        )
+        completed = getattr(self.config.gui, callback, None)
         if completed is not None:
             if error is None:
                 completed()
@@ -891,7 +926,7 @@ class SensorIMU:
 
         boundary = self._motion_event_after_s
         if (
-            self.do_mag_calibration or self.do_pitch_roll_calibration
+            self.do_mag_calibration or self.do_stationary_calibration
             or (boundary is not None and received_at <= boundary)
         ):
             return
@@ -921,7 +956,7 @@ class SensorIMU:
 
     def acceleration_motion(self, now):
         if (
-            self.do_mag_calibration or self.do_pitch_roll_calibration
+            self.do_mag_calibration or self.do_stationary_calibration
             or self._m_stat_observed_s is None
             or not 0 <= now - self._m_stat_observed_s <= self.motion_observation_max_gap
         ):
@@ -1041,7 +1076,7 @@ class SensorIMU:
             raise ValueError("Run the axis test again before saving.")
         if self.config.G_MANUAL_STATUS == "START":
             raise ValueError("Stop the ride recording before saving.")
-        if self.do_pitch_roll_calibration or self.do_mag_calibration:
+        if self.do_stationary_calibration or self.do_mag_calibration:
             raise ValueError("Finish calibration before saving.")
 
         changes = session.changes
@@ -1321,8 +1356,8 @@ class SensorIMU:
         sample_age = (datetime.now() - acceleration.observed_at).total_seconds()
         observed_s = time.monotonic() - max(0.0, sample_age)
         # The observation clock depends on the transport; compare in host monotonic time.
-        if self.do_pitch_roll_calibration:
-            measure_after = self._pitch_roll_measure_after_s
+        if self.do_stationary_calibration:
+            measure_after = self._stationary_calibration_measure_after_s
             if observed_s < measure_after:
                 return
             # An interval ending after settling may still contain discarded motion.
@@ -1377,10 +1412,10 @@ class SensorIMU:
             self._quiet_since = None
             self.values["m_stat"] = MotionState.MOVING
 
-        if self.do_pitch_roll_calibration:
-            self.calibrate_pitch_roll_if_stopped(observed_at, gyro_sample, vertical_variance)
+        if self.do_stationary_calibration:
+            self._calibrate_if_stopped(observed_at, gyro_sample, vertical_variance)
 
-    def calibrate_pitch_roll_if_stopped(
+    def _calibrate_if_stopped(
         self, observed_at, gyro_sample, vertical_variance,
     ):
         observations = self._pitch_roll_observations
@@ -1389,7 +1424,7 @@ class SensorIMU:
         if not (vertical_variance == 0 or vertical_variance < threshold):
             observations.clear()
             return
-        if self.calibrates_gyro and gyro_sample is None:
+        if (self.do_gyro_calibration or self.calibrates_gyro) and gyro_sample is None:
             observations.clear()
         observations.append((observed_at, self.values["acc_raw"], gyro_sample))
         start = observations[0][0]
@@ -1417,56 +1452,69 @@ class SensorIMU:
             if self.host_gyro_bias is not None:
                 bias = tuple(map(float, np.average(rates, axis=0, weights=durations)))
 
-        pitch, roll = pitch_roll(np.mean(acceleration, axis=0))
-
-        self._commit_pitch_roll_calibration(
-            pitch, roll, bias, duration_s=observed_at - start,
+        if self.do_gyro_calibration and bias is None:
+            return
+        mounting = None if self.do_gyro_calibration else pitch_roll(np.mean(acceleration, axis=0))
+        self._commit_stationary_calibration(
+            mounting, bias, duration_s=observed_at - start,
             angular_velocity_sd_rad_s=rate_sd, acceleration_sd_g=acceleration_sd,
         )
 
-    def _commit_pitch_roll_calibration(
-        self, pitch, roll, bias, *, duration_s, angular_velocity_sd_rad_s,
+    def _commit_stationary_calibration(
+        self, mounting, bias, *, duration_s, angular_velocity_sd_rad_s,
         acceleration_sd_g,
     ):
-        updates = {"fixed_pitch": pitch, "fixed_roll": roll}
+        label = "GYRO" if mounting is None else "PITCH_ROLL"
+        updates, remove = {}, ()
+        if mounting is not None:
+            updates.update(fixed_pitch=mounting[0], fixed_roll=mounting[1])
+            remove = ("magnetic_heading_correction", RIDING_ROLL_AUTO_STATUS)
         if bias is not None:
             updates[f"gyro_bias_{self.sensor_label['GYRO']}"] = bias
         try:
-            self.config.state.write(
-                updates=updates, remove=("magnetic_heading_correction", RIDING_ROLL_AUTO_STATUS)
-            )
+            self.config.state.write(updates=updates, remove=remove)
         except OSError as error:
-            app_logger.warning("[PITCH_ROLL] calibration save failed: %s", error)
-            self._finish_pitch_roll_calibration("Calibration save failed")
+            app_logger.warning("[%s] calibration save failed: %s", label, error)
+            self._finish_stationary_calibration("Calibration save failed")
             return
 
         if bias is not None:
             self.host_gyro_bias = bias
-        self.values.update(fixed_pitch=pitch, fixed_roll=roll)
-        self._riding_roll_done = False
-        self._reset_riding_roll_estimate()
-        self.invalidate_motion_basis()
-        self._pitch_roll_calibration_details = {
-            "duration_s": duration_s,
-            "angular_velocity_sd_rad_s": angular_velocity_sd_rad_s,
-            "acceleration_sd_g": acceleration_sd_g,
-            "imu_temperature_c": (
+        details = dict(
+            duration_s=duration_s, angular_velocity_sd_rad_s=angular_velocity_sd_rad_s,
+            acceleration_sd_g=acceleration_sd_g,
+            discarded_initial_s=_STATIONARY_CALIBRATION_SETTLE_S,
+        )
+        if mounting is None:
+            self._gyro_intervals.clear()
+            self._magnetic_observations.clear()
+            self._heading_yaw.reset(physical=True)
+        else:
+            pitch, roll = mounting
+            self.values.update(fixed_pitch=pitch, fixed_roll=roll)
+            self._riding_roll_done = False
+            self._reset_riding_roll_estimate()
+            self.invalidate_motion_basis()
+            details["imu_temperature_c"] = (
                 self._imu_temperature.value if self._imu_temperature is not None else None
-            ),
-            "discarded_initial_s": _PITCH_ROLL_SETTLE_S,
-        }
-        if self.imu_db is not None:
-            self.imu_db.event("mounting_calibration", pitch=pitch, roll=roll, gyro_bias=bias)
-            self.record_imu_calibration()
+            )
+            self._pitch_roll_calibration_details = details
+            if self.imu_db is not None:
+                self.imu_db.event("mounting_calibration", pitch=pitch, roll=roll, gyro_bias=bias)
+                self.record_imu_calibration()
         if bias is not None:
             temperature, source = self._gyro_calibration_temperature()
+            if mounting is None and self.imu_db is not None:
+                self.imu_db.event(
+                    "gyro_calibration", gyro_bias=bias, imu_temperature_c=temperature, **details,
+                )
             app_logger.info(
-                "[PITCH_ROLL] %s gyro_bias_rad_s=%s temperature_c=%s temperature_source=%s",
-                self.sensor_label["GYRO"], bias, temperature, source,
+                "[%s] %s gyro_bias_rad_s=%s temperature_c=%s temperature_source=%s",
+                label, self.sensor_label["GYRO"], bias, temperature, source,
             )
         else:
             app_logger.info("[PITCH_ROLL] calibration stopped")
-        self._finish_pitch_roll_calibration()
+        self._finish_stationary_calibration()
 
     def _gyro_calibration_temperature(self):
         return self.values["imu_temperature"], self.values["imu_temperature_source"]

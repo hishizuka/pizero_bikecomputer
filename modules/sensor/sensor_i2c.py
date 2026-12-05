@@ -457,7 +457,7 @@ class SensorI2C(SensorIMU, Sensor):
             magnetic = await asyncio.to_thread(self._read_mag_sample)
             if self.quit_status or self.do_mag_calibration:
                 return None
-        calibrating_gyro = self.do_pitch_roll_calibration and self.calibrates_gyro
+        calibrating_gyro = self.calibrating_gyro
         if interval is None:
             if calibrating_gyro and self._i2c_imu_name != "BHI3_S":
                 self._reset_motion_history()

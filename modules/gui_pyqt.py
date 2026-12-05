@@ -149,8 +149,8 @@ class GUI_PyQt(GUI_Qt_Base):
     signal_get_screenshot = Signal()
     signal_multiscan = Signal()
     signal_calib_mag = Signal()
-    signal_calib_pitch_roll = Signal()
-    signal_pitch_roll_calibration_completed = Signal(str)
+    signal_calib_motion = Signal(str)
+    signal_motion_calibration_completed = Signal(str, str)
     signal_mag_calibration_timed_out = Signal()
     signal_start_and_stop_manual = Signal()
     signal_count_laps = Signal()
@@ -165,7 +165,7 @@ class GUI_PyQt(GUI_Qt_Base):
     # for dialog
     display_dialog = False
     _mag_calibration_dialog_active = False
-    _pitch_roll_calibration_dialog_active = False
+    _motion_calibration_dialog = None
     _axis_diagnostics_session = None
 
     @property
@@ -283,11 +283,10 @@ class GUI_PyQt(GUI_Qt_Base):
             self.signal_get_screenshot.connect(self.screenshot)
             self.signal_multiscan.connect(self.multiscan_internal)
             self.signal_calib_mag.connect(self.signal_calib_mag_internal)
-            self.signal_calib_pitch_roll.connect(self.signal_calib_pitch_roll_internal)
-            self.signal_pitch_roll_calibration_completed.connect(
-                self.pitch_roll_calibration_completed_internal
+            self.signal_calib_motion.connect(self.signal_calib_motion_internal)
+            self.signal_motion_calibration_completed.connect(
+                self.motion_calibration_completed_internal
             )
-
             self.signal_mag_calibration_timed_out.connect(
                 self.mag_calibration_timed_out_internal
             )
@@ -1012,49 +1011,56 @@ class GUI_PyQt(GUI_Qt_Base):
         ))
 
     def calib_pitch_roll(self):
-        self.signal_calib_pitch_roll.emit()
+        self.signal_calib_motion.emit("Tilt")
 
-    def signal_calib_pitch_roll_internal(self):
-        if not self._pitch_roll_calibration_dialog_active:
+    def calib_gyro(self):
+        self.signal_calib_motion.emit("Gyro")
+
+    def signal_calib_motion_internal(self, calibration):
+        if self._motion_calibration_dialog is None:
             self._enqueue_msg(
                 {
-                    "title": "Calibration in progress\nKeep the unit still.",
+                    "title": f"{calibration} calibration in progress\nKeep the unit still.",
                     "button_num": 1,
                     "button_label": ["Cancel"],
-                    "pitch_roll_calibration": True,
+                    "motion_calibration": calibration,
                 }
             )
 
     def pitch_roll_calibration_completed(self, error=""):
-        self.signal_pitch_roll_calibration_completed.emit(error)
+        self.signal_motion_calibration_completed.emit("Tilt", error)
 
-    def pitch_roll_calibration_completed_internal(self, error):
-        if not self._pitch_roll_calibration_dialog_active:
+    def gyro_calibration_completed(self, error=""):
+        self.signal_motion_calibration_completed.emit("Gyro", error)
+
+    def motion_calibration_completed_internal(self, calibration, error):
+        if self._motion_calibration_dialog != calibration:
             return
         self.delete_popup()
         if error:
             self.show_dialog_ok_only(None, error)
             return
         sensor_i2c = self.sensor.sensor_i2c
-        values = sensor_i2c.values
-        pitch = degrees(values["fixed_pitch"])
-        roll = degrees(values["fixed_roll"])
         separator = "  " if self.horizontal else "\n"
-        message = f"Pitch: {pitch:+.1f}°{separator}Roll: {roll:+.1f}°"
+        lines = []
+        if calibration == "Tilt":
+            pitch = degrees(sensor_i2c.values["fixed_pitch"])
+            roll = degrees(sensor_i2c.values["fixed_roll"])
+            lines.append(f"Pitch: {pitch:+.1f}°{separator}Roll: {roll:+.1f}°")
         bias = sensor_i2c.host_gyro_bias
         if bias is not None:
             axes = separator.join(
                 f"{axis}\u202f{value:+.4f}"
                 for axis, value in zip("XYZ", bias, strict=True)
             )
-            gap = "\n" if self.horizontal else "\n\n"
-            message += f"{gap}Gyro bias (rad/s)\n{axes}"
-            if self.main_window.height() <= 122:
-                # Keep the three axes visible on short displays.
-                message = message.replace("\n", "<br>")
-                message = f'<span style="font-size: 12px">{message}</span>'
+            lines.append(f"Gyro bias (rad/s)\n{axes}")
+        message = ("\n" if self.horizontal else "\n\n").join(lines)
+        if bias is not None and self.main_window.height() <= 122:
+            # Keep the three axes visible on short displays.
+            message = message.replace("\n", "<br>")
+            message = f'<span style="font-size: 12px">{message}</span>'
         self.show_popup_multiline(
-            "Calibration complete",
+            f"{calibration} calibration complete",
             message,
             timeout=5,
             buzzer_sound=None,
@@ -1216,14 +1222,22 @@ class GUI_PyQt(GUI_Qt_Base):
                 if self._mag_calibration_dialog_active
                 else {"title": "Mag calibration is unavailable.", "button_num": 1}
             )
-        if msg.get("pitch_roll_calibration"):
+        if calibration := msg.get("motion_calibration"):
             sensor_i2c = self.sensor.sensor_i2c
-            self._pitch_roll_calibration_dialog_active = (
-                not sensor_i2c.do_pitch_roll_calibration
-                and sensor_i2c.update_pitch_roll_calibration_state(show_popup=False)
+            update_calibration = (
+                sensor_i2c.update_gyro_calibration_state
+                if calibration == "Gyro"
+                else sensor_i2c.update_pitch_roll_calibration_state
             )
-            if not self._pitch_roll_calibration_dialog_active:
-                msg = {"title": "Tilt calibration is unavailable.", "button_num": 1}
+            if not sensor_i2c.do_stationary_calibration and update_calibration(
+                show_popup=False
+            ):
+                self._motion_calibration_dialog = calibration
+            else:
+                msg = {
+                    "title": f"{calibration} calibration is unavailable.",
+                    "button_num": 1,
+                }
         self.display_dialog = True
 
         title_raw = msg.get("title", "")
@@ -1262,10 +1276,13 @@ class GUI_PyQt(GUI_Qt_Base):
         if self._mag_calibration_dialog_active:
             self._mag_calibration_dialog_active = False
             self.sensor.sensor_i2c.finish_mag_calibration("cancelled")
-        if self._pitch_roll_calibration_dialog_active:
-            self._pitch_roll_calibration_dialog_active = False
+        if self._motion_calibration_dialog is not None:
+            calibration = self._motion_calibration_dialog
+            self._motion_calibration_dialog = None
             sensor_i2c = self.sensor.sensor_i2c
-            if sensor_i2c.do_pitch_roll_calibration:
+            if calibration == "Gyro" and sensor_i2c.do_gyro_calibration:
+                sensor_i2c.update_gyro_calibration_state(show_popup=False)
+            elif calibration == "Tilt" and sensor_i2c.do_pitch_roll_calibration:
                 sensor_i2c.update_pitch_roll_calibration_state(show_popup=False)
         current_index = self.stack_widget.currentIndex()
         resolved_index = self._resolve_dialog_return_index(index)

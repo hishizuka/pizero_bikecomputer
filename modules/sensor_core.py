@@ -567,7 +567,7 @@ class SensorCore:
         riding = active_ride and self.config.G_STOPWATCH_STATUS == "START"
         physical_ready = (
             not self.sensor_i2c.do_mag_calibration
-            and not self.sensor_i2c.do_pitch_roll_calibration
+            and not self.sensor_i2c.do_stationary_calibration
         )
         i2c = self.values["I2C"]
         pitch = motion.pitch_rad if motion is not None else np.nan

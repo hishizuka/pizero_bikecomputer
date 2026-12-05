@@ -485,6 +485,7 @@ class SensorMenuWidget(MenuWidget):
 class InternalSensorMenuWidget(MenuWidget):
     MAG_CALIBRATION_BUTTON = "Mag Calibration"
     TILT_CALIBRATION_BUTTON = "Tilt Calibration"
+    GYRO_CALIBRATION_BUTTON = "Gyro Calibration"
     AXIS_DIAGNOSTICS_BUTTON = "Axis Diagnostics"
 
     def setup_menu(self):
@@ -502,6 +503,7 @@ class InternalSensorMenuWidget(MenuWidget):
                 "dialog",
                 self.calib_pitch_roll,
             ),
+            (self.GYRO_CALIBRATION_BUTTON, "dialog", self.calib_gyro),
             (values_page, "submenu", lambda: self.change_page(values_page)),
             (
                 self.AXIS_DIAGNOSTICS_BUTTON,
@@ -529,18 +531,20 @@ class InternalSensorMenuWidget(MenuWidget):
         self.config.gui.calib_pitch_roll()
         self.update_button_status()
 
+    def calib_gyro(self):
+        self.config.gui.calib_gyro()
+        self.update_button_status()
+
     def update_button_status(self):
-        self.buttons[self.MAG_CALIBRATION_BUTTON].onoff_button(
-            self.sensor_i2c.can_calibrate_mag
-        )
         sensor_i2c = self.sensor_i2c
-        tilt_button = self.buttons[self.TILT_CALIBRATION_BUTTON]
-        tilt_button.setText(
-            "Gyro && Tilt Calibration"
-            if sensor_i2c.calibrates_gyro
-            else self.TILT_CALIBRATION_BUTTON
+        self.buttons[self.MAG_CALIBRATION_BUTTON].onoff_button(
+            sensor_i2c.can_calibrate_mag
         )
-        tilt_button.onoff_button(sensor_i2c.can_calibrate_pitch_roll)
+        self.buttons[self.TILT_CALIBRATION_BUTTON].onoff_button(
+            sensor_i2c.can_calibrate_pitch_roll
+        )
+        gyro_button = self.buttons[self.GYRO_CALIBRATION_BUTTON]
+        gyro_button.onoff_button(sensor_i2c.can_calibrate_gyro)
 
 
 class SensorValuesWidget(MenuWidget):
