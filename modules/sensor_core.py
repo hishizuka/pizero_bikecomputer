@@ -906,6 +906,32 @@ class SensorCore:
         if result is not None:
             config.logger.apply_wheel_circumference_estimate(now, result)
 
+    async def _collect_riding_roll(self, now, wheel_data):
+        imu = self.sensor_i2c
+        if not imu.collects_riding_roll:
+            return
+        config = self.config
+        gps = self.values["GPS"]
+        gps_observation = self.sensor_gps.speed_observation
+        if (
+            config.G_DUMMY_OUTPUT
+            or config.G_MANUAL_STATUS != "START"
+            or config.G_STOPWATCH_STATUS != "START"
+            or gps["mode"] != 3
+            or gps_observation is None
+            or (wheel_data is None and config.is_sensor_configured("SPD"))
+        ):
+            imu.pause_riding_roll()
+            return
+        await imu.update_riding_roll(
+            now,
+            time.monotonic(),
+            wheel_data["speed"] if wheel_data is not None else None,
+            gps_observation.value,
+            gps["heading_gps_deg"],
+            gps_observation.observed_at,
+        )
+
     @staticmethod
     def _shift_window_and_append(window, value):
         window[:-1] = window[1:]
@@ -1059,10 +1085,11 @@ class SensorCore:
             self._update_gps_position_quality(
                 dst_diff[DistanceSource.GPS], wheel_step_m, distance_source
             )
-            self._collect_wheel_circumference(
-                now_time,
-                wheel.data if wheel is not None and wheel.use_measured_speed else None,
+            wheel_data = (
+                wheel.data if wheel is not None and wheel.use_measured_speed else None
             )
+            self._collect_wheel_circumference(now_time, wheel_data)
+            await self._collect_riding_roll(now_time, wheel_data)
 
             temperature, temperature_source, _ = inputs.temperature(now_time, i2c)
 

@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from threading import Lock
 
 WHEEL_CIRCUMFERENCE_AUTO_STATUS = "wheel_circumference_auto_status"
+RIDING_ROLL_AUTO_STATUS = "riding_roll_auto_status"
 
 # store temporary values. unreadable and uneditable.
 class AppState:

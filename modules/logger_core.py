@@ -95,6 +95,7 @@ class LoggerCore:
         self._sql_worker_task = None
         self._wheel_circumference_write = None
         self.imu_db = None
+        self._riding_roll_imu_db = None
         self._motion_event_baseline = (None, (np.nan, np.nan))
         self._reset_sql_batch_state()
         # Emit debug metrics at a fixed cadence to reduce log volume.
@@ -415,8 +416,8 @@ class LoggerCore:
         await self.sensor.quit()
         if self._wheel_circumference_write is not None:
             await self._wheel_circumference_write
-        if self.imu_db is not None:
-            await asyncio.to_thread(self.imu_db.close)
+        if (db := self.imu_db or self._riding_roll_imu_db) is not None:
+            await asyncio.to_thread(db.close)
 
         self._flush_sql_queue_sync()
         await self.sql_queue.put(None)
@@ -879,12 +880,27 @@ class LoggerCore:
         app_logger.info("[WHEEL_CIRCUMFERENCE_AUTO] %s", result)
 
     def _archive_imu_db(self, destination):
-        if self.imu_db is not None:
-            self.imu_db.archive(destination)
+        if (db := self.imu_db or self._riding_roll_imu_db) is not None:
+            db.archive(destination)
         else:
             path = os.path.splitext(self.config.G_LOG_DB)[0] + ".imu.db"
             if os.path.exists(path):
                 os.rename(path, destination)
+
+    def record_riding_roll(self, **details):
+        db = self.imu_db or self._riding_roll_imu_db
+        if db is None:
+            path = os.path.splitext(self.config.G_LOG_DB)[0] + ".imu.db"
+            db = self._riding_roll_imu_db = ImuDB(path, self._SQL_COMMIT_INTERVAL_SEC)
+        # Normal rides open the IMU database only for the calibration event.
+        event_only = not db.active
+        if event_only:
+            db.start()
+        outcome = Future()
+        outcome.set_result(details)
+        db.event("riding_roll_auto", details_future=outcome)
+        if event_only:
+            db.stop()
 
     def reset(self):
         # clear lap

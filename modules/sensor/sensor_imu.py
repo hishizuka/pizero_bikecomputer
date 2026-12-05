@@ -7,6 +7,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import math
+from statistics import quantiles
 import time
 from time import monotonic
 from typing import Literal
@@ -20,11 +21,13 @@ except ModuleNotFoundError:
     GeoMag = None
 
 from modules.app_logger import app_logger
+from modules.helper.state import RIDING_ROLL_AUTO_STATUS
 from modules.logger.mag_calibration import MagCalibrationLog
 from modules.sensor.imu_axis_diagnostics import AxisTest
 from modules.sensor.motion_state import MOTION_EVENT_WINDOW_MS, MotionState, MotionWindow
 from modules.utils.sensor_samples import AccelerationSample, MagneticSample, TemperatureSample
 from modules.utils.imu_geometry import GRAVITY_MPS2 as G, axis_labels, level, pitch_roll
+from modules.utils.straight_motion import StraightMotion
 from modules.utils.synchronized_yaw import (
     HeadingMotionResult,
     SynchronizedYaw,
@@ -96,6 +99,8 @@ class SensorIMU:
 
     G_MOTION_VERTICAL_VARIANCE_THRESHOLD_G2 = 0.015**2  # 15 mg standard deviation.
     MAG_CALIBRATION_MOTION_INTERVAL_S = 0.1
+    RIDING_ROLL_MIN_STRAIGHT_S = 300.0
+    RIDING_ROLL_MIN_ACCELERATION_SAMPLES = 3
     axis_test = None
     imu_db = None
     supports_gyro_intervals = False
@@ -149,6 +154,13 @@ class SensorIMU:
         self._pitch_roll_measure_after_s = None
         self._pitch_roll_calibration_details = {}
         self._pitch_roll_variance_min_order = 0
+        self._riding_roll_done = False
+        self._straight_motion = StraightMotion()
+        self._riding_roll_acceleration = deque()
+        self._riding_roll_samples = []
+        self._riding_roll_straight_s = 0.0
+        self._riding_roll_previous_center_s = None
+        self._riding_roll_gps_fix_s = None
         self.motion_sensor = {
             "ACC": False,
             "GYRO": False,
@@ -166,6 +178,9 @@ class SensorIMU:
         self._restore_mag_calibration()
         for k in ("fixed_pitch", "fixed_roll"):
             self.values[k] = self.config.state.get_value(k, 0.0)
+        self._riding_roll_done = (
+            self.config.state.get_value(RIDING_ROLL_AUTO_STATUS, None) == "done"
+        )
         if self.host_gyro_bias is not None:
             self._restore_gyro_bias()
 
@@ -225,6 +240,7 @@ class SensorIMU:
         self.values["motion_event_epoch"] = self._motion_event_epoch
         self.values["motion_event_totals"] = (np.nan, np.nan)
         self._acceleration = None
+        self.pause_riding_roll()
         self._native_gyro_seq = 0
         self.pre_value = {}
         for key in self.elements_vec:
@@ -254,6 +270,96 @@ class SensorIMU:
         self._magnetic = None
         self._gyro_intervals.clear()
         self._magnetic_observations.clear()
+
+    @property
+    def collects_riding_roll(self):
+        return (
+            not self._riding_roll_done
+            and self.motion_sensor["ACC"]
+            and not self.do_pitch_roll_calibration
+            and not self.do_mag_calibration
+        )
+
+    def pause_riding_roll(self):
+        self._straight_motion.reset()
+        self._riding_roll_acceleration.clear()
+
+    def _reset_riding_roll_estimate(self):
+        self.pause_riding_roll()
+        self._riding_roll_samples.clear()
+        self._riding_roll_straight_s = 0.0
+        self._riding_roll_previous_center_s = None
+        self._riding_roll_gps_fix_s = None
+
+    def _record_riding_roll_acceleration(self, received_at, acceleration):
+        if (
+            not self.collects_riding_roll
+            or not math.isfinite(received_at)
+            or not all(map(math.isfinite, acceleration))
+        ):
+            return
+        samples = self._riding_roll_acceleration
+        cutoff = received_at - StraightMotion.MAX_WINDOW_S
+        while samples and samples[0][0] < cutoff:
+            samples.popleft()
+        samples.append((received_at, acceleration))
+
+    async def update_riding_roll(
+        self, now, now_s, wheel_speed, gps_speed, gps_heading, gps_fix_s,
+    ):
+        # The integration loop can see the same GNSS fix more than once.
+        if not self.collects_riding_roll or self._riding_roll_gps_fix_s == gps_fix_s:
+            return
+        self._riding_roll_gps_fix_s = gps_fix_s
+        window = self._straight_motion.update(
+            wheel_speed, gps_speed, gps_heading, now_s
+        )
+        if window is None:
+            return
+        acceleration = [
+            value
+            for received_at, value in self._riding_roll_acceleration
+            if window.start_s <= received_at < window.end_s
+        ]
+        if len(acceleration) < self.RIDING_ROLL_MIN_ACCELERATION_SAMPLES:
+            return
+        _, roll = pitch_roll(np.mean(acceleration, axis=0))
+        self._riding_roll_samples.append(roll)
+        # Overlapping windows each contribute only the time represented by their center.
+        previous = self._riding_roll_previous_center_s
+        interval = self.config.G_SENSOR_INTERVAL
+        self._riding_roll_straight_s += (
+            interval if previous is None else min(interval, window.center_s - previous)
+        )
+        self._riding_roll_previous_center_s = window.center_s
+        if self._riding_roll_straight_s < self.RIDING_ROLL_MIN_STRAIGHT_S:
+            return
+        await self._apply_riding_roll(now)
+
+    async def _apply_riding_roll(self, now):
+        samples = self._riding_roll_samples
+        q1, roll, q3 = quantiles(samples, method="inclusive")
+        previous = self.values["fixed_roll"]
+        self.values["fixed_roll"] = roll
+        self._riding_roll_done = True
+        self.invalidate_motion_basis()
+        state = self.config.state
+        state.values.pop("magnetic_heading_correction", None)
+        state.values.update({"fixed_roll": roll, RIDING_ROLL_AUTO_STATUS: "done"})
+        self.config.logger.record_riding_roll(
+            applied_at_utc_s=now.timestamp(),
+            previous_roll_rad=previous,
+            new_roll_rad=roll,
+            window_count=len(samples),
+            iqr_rad=q3 - q1,
+            straight_s=self._riding_roll_straight_s,
+        )
+        self._reset_riding_roll_estimate()
+        try:
+            # Write the latest snapshot so a concurrent manual calibration still wins.
+            await asyncio.to_thread(state.write)
+        except OSError as error:
+            app_logger.warning("[RIDING_ROLL_AUTO] state save failed: %s", error)
 
     def invalidate_motion_basis(self, *, reset=False):
         if reset:
@@ -371,6 +477,10 @@ class SensorIMU:
         if self.imu_db is not None and self.imu_db.active:
             interval = self._save_gyro_interval(interval)
         self._gyro_intervals.append(interval)
+        if interval.acceleration is not None:
+            self._record_riding_roll_acceleration(
+                interval.received_at, interval.acceleration
+            )
 
     def _save_gyro_interval(self, interval):
         row_id = self.imu_db.put(
@@ -389,6 +499,7 @@ class SensorIMU:
             acceleration = self._read_acceleration_sample()
         if acceleration is not None:
             acceleration = self._process_acc(acceleration)
+            self._record_riding_roll_acceleration(monotonic(), acceleration.value)
         if magnetic is not None:
             self._process_mag(magnetic)
         self.read_gyro()
@@ -421,6 +532,8 @@ class SensorIMU:
                     gyro_sample = gyro.angular_velocity, gyro.dt_us
             elif update.missing_gyro is not None:
                 update.missing_gyro()
+            if acceleration is not None and (gyro is None or gyro.acceleration is None):
+                self._record_riding_roll_acceleration(monotonic(), acceleration.value)
             self.calc_motion(
                 self._acceleration if update.refresh_acceleration else acceleration,
                 gyro_sample, motion_time=update.motion_time,
@@ -729,6 +842,7 @@ class SensorIMU:
         now = monotonic()
         self.do_pitch_roll_calibration = active
         self._pitch_roll_measure_after_s = now + _PITCH_ROLL_SETTLE_S if active else None
+        self.pause_riding_roll()
         self._reset_motion_event_window(after_s=now)
         self._reset_motion_history()
 
@@ -1319,7 +1433,7 @@ class SensorIMU:
             updates[f"gyro_bias_{self.sensor_label['GYRO']}"] = bias
         try:
             self.config.state.write(
-                updates=updates, remove=("magnetic_heading_correction",)
+                updates=updates, remove=("magnetic_heading_correction", RIDING_ROLL_AUTO_STATUS)
             )
         except OSError as error:
             app_logger.warning("[PITCH_ROLL] calibration save failed: %s", error)
@@ -1329,6 +1443,8 @@ class SensorIMU:
         if bias is not None:
             self.host_gyro_bias = bias
         self.values.update(fixed_pitch=pitch, fixed_roll=roll)
+        self._riding_roll_done = False
+        self._reset_riding_roll_estimate()
         self.invalidate_motion_basis()
         self._pitch_roll_calibration_details = {
             "duration_s": duration_s,
