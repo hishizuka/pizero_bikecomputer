@@ -1,4 +1,4 @@
-"""Evaluate GNSS heading resynchronization without applying it."""
+"""Evaluate straight GNSS fixes for heading resynchronization."""
 
 import math
 from collections import deque

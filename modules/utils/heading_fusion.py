@@ -1,4 +1,4 @@
-"""Select the display heading from synchronized gyro and magnetic observations."""
+"""Fuse synchronized gyro and magnetic observations with GNSS resynchronization."""
 
 import math
 from collections import deque
@@ -44,6 +44,7 @@ class HeadingFusion:
     def reset(self):
         self._segment = None
         self._reference = None
+        self._last_magnetic_at = None
         self._checked = None
         self._window = deque()
         self._fields = deque()
@@ -55,6 +56,21 @@ class HeadingFusion:
         self.magnetic_state = "UNVERIFIED"
         self.magnetic_residual = math.nan
         self.yaw_diagnostics = ("NO_REFERENCE", None)
+
+    @property
+    def has_confirmed_reference(self):
+        return self._reference is not None and not self._reference.provisional
+
+    def apply_gnss_resync(self, now, heading, shift_deg):
+        self._reference = _YawReference(
+            (self._reference.offset + shift_deg) % 360, now.timestamp(),
+        )
+        self._window.clear()
+        self._heading_before_gap = (heading.heading_deg + shift_deg) % 360
+        self.yaw_diagnostics = ("FUSED", 0.0)
+        return HeadingFusionResult(
+            self._heading_before_gap, "FUSED", "SYNC_GNSS", self.magnetic_state,
+        )
 
     def _field_normal(self, field):
         return (
@@ -148,7 +164,10 @@ class HeadingFusion:
 
         limit = self.G_REJECT_DEG
         if self.magnetic_rejected:
-            elapsed = at - reference.observed_at if reference is not None else 0.0
+            # GNSS shifts the offset without restarting magnetic recovery.
+            elapsed = (
+                at - self._last_magnetic_at if self._last_magnetic_at is not None else 0.0
+            )
             limit = min(limit, self.G_RECOVER_DEG + 0.06 * elapsed)
         still_faulty = (
             reference is None
@@ -195,6 +214,7 @@ class HeadingFusion:
                 reference.offset + max(-slew, min(slew, gain * correction))
             ) % 360
         self._reference = _YawReference(candidate, at, provisional=not riding)
+        self._last_magnetic_at = at
         self.magnetic_state = "RECOVERED" if self.magnetic_rejected else "ACCEPTED"
         self.magnetic_rejected = False
         self._fault_phase = None
@@ -226,6 +246,7 @@ class HeadingFusion:
         if motion is not None and motion.gyro_segment != self._segment:
             self._segment = motion.gyro_segment
             self._reference = None
+            self._last_magnetic_at = None
             self._window.clear()
             self._turn.clear()
             self._last_sample = None

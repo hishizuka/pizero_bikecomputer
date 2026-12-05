@@ -241,7 +241,7 @@ class GPSD(AbstractSensorGPS):
                     _tpv_number(report.get("epd")),
                     _tpv_number(report.get("eps")),
                 )
-                if self.imu_db is not None and self.imu_db.active and not self.quit_status:
+                if not self.quit_status:
                     total, used = satellites_used(stream.satellites)
                     loop.call_soon_threadsafe(
                         self._record_tpv_fix,

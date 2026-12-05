@@ -203,17 +203,17 @@ class AbstractSensorGPS(Sensor, metaclass=abc.ABCMeta):
             if fix_id == self._gnss_fix_ids.get(source):
                 return
             self._gnss_fix_ids[source] = fix_id
+        self._queue_heading_fix(
+            source,
+            received_at,
+            heading_fix_id if heading_fix_id is not None else fix_id,
+            fix_mode=fields.get("fix_type"),
+            gnss_fix_ok=fields.get("gnss_fix_ok"),
+            speed_mps=fields.get("g_speed"),
+            course_deg=fields.get("head_mot"),
+            head_acc_deg=fields.get("head_acc"),
+        )
         if self.imu_db is not None and self.imu_db.active:
-            self._queue_heading_fix(
-                source,
-                received_at,
-                heading_fix_id if heading_fix_id is not None else fix_id,
-                fix_mode=fields.get("fix_type"),
-                gnss_fix_ok=fields.get("gnss_fix_ok"),
-                speed_mps=fields.get("g_speed"),
-                course_deg=fields.get("head_mot"),
-                head_acc_deg=fields.get("head_acc"),
-            )
             self.imu_db.put_gnss_fix(
                 source=source, monotonic_s=received_at, gps_time_s=gps_time_s, **fields
             )

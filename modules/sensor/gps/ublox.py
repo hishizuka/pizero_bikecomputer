@@ -1323,8 +1323,7 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
         h_acc = parsed.hAcc / 1000.0
         v_acc = parsed.vAcc / 1000.0
         s_acc = parsed.sAcc / 1000.0
-        if self.imu_db is not None and self.imu_db.active:
-            self._record_nav_pvt(parsed, received_at, gps_time, h_acc, v_acc, s_acc)
+        self._record_nav_pvt(parsed, received_at, gps_time, h_acc, v_acc, s_acc)
 
         await self.get_basic_values(
             parsed.lat,
