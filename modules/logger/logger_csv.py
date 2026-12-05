@@ -28,7 +28,7 @@ class LoggerCsv(Logger):
             "temperature_source,baro_temperature,imu_temperature,imu_temperature_source,humidity,"
             "heading_gps_deg,"
             "heading_deg,heading_source,"
-            "wind_speed,wind_direction,headwind,"
+            "wind_speed,wind_direction,"
             "cpu_percent,system_cpu_percent,light"
         )
         columns = r.split(",")
