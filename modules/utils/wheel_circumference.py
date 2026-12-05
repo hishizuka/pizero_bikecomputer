@@ -1,21 +1,14 @@
 import math
-from collections import defaultdict, deque
-from dataclasses import dataclass
-from statistics import median, quantiles
+from collections import defaultdict
+from statistics import quantiles
 
 from . import is_finite_number, round_half_away_from_zero
-from .geo import get_angle_difference
 from .gps_position_quality import GPSPositionQualityState
+from .straight_motion import StraightMotion
 
-MIN_SPEED_MPS = 5.0
 MAX_WHEEL_AGE_S = 1.5
 MAX_GPS_AGE_S = 1.85
-MAX_SAMPLE_GAP_S = 1.5
-MAX_SPEED_CHANGE_MPS = 0.3
-MAX_ADJACENT_HEADING_CHANGE_DEG = 2.0
-MAX_HEADING_DEVIATION_DEG = 3.0
 MAX_GPS_SPEED_ACCURACY_MPS = 0.3
-WINDOW_SAMPLES = 7
 MIN_SAMPLES = 600
 MAX_IQR = 0.02
 MIN_RATIO = 0.95
@@ -23,23 +16,15 @@ MAX_RATIO = 1.05
 MIN_CHANGE_MM = 2
 
 
-@dataclass(frozen=True, slots=True)
-class _Observation:
-    route: str
-    time_s: float
-    wheel_speed: float
-    gps_speed: float
-    gps_heading: float
-
-
 class WheelCircumferenceEstimator:
     def __init__(self):
         self._ratios = defaultdict(list)
-        self._window = deque(maxlen=WINDOW_SAMPLES)
+        self._straight_motion = StraightMotion()
         self.reset()
 
     def pause(self):
-        self._window.clear()
+        self._straight_motion.reset()
+        self._route = None
 
     def reset(self):
         self.pause()
@@ -77,9 +62,6 @@ class WheelCircumferenceEstimator:
             or gps_mode != 3
             or gps_quality != GPSPositionQualityState.ACCEPTED
             or not is_finite_number(wheel_speed)
-            or not is_finite_number(gps_speed)
-            or not is_finite_number(gps_heading)
-            or min(wheel_speed, gps_speed) < MIN_SPEED_MPS
             or (
                 gps_speed_acc is not None
                 and not math.isnan(gps_speed_acc)
@@ -89,39 +71,16 @@ class WheelCircumferenceEstimator:
             self.pause()
             return
 
-        window = self._window
-        if window and (
-            window[-1].route != route
-            or not 0 < now_s - window[-1].time_s <= MAX_SAMPLE_GAP_S
-        ):
+        if self._route != route:
             self.pause()
-        window.append(_Observation(route, now_s, wheel_speed, gps_speed, gps_heading))
-        if len(window) < WINDOW_SAMPLES:
-            return
-
-        # Wait for three observations after the candidate before accepting it.
-        center_index = WINDOW_SAMPLES // 2
-        center = window[center_index]
-        previous = window[center_index - 1]
-        if (
-            not previous.wheel_speed - MAX_SPEED_CHANGE_MPS
-            < center.wheel_speed
-            < previous.wheel_speed + MAX_SPEED_CHANGE_MPS
-            or abs(get_angle_difference(center.gps_heading, previous.gps_heading))
-            >= MAX_ADJACENT_HEADING_CHANGE_DEG
-            or any(
-                not center.wheel_speed - MAX_SPEED_CHANGE_MPS
-                <= point.wheel_speed <= center.wheel_speed + MAX_SPEED_CHANGE_MPS
-                or not center.gps_speed - MAX_SPEED_CHANGE_MPS
-                <= point.gps_speed <= center.gps_speed + MAX_SPEED_CHANGE_MPS
-                or abs(get_angle_difference(point.gps_heading, center.gps_heading))
-                > MAX_HEADING_DEVIATION_DEG
-                for point in window
-            )
-        ):
+            self._route = route
+        window = self._straight_motion.update(
+            wheel_speed, gps_speed, gps_heading, now_s
+        )
+        if window is None:
             return
         ratios = self._ratios[route]
-        ratios.append(float(center.gps_speed / center.wheel_speed))
+        ratios.append(float(window.gps_speed / window.wheel_speed))
         if len(ratios) < MIN_SAMPLES:
             return
 
@@ -133,8 +92,7 @@ class WheelCircumferenceEstimator:
         return result
 
     def _estimate(self, route, ratios, current_mm):
-        ratio = median(ratios)
-        q1, _, q3 = quantiles(ratios, method="inclusive")
+        q1, ratio, q3 = quantiles(ratios, method="inclusive")
         iqr = q3 - q1
 
         new_mm = None
