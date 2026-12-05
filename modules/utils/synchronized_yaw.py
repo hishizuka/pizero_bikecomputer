@@ -125,11 +125,13 @@ class SynchronizedYaw:
     G_BIAS_MAX_AGE_S = 30 * 60
     G_BIAS_STOP_SPEED_MPS = 0.3
 
-    def __init__(self):
+    def __init__(self, *, clock_drift_ppm=0):
         self._epoch = None
         self._calibration_epoch = None
         self._mounting = None
         self._offset = None
+        self._clock_ts_ms = 0
+        self._clock_drift = clock_drift_ppm / 1_000_000
         self._result = HeadingMotionResult("UNVERIFIED")
         self._segment = 0
         self._bias = np.zeros(3)
@@ -174,6 +176,7 @@ class SynchronizedYaw:
         self._result = HeadingMotionResult("UNVERIFIED")
         if not physical:
             self._offset = None
+            self._clock_ts_ms = 0
 
     def observe_clock(self, sample):
         if not math.isfinite(sample.received_at):
@@ -182,7 +185,15 @@ class SynchronizedYaw:
             self.reset(reason="sensor_epoch")
             self._epoch = sample.epoch
         offset = sample.received_at - sample.ts_ms / 1000
-        self._offset = offset if self._offset is None else min(self._offset, offset)
+        if self._offset is None:
+            self._offset = offset
+        else:
+            # Follow gradual drift without treating a receive delay as clock drift.
+            elapsed_s = min(
+                self.G_MAX_AGE_S, max(0, sample.ts_ms - self._clock_ts_ms) / 1000
+            )
+            self._offset = min(offset, self._offset + elapsed_s * self._clock_drift)
+        self._clock_ts_ms = max(self._clock_ts_ms, sample.ts_ms)
 
     def source_age(self, sample, now_s):
         if self._offset is None or sample.epoch != self._epoch:

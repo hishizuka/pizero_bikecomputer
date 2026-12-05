@@ -98,6 +98,7 @@ class SensorIMU:
     """Share IMU processing while each transport owns its observations."""
 
     G_MOTION_VERTICAL_VARIANCE_THRESHOLD_G2 = 0.015**2  # 15 mg standard deviation.
+    G_SOURCE_CLOCK_DRIFT_PPM = 0
     MAG_CALIBRATION_MOTION_INTERVAL_S = 0.1
     RIDING_ROLL_MIN_STRAIGHT_S = 300.0
     RIDING_ROLL_MIN_ACCELERATION_SAMPLES = 3
@@ -143,7 +144,9 @@ class SensorIMU:
         self._configure_axes()
         self._gyro_intervals = deque(maxlen=G_MOTION_QUEUE_SIZE)
         self._magnetic_observations = deque(maxlen=G_MOTION_QUEUE_SIZE)
-        self._heading_yaw = SynchronizedYaw()
+        self._heading_yaw = SynchronizedYaw(
+            clock_drift_ppm=self.G_SOURCE_CLOCK_DRIFT_PPM
+        )
         self._heading_yaw.on_gyro_bias = self._record_stationary_gyro_offset
         self._last_logged_gyro_offsets = {}
         self._heading_mag_seq = 0

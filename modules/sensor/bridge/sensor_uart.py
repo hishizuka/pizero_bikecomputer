@@ -34,6 +34,8 @@ _UART_SENSOR_SETTINGS = {
 
 
 class SensorUARTBridge(SensorI2C):
+    G_SOURCE_CLOCK_DRIFT_PPM = 100  # Allow for the relative nRF and host clock rates.
+
     @property
     def motion_observation_interval(self):
         return self.bridge.active_period_ms / 1000
