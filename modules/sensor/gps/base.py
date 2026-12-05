@@ -197,8 +197,17 @@ class AbstractSensorGPS(Sensor, metaclass=abc.ABCMeta):
                 return False
 
     def _record_gnss_fix(
-        self, source, received_at, gps_time_s, *, fix_id=None, heading_fix_id=None, **fields
+        self,
+        source,
+        received_at,
+        gps_time_s,
+        *,
+        fix_id=None,
+        heading_fix_id=None,
+        diagnostics=None,
+        **fields,
     ):
+        """Queue a heading fix and return the diagnostics row ID when enqueued."""
         if fix_id is not None:
             if fix_id == self._gnss_fix_ids.get(source):
                 return
@@ -214,9 +223,12 @@ class AbstractSensorGPS(Sensor, metaclass=abc.ABCMeta):
             head_acc_deg=fields.get("head_acc"),
         )
         if self.imu_db is not None and self.imu_db.active:
-            self.imu_db.put_gnss_fix(
+            if diagnostics is not None:
+                fields.update(diagnostics)
+            return self.imu_db.put_gnss_fix(
                 source=source, monotonic_s=received_at, gps_time_s=gps_time_s, **fields
             )
+        return None
 
     def _queue_heading_fix(
         self, source, received_at, fix_id, *, fix_mode, gnss_fix_ok,

@@ -3,12 +3,15 @@
 import asyncio
 import errno
 import time
+from collections import defaultdict
 from datetime import datetime, timezone
+from statistics import median
 
 from modules.app_logger import app_logger
+
+from ..i2c.detection import i2c_addr_present as _i2c_addr_present
 from .base import AbstractSensorGPS
 from .qzss.receiver import QzssDcrSupport
-from ..i2c.detection import i2c_addr_present as _i2c_addr_present
 
 # GNSS I2C slave address (7-bit).
 CXD56XX_I2C_ADDR = 0x24
@@ -18,6 +21,7 @@ def detect_cxd56xx():
     if not _i2c_addr_present(CXD56XX_I2C_ADDR):
         return None
     try:
+        from cxd56xx_gnss import I2CAccuracy  # noqa: F401
         from cxd56xx_gnss import CXD56xx
     except (ImportError, OSError) as exc:
         app_logger.warning(f"[CXD56xx] rpi-cxd56xx-gnss import failed: {exc}")
@@ -25,10 +29,62 @@ def detect_cxd56xx():
     return CXD56xx
 
 
+def _summarize_satellites(satellites, used_count):
+    signals = defaultdict(list)
+    for sat in satellites:
+        if sat.constellation is None or sat.svid <= 0:
+            return None
+        signals[sat.constellation, sat.svid].append(sat)
+    used_signals = [
+        position_signals
+        for group in signals.values()
+        if (position_signals := [sat for sat in group if sat.used])
+    ]
+    if used_count is None and all(sat.used is not None for sat in satellites):
+        used_count = len(used_signals)
+    max_cno = max(
+        (sat.cno_dbhz for sat in satellites if sat.cno_dbhz is not None), default=None
+    )
+    mean = median_cno = over25 = low_elevation = None
+    if used_count == len(used_signals):
+        used_cno = [
+            max(
+                (sat.cno_dbhz for sat in group if sat.cno_dbhz is not None),
+                default=None,
+            )
+            for group in used_signals
+        ]
+        if None not in used_cno:
+            over25 = sum(cno > 25 for cno in used_cno)
+            if used_cno:
+                mean = sum(used_cno) / len(used_cno)
+                median_cno = median(used_cno)
+        elevations = [
+            next(
+                (sat.elevation_deg for sat in group if sat.elevation_deg is not None),
+                None,
+            )
+            for group in used_signals
+        ]
+        if None not in elevations:
+            low_elevation = sum(-90 <= elevation < 15 for elevation in elevations)
+    return (
+        len(signals),
+        used_count,
+        mean,
+        median_cno,
+        over25,
+        max_cno,
+        None,
+        low_elevation,
+    )
+
+
 class CXD56xxGPSBase(QzssDcrSupport, AbstractSensorGPS):
     WAIT_READY = True
     PEEK_REPEATS_SNAPSHOTS = True
     ALT_IS_MSL = False
+    USED_SATS_IS_FIX_COUNT = False
     NULL_VALUE = None
 
     def sensor_init(self):
@@ -40,6 +96,40 @@ class CXD56xxGPSBase(QzssDcrSupport, AbstractSensorGPS):
 
     def _create_device(self, enabled):
         raise NotImplementedError
+
+    def _quality_fields(self):
+        raise NotImplementedError
+
+    def _record_position(self, received_at, timestamp):
+        dev = self.dev
+        fix_id = (timestamp,) if self.PEEK_REPEATS_SNAPSHOTS else None
+        used_count = dev.used_sats if self.USED_SATS_IS_FIX_COUNT else None
+        quality = {}
+        summary = None
+        if self.imu_db is not None and self.imu_db.active:
+            quality = self._quality_fields()
+            satellites = dev.satellites
+            if satellites is not None:
+                summary = _summarize_satellites(satellites, used_count)
+        row_id = self._record_gnss_fix(
+            "cxd56xx",
+            received_at,
+            timestamp,
+            fix_id=fix_id,
+            fix_type=dev.mode,
+            lat=dev.lat,
+            lon=dev.lon,
+            h_msl=dev.alt if self.ALT_IS_MSL else None,
+            num_sv=used_count if summary is None else summary[1],
+            g_speed=dev.speed,
+            head_mot=dev.track,
+            p_dop=dev.pdop,
+            h_dop=dev.hdop,
+            v_dop=dev.vdop,
+            diagnostics=quality,
+        )
+        if row_id is not None and summary is not None:
+            self.imu_db.put("gnss_sat", received_at, None, *summary)
 
     async def _open_device(self):
         enabled = self.config.G_GPS_QZSS_DCR["STATUS"]
@@ -60,7 +150,7 @@ class CXD56xxGPSBase(QzssDcrSupport, AbstractSensorGPS):
 
     async def _close_device(self):
         dev, self.dev = self.dev, None
-        self._gnss_fix_id = None
+        self._gnss_fix_ids.pop("cxd56xx", None)
         self._qzss_dcr_active = False
         self.init_values()
         if dev is not None:
@@ -108,21 +198,7 @@ class CXD56xxGPSBase(QzssDcrSupport, AbstractSensorGPS):
                     if ret == 0:
                         received_at = time.monotonic()
                         ts = self.dev.timestamp
-                        # UART returns new RMC epochs. I2C can repeat a snapshot.
-                        self._record_gnss_fix(
-                            "cxd56xx",
-                            received_at,
-                            ts,
-                            fix_id=(ts,) if self.PEEK_REPEATS_SNAPSHOTS else None,
-                            fix_type=self.dev.mode,
-                            lat=self.dev.lat,
-                            lon=self.dev.lon,
-                            h_msl=self.dev.alt if self.ALT_IS_MSL else None,
-                            num_sv=self.dev.used_sats,
-                            g_speed=self.dev.speed,
-                            head_mot=self.dev.track,
-                            p_dop=self.dev.pdop,
-                        )
+                        self._record_position(received_at, ts)
                         self._qzss_dcr_clock.observe_gnss(ts)
                         gps_time = (
                             datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
@@ -206,11 +282,31 @@ class CXD56xx_GPS(CXD56xxGPSBase):
 
         return CXD56xx(qzss_dcr_enabled=enabled)
 
+    def _quality_fields(self):
+        dev = self.dev
+        fields = {
+            "cxd_i2c_status": dev.status,
+            "vel_d": -dev.climb if dev.climb is not None else None,
+        }
+        if (accuracy := dev.accuracy) is not None:
+            fields.update(
+                h_acc=accuracy.horizontal_m,
+                v_acc=accuracy.vertical_m,
+                h_vel_acc=accuracy.horizontal_velocity_mps,
+                v_vel_acc=accuracy.vertical_velocity_mps,
+                err_ellipse_major_m=accuracy.major_m,
+                err_ellipse_minor_m=accuracy.minor_m,
+                err_ellipse_azimuth_deg=accuracy.orientation_deg,
+            )
+        return fields
+
 
 class UARTCXD56xxGPS(CXD56xxGPSBase):
     WAIT_READY = False
     PEEK_REPEATS_SNAPSHOTS = False
     ALT_IS_MSL = True
+    USED_SATS_IS_FIX_COUNT = True
+    SONY_QUALITY_ENABLED = False
 
     def __init__(self, config, values, *, device, baudrate, rtscts):
         self.device = device
@@ -221,6 +317,7 @@ class UARTCXD56xxGPS(CXD56xxGPSBase):
         self.is_fixed = True
 
     def _create_device(self, enabled):
+        from cxd56xx_gnss import GST  # noqa: F401
         from cxd56xx_gnss import CXD56xxUART
 
         return CXD56xxUART(
@@ -228,7 +325,36 @@ class UARTCXD56xxGPS(CXD56xxGPSBase):
             baudrate=self.baudrate,
             rtscts=self.rtscts,
             qzss_dcr_enabled=enabled,
+            quality_enabled=self.config.G_DEBUG,
+            sony_quality_enabled=self.config.G_DEBUG and self.SONY_QUALITY_ENABLED,
         )
+
+    def _quality_fields(self):
+        dev = self.dev
+        fields = {
+            "gga_quality": dev.status,
+            "rmc_status": dev.rmc_status,
+            "rmc_mode": dev.rmc_mode,
+            "gns_mode": dev.gns_mode,
+        }
+        if (gst := dev.gst) is not None:
+            fields.update(
+                epx=gst.lon_std_m,
+                epy=gst.lat_std_m,
+                gst_alt_std_m=gst.alt_std_m,
+                gst_range_rms_m=gst.range_rms_m,
+                err_ellipse_major_m=gst.major_m,
+                err_ellipse_minor_m=gst.minor_m,
+                err_ellipse_azimuth_deg=gst.orientation_deg,
+            )
+        if (epu := dev.epu) is not None:
+            fields.update(
+                h_acc=epu.horizontal_m,
+                v_acc=epu.vertical_m,
+                s_acc=epu.speed_mps,
+                head_acc=epu.course_deg,
+            )
+        return fields
 
     def get_utc_time(self, gps_time, mode=None):
         if gps_time is not None:

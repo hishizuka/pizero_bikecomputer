@@ -13,7 +13,7 @@ from time import monotonic, time_ns
 from modules.app_logger import app_logger
 
 IMU_COORDINATE_VERSION = 1
-IMU_DB_SCHEMA_VERSION = 22  # Motion uses stationary=0, stopped=1 and moving=2.
+IMU_DB_SCHEMA_VERSION = 23  # Motion uses stationary=0, stopped=1 and moving=2.
 
 _TABLES = {
     "session": "utc_ns INTEGER, monotonic_s REAL, coordinate_version INTEGER",
@@ -41,7 +41,12 @@ _TABLES = {
         "head_veh_valid INTEGER, invalid_llh INTEGER, num_sv INTEGER, "
         "h_acc REAL, v_acc REAL, epx REAL, epy REAL, "
         "vel_n REAL, vel_e REAL, vel_d REAL, g_speed REAL, head_mot REAL, s_acc REAL, "
-        "head_acc REAL, p_dop REAL, head_veh REAL, mag_dec REAL, mag_acc REAL"
+        "head_acc REAL, p_dop REAL, head_veh REAL, mag_dec REAL, mag_acc REAL, "
+        "h_dop REAL, v_dop REAL, gga_quality INTEGER, rmc_status TEXT, rmc_mode TEXT, "
+        "gns_mode TEXT, cxd_i2c_status INTEGER, gst_alt_std_m REAL, "
+        "gst_range_rms_m REAL, err_ellipse_major_m REAL, err_ellipse_minor_m REAL, "
+        "err_ellipse_azimuth_deg REAL, "
+        "h_vel_acc REAL, v_vel_acc REAL"
     ),
     "gnss_sat": (
         "monotonic_s REAL, itow_ms INTEGER, num_svs INTEGER, used_svs INTEGER, "
@@ -225,7 +230,8 @@ class ImuDB:
                 )
 
     def put_gnss_fix(self, **fields):
-        self.put("gnss_fix", *(fields.get(column) for column in _GNSS_FIX_COLUMNS))
+        values = (fields.get(column) for column in _GNSS_FIX_COLUMNS)
+        return self.put("gnss_fix", *values)
 
     def put_rotation(self, kind, observation):
         self.put(
