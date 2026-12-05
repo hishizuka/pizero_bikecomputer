@@ -795,6 +795,13 @@ class SensorIMU:
         has_samples = minimum is not None and maximum is not None
         # A timeout ends a forgotten calibration like Finish.
         applied = status in ("finished", "timeout") and has_samples
+        magnetic_result = {}
+        if applied:
+            extrema, magnetic_result = capture.analyze_magnetic(minimum, maximum)
+            if extrema is not None:
+                minimum, maximum = extrema
+                self.values_mod.update(mag_min=minimum, mag_max=maximum)
+                self.calc_mag_scales()
         result = {
             "status": status,
             "applied": applied,
@@ -802,6 +809,7 @@ class SensorIMU:
             "mag_max": self._mag_calibration_vector(maximum),
             "mag_center": self.values["mag_center"].tolist() if has_samples else None,
             "mag_scale": self.values["mag_scale"].tolist() if has_samples else None,
+            **magnetic_result,
         }
         state = self.config.state
         if applied:
