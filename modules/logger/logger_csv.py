@@ -15,24 +15,33 @@ if __name__ == "__main__" and __package__ is None:
 from modules.utils.cmd import exec_cmd
 from modules.logger.logger import Logger
 
+_ROTATION_FIELDS = (
+    "qw qx qy qz azimuth_deg pitch_deg roll_deg heading_accuracy_deg state "
+    "reference_frame measured_at_ns seq stream_epoch source_id session_id clock_id"
+).split()
+_CSV_COLUMNS = (
+    "lap,timer,timestamp,total_timer_time,elapsed_time,heart_rate,speed,cadence,power,distance,"
+    "accumulated_power,position_long,position_lat,raw_long,raw_lat,altitude,gps_altitude,raw_gps_altitude,course_altitude,"
+    "dem_altitude,gps_speed,gps_distance,gps_mode,gps_used_sats,gps_total_sats,"
+    "gps_position_quality_state,gps_position_quality_reason,gps_position_distance_ratio,"
+    "gps_position_distance_error,distance_source,gps_epx,gps_epy,gps_epv,"
+    "gps_pdop,gps_hdop,gps_vdop,total_ascent,total_descent,pressure,temperature,"
+    "temperature_source,baro_temperature,imu_temperature,imu_temperature_source,humidity,"
+    "heading_gps_deg,heading_gps_quality,heading_magnetic_deg,"
+    "heading_deg,heading_source,pitch,roll,wind_speed,wind_direction,"
+    "motion,any_motion,no_motion,any_motion_events,no_motion_events,"
+    "acc_x,acc_y,acc_z,gyro_x,gyro_y,gyro_z,cpu_percent,system_cpu_percent,light,"
+    "heading_magnetic_corrected_deg,heading_magnetic_model_used,heading_magnetic_model_samples,"
+    "heading_magnetic_current_bin_samples,heading_magnetic_declination_deg"
+).split(",") + [
+    f"{kind}_{field}"
+    for kind in ("rotation_vector", "game_rotation_vector")
+    for field in _ROTATION_FIELDS
+]
+
 
 class LoggerCsv(Logger):
     def write_log(self, filename):
-        r = (
-            "lap,timer,timestamp,total_timer_time,elapsed_time,heart_rate,speed,cadence,power,distance,"
-            "accumulated_power,position_long,position_lat,raw_long,raw_lat,altitude,gps_altitude,raw_gps_altitude,course_altitude,"
-            "dem_altitude,gps_speed,gps_distance,gps_mode,gps_used_sats,gps_total_sats,"
-            "gps_position_quality_state,gps_position_quality_reason,gps_position_distance_ratio,"
-            "gps_position_distance_error,distance_source,gps_epx,gps_epy,gps_epv,"
-            "gps_pdop,gps_hdop,gps_vdop,total_ascent,total_descent,pressure,temperature,"
-            "temperature_source,baro_temperature,imu_temperature,imu_temperature_source,humidity,"
-            "heading_gps_deg,"
-            "heading_deg,heading_source,"
-            "wind_speed,wind_direction,"
-            "cpu_percent,system_cpu_percent,light"
-        )
-        columns = r.split(",")
-
         with closing(
             sqlite3.connect(
                 self.config.G_LOG_DB,
@@ -45,7 +54,7 @@ class LoggerCsv(Logger):
             table_columns = {
                 row[1] for row in con.execute("PRAGMA table_info(BIKECOMPUTER_LOG)")
             }
-            selected = [column for column in columns if column in table_columns]
+            selected = [column for column in _CSV_COLUMNS if column in table_columns]
             if not selected:
                 return False
 
