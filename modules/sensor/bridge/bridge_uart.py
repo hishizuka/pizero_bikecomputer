@@ -3,7 +3,7 @@ import math
 import os
 import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import serial
 
@@ -217,6 +217,12 @@ class UARTBridge(Bridge):
             self._handle_status(fields)
         self._match_response(fields, line)
 
+    def _reset_source_clock_epoch(self):
+        self.epoch += 1
+        self.samples.clear()
+        for samples in self._sample_queues.values():
+            samples.clear()
+
     def _handle_sample(self, fields):
         sample = parse_sensor_sample(fields, time.monotonic(), self.epoch)
         if sample is None:
@@ -224,8 +230,12 @@ class UARTBridge(Bridge):
         previous = self.samples.get(sample.sensor)
         if previous is not None:
             step = (sample.seq - previous.seq) % 2**32
-            if step == 0 or step >= 2**31 or sample.ts_ms < previous.ts_ms:
+            if step == 0 or step >= 2**31:
                 return
+            if sample.ts_ms < previous.ts_ms:
+                # Source clock restarted or wrapped while sequence advanced.
+                self._reset_source_clock_epoch()
+                sample = replace(sample, epoch=self.epoch)
         self.samples[sample.sensor] = sample
         for observer in tuple(self.sample_observers):
             observer(sample)

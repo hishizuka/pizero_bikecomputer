@@ -78,6 +78,7 @@ class ANT_Device_Power(ant_device.ANT_Device):
         self.set_message_interval()
         self.values[0x10]["accumulated_power"] = 0.0
         self.values[0x11]["distance"] = 0.0
+        self.values[0x11]["distance_reset"] = True
         self.values[0x11]["accumulated_power"] = 0.0
         self.values[0x12]["accumulated_power"] = 0.0
         self.pre_values = {}
@@ -89,7 +90,10 @@ class ANT_Device_Power(ant_device.ANT_Device):
             self.pre_delta[page] = [-1] * value_length
             self.power_values[page] = [-1] * value_length
             self.values[page]["on_data_timestamp"] = None
+            self.values[page]["on_data_monotonic"] = None
             self.values[page]["last_event_timestamp"] = None
+            self.values[page]["last_event_monotonic"] = None
+            self.values[page]["timestamp_monotonic"] = None
             self.values[page]["last_event_interval"] = None
         super().reset_value()
 
@@ -146,7 +150,7 @@ class ANT_Device_Power(ant_device.ANT_Device):
         self.extend_list(pre_delta, value_length)
 
     @staticmethod
-    def set_page16_zero(values, t):
+    def set_page16_zero(values, t, received_at=None):
         values["power"] = 0
         values["power_16_simple"] = 0
         values["cadence"] = 0
@@ -154,15 +158,19 @@ class ANT_Device_Power(ant_device.ANT_Device):
         values["power_l"] = 0
         values["lr_balance"] = ":"
         values["timestamp"] = t
+        if received_at is not None:
+            values["timestamp_monotonic"] = received_at
 
     @staticmethod
-    def set_torque_page_zero(values, t, cadence=False, speed=False):
+    def set_torque_page_zero(values, t, cadence=False, speed=False, received_at=None):
         values["power"] = 0
         if cadence:
             values["cadence"] = 0
         if speed:
             values["speed"] = 0
         values["timestamp"] = t
+        if received_at is not None:
+            values["timestamp_monotonic"] = received_at
 
     def on_data(self, data):
         if data[0] == 1:
@@ -233,6 +241,7 @@ class ANT_Device_Power(ant_device.ANT_Device):
             self.set_battery_page(data, self.values)
 
     def on_data_power_0x10(self, data, power_values, pre_values, pre_delta, values):
+        received_at = monotonic()
         self.prepare_page_state(0x10, power_values, pre_values, pre_delta, values)
         # page, event count, balance, cadence, accumulated and instant power.
         (
@@ -247,7 +256,9 @@ class ANT_Device_Power(ant_device.ANT_Device):
         if pre_values[0] == -1:
             pre_values[0:2] = power_values[0:2]
             values["on_data_timestamp"] = t
+            values["on_data_monotonic"] = received_at
             values["last_event_timestamp"] = t
+            values["last_event_monotonic"] = received_at
             values["power"] = 0
             return
 
@@ -255,11 +266,17 @@ class ANT_Device_Power(ant_device.ANT_Device):
             counter_delta(power_values[0], pre_values[0], 256),
             counter_delta(power_values[1], pre_values[1], 65536),
         ]
-        delta_t = (t - values["on_data_timestamp"]).total_seconds()
+        prev_mono = values.get("on_data_monotonic")
+        delta_t = (
+            received_at - prev_mono
+            if prev_mono is not None
+            else (t - values["on_data_timestamp"]).total_seconds()
+        )
 
         if delta[0] > 0 and delta[1] >= 0 and delta_t < self.valid_time:
             pwr = delta[1] / delta[0]
             values["last_event_timestamp"] = t
+            values["last_event_monotonic"] = received_at
             values["last_event_interval"] = delta_t / delta[0]
             # max value in .fit file is 65536 [w]
             if pwr <= MAX_POWER_WATTS and (
@@ -285,19 +302,23 @@ class ANT_Device_Power(ant_device.ANT_Device):
                     )
                 # refresh timestamp called from sensor_core
                 values["timestamp"] = t
+                values["timestamp_monotonic"] = received_at
             else:
                 self.print_spike("Power(16)", pwr, values["power"], delta, delta_t)
         elif delta[0] == 0 and delta[1] == 0:
             if self.is_stopped_by_event_age(
-                t, values["last_event_timestamp"], values["last_event_interval"]
+                received_at,
+                values.get("last_event_monotonic"),
+                values["last_event_interval"],
             ):
-                self.set_page16_zero(values, t)
+                self.set_page16_zero(values, t, received_at=received_at)
         else:
             app_logger.error(f"ANT+ Power(16) err: {delta}")
 
         pre_values[0:2] = power_values[0:2]
         # on_data timestamp
         values["on_data_timestamp"] = t
+        values["on_data_monotonic"] = received_at
         pre_delta[0:2] = delta[0:2]
 
         # store raw power
@@ -336,7 +357,9 @@ class ANT_Device_Power(ant_device.ANT_Device):
         if pre_values[0] == -1:
             pre_values[0:5] = power_values[0:5]
             values["on_data_timestamp"] = t
+            values["on_data_monotonic"] = received_at
             values["last_event_timestamp"] = t
+            values["last_event_monotonic"] = received_at
             values["power"] = 0
             values["speed"] = 0
             self._record_wheel_event(
@@ -348,6 +371,8 @@ class ANT_Device_Power(ant_device.ANT_Device):
                 0,
                 device_id=device_id,
             )
+            if device_id is None:
+                self._emit_wheel_revolution(received_at, 0, reset_baseline=True)
 
             if not resume:
                 return
@@ -363,6 +388,10 @@ class ANT_Device_Power(ant_device.ANT_Device):
                 )
             if spd_diff > 0:
                 values["distance"] += self.config.G_WHEEL_CIRCUMFERENCE * spd_diff
+                # Consume only the wheel ticks, independently of torque recovery.
+                saved = pre_pwr_value[:]
+                saved[3] = pre_values[3]
+                self.config.state.set_value("ant+_power_values_17", saved)
             return
 
         delta = [
@@ -372,8 +401,14 @@ class ANT_Device_Power(ant_device.ANT_Device):
             counter_delta(power_values[3], pre_values[3], 256),
             0,
         ]
-        delta_t = (t - values["on_data_timestamp"]).total_seconds()
+        prev_mono = values.get("on_data_monotonic")
+        delta_t = (
+            received_at - prev_mono
+            if prev_mono is not None
+            else (t - values["on_data_timestamp"]).total_seconds()
+        )
         speed = None
+        revs_accepted = False
 
         if (
             delta[2] > 0
@@ -383,6 +418,7 @@ class ANT_Device_Power(ant_device.ANT_Device):
         ):
             pwr = 128 * math.pi * delta[1] / delta[0]
             values["last_event_timestamp"] = t
+            values["last_event_monotonic"] = received_at
             values["last_event_interval"] = delta[0] / (
                 self.torque_time_base * delta[2]
             )
@@ -399,6 +435,7 @@ class ANT_Device_Power(ant_device.ANT_Device):
                     )
                 # refresh timestamp called from sensor_core
                 values["timestamp"] = t
+                values["timestamp_monotonic"] = received_at
             else:
                 self.print_spike("Power(17)", pwr, values["power"], delta, delta_t)
 
@@ -409,20 +446,26 @@ class ANT_Device_Power(ant_device.ANT_Device):
                 spd - values["speed"] < self.spike_threshold["speed"]
             ):
                 values["speed"] = speed = spd
+                revs_accepted = True
                 if self.config.G_STOPWATCH_STATUS == "START":
                     values["distance"] += circumference * delta[3]
                 # refresh timestamp called from sensor_core
                 values["timestamp"] = t
+                values["timestamp_monotonic"] = received_at
             else:
                 self.print_spike("Speed(17)", spd, values["speed"], delta, delta_t)
         elif delta[2] > 0 and delta[0] == 0 and delta[3] == 0:
-            self.set_torque_page_zero(values, t, speed=True)
+            self.set_torque_page_zero(values, t, speed=True, received_at=received_at)
             speed = 0
+            revs_accepted = True
         elif delta[0] == 0 and delta[1] == 0 and delta[2] == 0 and delta[3] == 0:
+            revs_accepted = True
             if self.is_stopped_by_event_age(
-                t, values["last_event_timestamp"], values["last_event_interval"]
+                received_at,
+                values.get("last_event_monotonic"),
+                values["last_event_interval"],
             ):
-                self.set_torque_page_zero(values, t, speed=True)
+                self.set_torque_page_zero(values, t, speed=True, received_at=received_at)
                 speed = 0
         else:
             app_logger.error(f"ANT+ Power(17) err: {delta}")
@@ -430,10 +473,16 @@ class ANT_Device_Power(ant_device.ANT_Device):
         pre_values[0:5] = power_values[0:5]
         # on_data timestamp
         values["on_data_timestamp"] = t
+        values["on_data_monotonic"] = received_at
         pre_delta[0:5] = delta[0:5]
 
         # store raw power
         self.config.state.set_value("ant+_power_values_17", power_values[:])
+        if device_id is None:
+            self._emit_wheel_revolution(
+                received_at, delta[3] if revs_accepted else 0,
+                reset_baseline=not revs_accepted,
+            )
         self._record_wheel_event(
             received_at,
             "ant_power_wheel",
@@ -447,6 +496,7 @@ class ANT_Device_Power(ant_device.ANT_Device):
     def on_data_power_0x12(
         self, data, power_values, pre_values, pre_delta, values, resume=True
     ):
+        received_at = monotonic()
         self.prepare_page_state(0x12, power_values, pre_values, pre_delta, values)
         # page, event count, crank ticks, cadence, period and torque.
         (
@@ -468,7 +518,9 @@ class ANT_Device_Power(ant_device.ANT_Device):
         if pre_values[0] == -1:
             pre_values[0:5] = power_values[0:5]
             values["on_data_timestamp"] = t
+            values["on_data_monotonic"] = received_at
             values["last_event_timestamp"] = t
+            values["last_event_monotonic"] = received_at
             values["power"] = 0
 
             if not resume:
@@ -501,7 +553,12 @@ class ANT_Device_Power(ant_device.ANT_Device):
             counter_delta(power_values[3], pre_values[3], 256),
             0,
         ]
-        delta_t = (t - values["on_data_timestamp"]).total_seconds()
+        prev_mono = values.get("on_data_monotonic")
+        delta_t = (
+            received_at - prev_mono
+            if prev_mono is not None
+            else (t - values["on_data_timestamp"]).total_seconds()
+        )
 
         if (
             delta[2] > 0
@@ -512,6 +569,7 @@ class ANT_Device_Power(ant_device.ANT_Device):
             pwr = 128 * math.pi * delta[1] / delta[0]
             cad = 60 * delta[2] * self.torque_time_base / delta[0]
             values["last_event_timestamp"] = t
+            values["last_event_monotonic"] = received_at
             values["last_event_interval"] = delta[0] / (
                 self.torque_time_base * delta[2]
             )
@@ -532,15 +590,20 @@ class ANT_Device_Power(ant_device.ANT_Device):
                     )
                 # refresh timestamp called from sensor_core
                 values["timestamp"] = t
+                values["timestamp_monotonic"] = received_at
             else:
                 self.print_spike("Power(18)", pwr, values["power"], delta, delta_t)
         elif delta[2] > 0 and delta[0] == 0 and delta[3] == 0:
-            self.set_torque_page_zero(values, t, cadence=True)
+            self.set_torque_page_zero(values, t, cadence=True, received_at=received_at)
         elif delta[0] == 0 and delta[1] == 0 and delta[2] == 0 and delta[3] == 0:
             if self.is_stopped_by_event_age(
-                t, values["last_event_timestamp"], values["last_event_interval"]
+                received_at,
+                values.get("last_event_monotonic"),
+                values["last_event_interval"],
             ):
-                self.set_torque_page_zero(values, t, cadence=True)
+                self.set_torque_page_zero(
+                    values, t, cadence=True, received_at=received_at
+                )
         else:
             if self.values["manu_id"] == 48 and self.values["model_num"] == 910:
                 # Pioneer SGY-PM910Z powermeter mode fix (not pedaling monitor mode)
@@ -552,6 +615,7 @@ class ANT_Device_Power(ant_device.ANT_Device):
         pre_values[0:5] = power_values[0:5]
         # on_data timestamp
         values["on_data_timestamp"] = t
+        values["on_data_monotonic"] = received_at
         pre_delta[0:5] = delta[0:5]
 
         # store raw power

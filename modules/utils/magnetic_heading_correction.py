@@ -8,7 +8,7 @@ from datetime import datetime
 
 import numpy as np
 
-from .gps_position_quality import GPSPositionQuality
+from .gps_position_quality import GPSPositionQuality, GPSPositionQualityReason
 from modules.utils import is_finite_number
 from modules.utils.geo import get_angle_difference
 
@@ -63,6 +63,7 @@ class MagneticHeadingCorrectionResult:
     heading_magnetic_model_samples: int
     heading_magnetic_current_bin_samples: int
     teachers: tuple[MagneticHeadingTeacher, ...] = ()
+    reference_valid: bool = False
 
 
 @dataclass(frozen=True)
@@ -71,6 +72,7 @@ class _Observation:
     gps: float
     magnetic: float
     declination: float
+    gps_fix_ids: tuple = ()
 
     @property
     def heading(self):
@@ -142,6 +144,8 @@ class MagneticHeadingCorrection:
         self._history = deque()
         self._pending = deque()
         self._references = deque(maxlen=32)
+        self._used_gps_fixes = deque(maxlen=64)
+        self._gps_connection = None
         self._unpaired = deque(maxlen=16)
         self._errors = deque(maxlen=self.G_CONFIRM_SAMPLES)
         self._confirmation = deque(maxlen=self.G_CONFIRM_SAMPLES)
@@ -206,26 +210,109 @@ class MagneticHeadingCorrection:
         return True
 
     def _clear_pending(self):
+        # Confirmation spans straight windows; only reset() or a new alarm invalidates it.
         self._history.clear()
         self._pending.clear()
         self._unpaired.clear()
-        self._confirmation.clear()
+
+    def _ingest_gps_fixes(
+        self, fixes, *, reference_enabled, mode, clock, eligible_since_s, speed_allowed,
+        quality_allowed, wheel_available,
+    ):
+        if not reference_enabled or (
+            not fixes and (not quality_allowed or not (is_finite_number(mode) and mode >= 3))
+        ):
+            self._references.clear()
+            self._clear_pending()
+        if reference_enabled:
+            for fix in fixes:
+                fix_quality_allowed = quality_allowed
+                if fix.position_quality_state is not None:
+                    # The selected wheel may have gone silent since this fix.
+                    fix_quality_allowed = GPSPositionQuality.allows_heading_reference(
+                        fix.position_quality_state,
+                        wheel_available or fix.position_quality_reason in (
+                            GPSPositionQualityReason.TIMING_UNCERTAIN,
+                            GPSPositionQualityReason.WINDOW_WARMUP,
+                            GPSPositionQualityReason.LOW_SPEED,
+                        ),
+                    )
+                connection = fix.source, fix.connection_epoch
+                fix_time = (
+                    fix.app_heading_timestamp_s
+                    if fix.app_heading_timestamp_s is not None else fix.received_at
+                )
+                dt = fix_time - self._references[-1][0] if self._references else 0.0
+                if (
+                    fix.queue_overflowed or connection != self._gps_connection
+                    or not 0 <= dt <= self.G_MAX_GAP_S
+                ):
+                    self._references.clear()
+                    self._clear_pending()
+                self._gps_connection = connection
+                if (
+                    not fix_quality_allowed
+                    or (speed_allowed is not None and not speed_allowed(fix))
+                    or (eligible_since_s is not None and fix.received_at < eligible_since_s)
+                    or fix.position_basic_valid is False
+                    or not is_finite_number(fix.app_mode) or fix.app_mode < 3
+                    or not is_finite_number(fix.app_speed_mps) or fix.app_speed_mps < self.G_MIN_SPEED
+                ):
+                    self._references.clear()
+                    self._clear_pending()
+                elif fix.heading_updated and is_finite_number(fix.app_heading_deg):
+                    if fix.position_quality_state is not None and fix.fix_id is not None:
+                        identity = (*connection, fix.fix_id)
+                        if identity in self._used_gps_fixes:
+                            continue
+                        self._used_gps_fixes.append(identity)
+                    elif dt == 0 and any(
+                        (ref_time, ref_id) == (fix_time, fix.fix_id)
+                        for ref_time, _, ref_id in self._references
+                    ):
+                        continue
+                    self._references.append((fix_time, float(fix.app_heading_deg), fix.fix_id))
+        if self._references and not 0 <= clock - self._references[-1][0] <= self.G_MAX_GAP_S:
+            self._references.clear()
+            self._clear_pending()
+
+    def _gps_at_with_fix_ids(self, timestamp):
+        """Interpolate qualified GPS brackets and return bracketing fix IDs."""
+        previous = None
+        for clock, heading, fix_id in self._references:
+            if abs(clock - timestamp) <= 1e-6:
+                return heading, (() if fix_id is None else (fix_id,))
+            if previous is not None and previous[0] < timestamp < clock:
+                if clock - previous[0] > self.G_MAX_GAP_S:
+                    return math.nan, ()
+                fraction = (timestamp - previous[0]) / (clock - previous[0])
+                interp = (
+                    previous[1] + fraction * get_angle_difference(heading, previous[1])
+                ) % 360
+                ids = tuple(
+                    fid for fid in (previous[2], fix_id) if fid is not None
+                )
+                return interp, ids
+            previous = clock, heading, fix_id
+        return math.nan, ()
 
     def gps_at(self, timestamp):
         """Interpolate qualified GPS brackets; never extrapolate across a gap."""
-        previous = None
-        for clock, heading in self._references:
-            if abs(clock - timestamp) <= 1e-6:
-                return heading
-            if previous is not None and previous[0] < timestamp < clock:
-                if clock - previous[0] > self.G_MAX_GAP_S:
-                    return math.nan
-                fraction = (timestamp - previous[0]) / (clock - previous[0])
-                return (
-                    previous[1] + fraction * get_angle_difference(heading, previous[1])
-                ) % 360
-            previous = clock, heading
-        return math.nan
+        return self._gps_at_with_fix_ids(timestamp)[0]
+
+    def _log_candidate_decision(self, sample, decision_at_s, reason):
+        if (
+            sample.gps_fix_ids
+            and self.imu_db is not None
+            and self.imu_db.active
+        ):
+            self.imu_db.event(
+                "mag_model_candidate",
+                observed_s=sample.timestamp,
+                gps_fix_ids=list(sample.gps_fix_ids),
+                decision_at_s=decision_at_s,
+                reason=reason,
+            )
 
     def _pair_observations(self, clock, gyro_turn_rate):
         while self._unpaired:
@@ -237,7 +324,7 @@ class MagneticHeadingCorrection:
             if not self._references or sample.timestamp > self._references[-1][0]:
                 break
             self._unpaired.popleft()
-            gps = self.gps_at(sample.timestamp)
+            gps, fix_ids = self._gps_at_with_fix_ids(sample.timestamp)
             self._debug_counts["pairs"] += 1
             if not math.isfinite(gps):
                 self._debug_counts["pair_mismatch"] += 1
@@ -250,12 +337,11 @@ class MagneticHeadingCorrection:
                 if dt > self.G_MAX_GAP_S:
                     self._history.clear()
                     self._pending.clear()
-                    self._confirmation.clear()
-            sample = replace(sample, gps=gps)
+            sample = replace(sample, gps=gps, gps_fix_ids=fix_ids)
             self._history.append(sample)
             self._pending.append(sample)
             self._debug_counts["learnable"] += 1
-            self._process_pending(sample.timestamp, gyro_turn_rate)
+            self._process_pending(sample.timestamp, gyro_turn_rate, clock)
             while (
                 self._history
                 and self._history[0].timestamp
@@ -299,7 +385,7 @@ class MagneticHeadingCorrection:
             and np.percentile(values[:, 1], 95) <= np.percentile(values[:, 0], 95)
         )
 
-    def _learn(self, sample):
+    def _learn(self, sample, decision_at_s):
         heading = sample.heading
         heading_bin = int(heading // 45)
         features = _features(heading)
@@ -335,6 +421,7 @@ class MagneticHeadingCorrection:
         else:
             reason = "accepted"
         self._debug_counts[f"teacher_{reason}"] += 1
+        self._log_candidate_decision(sample, decision_at_s, f"teacher_{reason}")
         if alarm and not self._quarantined:
             self.ready = self._restoring = False
             self._quarantined = True
@@ -370,7 +457,7 @@ class MagneticHeadingCorrection:
             self.ready = True
             self._log_model("mag_model_ready", model="F1")
 
-    def _process_pending(self, latest_time, gyro_turn_rate):
+    def _process_pending(self, latest_time, gyro_turn_rate, decision_at_s):
         while (
             self._pending
             and self._pending[0].timestamp + self._window_half_s <= latest_time
@@ -388,6 +475,7 @@ class MagneticHeadingCorrection:
                 or history[right].timestamp <= sample.timestamp
             ):
                 self._debug_counts["window_endpoint"] += 1
+                self._log_candidate_decision(sample, decision_at_s, "window_endpoint")
                 continue
             unwrapped = np.degrees(
                 np.unwrap(np.radians([s.gps for s in history[left : right + 1]]))
@@ -402,6 +490,7 @@ class MagneticHeadingCorrection:
             )
             if turn > max_turn:
                 self._debug_counts["window_turn"] += 1
+                self._log_candidate_decision(sample, decision_at_s, "window_turn")
                 continue
             gyro_turn = (
                 gyro_turn_rate(history[left].timestamp, history[right].timestamp)
@@ -415,18 +504,25 @@ class MagneticHeadingCorrection:
                 ] += 1
             if is_finite_number(gyro_turn) and gyro_turn > max_turn:
                 self._debug_counts["window_gyro_turn"] += 1
+                self._log_candidate_decision(sample, decision_at_s, "window_gyro_turn")
                 continue
-            self._learn(sample)
+            self._learn(sample, decision_at_s)
 
-    def _magnetic_observation_time(self, heading, timestamp, declination, now_s):
-        if (
-            is_finite_number(heading)
-            and is_finite_number(declination)
-            and isinstance(timestamp, datetime)
-        ):
+    def _magnetic_observation_time(
+        self, heading, timestamp, declination, now_s, *, timestamp_s=None, use_monotonic=False
+    ):
+        if not (is_finite_number(heading) and is_finite_number(declination)):
+            return None
+        if use_monotonic:
+            if not is_finite_number(timestamp_s):
+                return None
+            observed_s = float(timestamp_s)
+        else:
+            if not isinstance(timestamp, datetime):
+                return None
             observed_s = timestamp.timestamp()
-            if 0 <= now_s - observed_s <= self.G_MAX_MAG_AGE_S:
-                return observed_s
+        if 0 <= now_s - observed_s <= self.G_MAX_MAG_AGE_S:
+            return observed_s
         return None
 
     def update(
@@ -445,6 +541,14 @@ class MagneticHeadingCorrection:
         reference_enabled=True,
         wheel_available=True,
         gyro_turn_rate=None,
+        now_s=None,
+        heading_gps_timestamp_s=None,
+        heading_magnetic_timestamp_s=None,
+        heading_gps_fix_id=None,
+        gps_fixes=(),
+        use_gps_fixes=False,
+        reference_eligible_since_s=None,
+        gps_fix_speed_allowed=None,
     ):
         update_start = time.perf_counter()
         self._teacher_evidence = []
@@ -458,11 +562,21 @@ class MagneticHeadingCorrection:
             # A change of independent motion evidence starts a complete new window.
             self._clear_pending()
             self._window_half_s = window_half_s
-        gps_time = (
-            heading_gps_timestamp.timestamp()
-            if isinstance(heading_gps_timestamp, datetime) else None
-        )
-        clock = now.timestamp()
+        use_gps_fixes = use_gps_fixes or bool(gps_fixes)
+        use_monotonic = now_s is not None or use_gps_fixes
+        if use_monotonic:
+            gps_time = (
+                float(heading_gps_timestamp_s)
+                if is_finite_number(heading_gps_timestamp_s)
+                else None
+            )
+            clock = float(now_s) if now_s is not None else time.monotonic()
+        else:
+            gps_time = (
+                heading_gps_timestamp.timestamp()
+                if isinstance(heading_gps_timestamp, datetime) else None
+            )
+            clock = now.timestamp()
         if clock < self._last_clock:
             self._references.clear()
             self._last_magnetic_timestamp = None
@@ -473,33 +587,44 @@ class MagneticHeadingCorrection:
             heading_magnetic_timestamp,
             heading_magnetic_declination_deg,
             clock,
+            timestamp_s=heading_magnetic_timestamp_s,
+            use_monotonic=use_monotonic,
         )
         mag_valid = mag_time is not None
-        reference_valid = (
-            reference_enabled
-            and gps_time is not None
-            and is_finite_number(heading_gps_deg)
-            and is_finite_number(gps_mode)
-            and gps_mode >= 3
-            and GPSPositionQuality.allows_heading_reference(
-                gps_position_quality_state, wheel_available
-            )
-            and 0 <= clock - gps_time <= self.G_MAX_GAP_S
-            and is_finite_number(gps_speed)
-            and gps_speed >= self.G_MIN_SPEED
+        quality_allowed = GPSPositionQuality.allows_heading_reference(
+            gps_position_quality_state, wheel_available
         )
-        if not reference_valid:
-            self._references.clear()
-        elif not self._references or gps_time != self._references[-1][0]:
-            if self._references and gps_time < self._references[-1][0]:
+        if use_gps_fixes:
+            self._ingest_gps_fixes(
+                gps_fixes, reference_enabled=reference_enabled,
+                mode=gps_mode, clock=clock, eligible_since_s=reference_eligible_since_s,
+                speed_allowed=gps_fix_speed_allowed, quality_allowed=quality_allowed,
+                wheel_available=wheel_available,
+            )
+        else:
+            reference_valid = (
+                reference_enabled and quality_allowed
+                and gps_time is not None
+                and is_finite_number(heading_gps_deg)
+                and is_finite_number(gps_mode) and gps_mode >= 3
+                and 0 <= clock - gps_time <= self.G_MAX_GAP_S
+                and is_finite_number(gps_speed) and gps_speed >= self.G_MIN_SPEED
+            )
+            if not reference_valid:
                 self._references.clear()
-                self._clear_pending()
-            self._references.append((gps_time, float(heading_gps_deg)))
+            elif not self._references or gps_time != self._references[-1][0]:
+                if self._references and gps_time < self._references[-1][0]:
+                    self._references.clear()
+                    self._clear_pending()
+                self._references.append(
+                    (gps_time, float(heading_gps_deg), heading_gps_fix_id)
+                )
         while (
             self._references
             and self._references[0][0] < clock - self.G_HISTORY_LENGTH_S
         ):
             self._references.popleft()
+        reference_valid = bool(self._references) if use_gps_fixes else reference_valid
         can_learn = learning_enabled and reference_valid
         if not can_learn or not mag_valid:
             self._clear_pending()
@@ -525,6 +650,7 @@ class MagneticHeadingCorrection:
             return MagneticHeadingCorrectionResult(
                 math.nan, "NONE", self.samples, 0,
                 tuple(self._teacher_evidence),
+                reference_valid,
             )
         heading = (heading_magnetic_deg - heading_magnetic_declination_deg) % 360.0
         uses_f1 = self.uses_f1(heading)
@@ -548,4 +674,5 @@ class MagneticHeadingCorrection:
             float(corrected), "F1" if uses_f1 else "NONE", self.samples,
             int(self.bin_samples[int(heading // 45)]),
             tuple(self._teacher_evidence),
+            reference_valid,
         )

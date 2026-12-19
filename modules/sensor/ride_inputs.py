@@ -8,11 +8,14 @@ from datetime import datetime, timedelta
 from modules.sensor.motion_state import MotionState
 from modules.utils.gps_position_quality import DistanceSource
 from modules.utils.sensor_samples import SpeedSample
+from modules.utils.wheel_revolutions import _WHEEL_TIMEOUT_S
 
-_WHEEL_TIMEOUT_S = 5
 
-
-def timestamp_age(now, data, key="timestamp"):
+def timestamp_age(now, data, key="timestamp", *, now_s=None, mono_key=None):
+    if mono_key is not None:
+        mono = data.get(mono_key)
+        if mono is not None:
+            return (time.monotonic() if now_s is None else now_s) - mono
     timestamp = data.get(key)
     return math.inf if timestamp is None else (now - timestamp).total_seconds()
 
@@ -25,10 +28,15 @@ class WheelInput:
     measurement_age: float
     packet_age: float
     packet_time: datetime | None
+    packet_time_s: float | None = None
 
     @property
     def speed_age(self):
-        return self.measurement_age if self.packet_time is None else self.packet_age
+        return (
+            self.measurement_age
+            if self.packet_time is None and self.packet_time_s is None
+            else self.packet_age
+        )
 
     @property
     def packet_recent(self):
@@ -40,13 +48,16 @@ class WheelInput:
             return DistanceSource.ANT
         return DistanceSource.BLE if self.use_measured_speed else DistanceSource.NONE
 
-    def motion_observation(self) -> SpeedSample[datetime] | None:
+    def motion_observation(self) -> SpeedSample[datetime | float] | None:
         if not 0 <= self.packet_age < _WHEEL_TIMEOUT_S:
             return None
         speed = self.data["speed"]
         if self.protocol == "ANT+" and not 0 <= self.measurement_age < _WHEEL_TIMEOUT_S:
             speed = 0.0
-        return SpeedSample.from_reading(speed, self.packet_time)
+        observed_at = (
+            self.packet_time_s if self.packet_time_s is not None else self.packet_time
+        )
+        return SpeedSample.from_reading(speed, observed_at)
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,40 +89,58 @@ class RideSensorInputs:
     def _ble_has_value(self, role, value):
         return self.ble.is_sensor_connected(role) and not math.isnan(value)
 
-    def _ant_paged_value(self, now, pages, field, max_age):
+    def _ant_paged_value(self, now, pages, field, max_age, *, now_s=None):
         for page in pages:
-            if timestamp_age(now, page) < max_age:
+            if (
+                timestamp_age(
+                    now, page, now_s=now_s, mono_key="timestamp_monotonic"
+                )
+                < max_age
+            ):
                 return page[field], True
         if any(not math.isnan(page[field]) for page in pages):
             return 0, False
         return self.config.G_SENSOR_NULLVALUE, False
 
-    def heart_rate(self, now):
+    def heart_rate(self, now, *, now_s=None):
         protocol, data = self._input("HR")
-        if protocol == "ANT+" and timestamp_age(now, data) < self.ANT_TIMEOUT_S["HR"]:
+        if (
+            protocol == "ANT+"
+            and timestamp_age(now, data, now_s=now_s, mono_key="timestamp_monotonic")
+            < self.ANT_TIMEOUT_S["HR"]
+        ):
             return data["heart_rate"]
         if protocol == "BLE" and self._ble_has_value("HR", data["heart_rate"]):
             return data["heart_rate"]
         return self.config.G_SENSOR_NULLVALUE
 
-    def cadence(self, now):
+    def cadence(self, now, *, now_s=None):
         protocol, data = self._input("CDC")
         if protocol == "ANT+":
             max_age = self.ANT_TIMEOUT_S["CDC"]
             if self.config.G_SENSORS["CDC"]["TYPE"] == 0x0B:
                 pages = tuple(data[page] for page in self.ANT_CADENCE_PAGES)
-                return self._ant_paged_value(now, pages, "cadence", max_age)[0]
-            return data["cadence"] if timestamp_age(now, data) < max_age else 0
+                return self._ant_paged_value(
+                    now, pages, "cadence", max_age, now_s=now_s
+                )[0]
+            return (
+                data["cadence"]
+                if timestamp_age(
+                    now, data, now_s=now_s, mono_key="timestamp_monotonic"
+                )
+                < max_age
+                else 0
+            )
         if protocol == "BLE" and self._ble_has_value("CDC", data["cadence"]):
             return data["cadence"]
         return self.config.G_SENSOR_NULLVALUE
 
-    def power(self, now):
+    def power(self, now, *, now_s=None):
         protocol, data = self._input("PWR")
         if protocol == "ANT+":
             pages = tuple(data[page] for page in self.ANT_POWER_PAGES)
             value, live = self._ant_paged_value(
-                now, pages, "power", self.ANT_TIMEOUT_S["PWR"]
+                now, pages, "power", self.ANT_TIMEOUT_S["PWR"], now_s=now_s
             )
             # Accumulated work keeps its page priority when instantaneous power expires.
             work = next(
@@ -129,16 +158,25 @@ class RideSensorInputs:
             return PowerInput(protocol, value, live, data["accumulated_power"])
         return PowerInput(None, self.config.G_SENSOR_NULLVALUE)
 
-    def wheel(self, now):
+    def wheel(self, now, *, now_s=None):
         protocol, data = self._input("SPD")
         if protocol == "ANT+":
             if self.config.G_SENSORS["SPD"]["TYPE"] == 0x0B:
                 data = data[0x11]
-            measurement_age = timestamp_age(now, data)
-            packet_time = data["on_data_timestamp"]
-            packet_age = (
-                math.inf if packet_time is None else (now - packet_time).total_seconds()
+            mono_now = time.monotonic() if now_s is None else now_s
+            measurement_age = timestamp_age(
+                now, data, now_s=mono_now, mono_key="timestamp_monotonic"
             )
+            packet_time = data["on_data_timestamp"]
+            packet_time_s = data.get("on_data_monotonic")
+            if packet_time_s is not None:
+                packet_age = mono_now - packet_time_s
+            else:
+                packet_age = (
+                    math.inf
+                    if packet_time is None
+                    else (now - packet_time).total_seconds()
+                )
             return WheelInput(
                 protocol,
                 data,
@@ -146,12 +184,12 @@ class RideSensorInputs:
                 measurement_age,
                 packet_age,
                 packet_time,
+                packet_time_s,
             )
         if protocol == "BLE" and self.ble.is_sensor_connected("SPD"):
+            mono_now = time.monotonic() if now_s is None else now_s
             received_at = data["received_at"]
-            packet_age = (
-                math.inf if received_at is None else time.monotonic() - received_at
-            )
+            packet_age = math.inf if received_at is None else mono_now - received_at
             packet_time = (
                 None if received_at is None else now - timedelta(seconds=packet_age)
             )
@@ -162,10 +200,11 @@ class RideSensorInputs:
                 packet_age,
                 packet_age,
                 packet_time,
+                received_at,
             )
         return None
 
-    def speed(self, now, wheel, gps, motion: MotionState):
+    def speed(self, now, wheel, gps, motion: MotionState, *, now_s=None):
         gps_speed = gps["speed"]
         if wheel is not None:
             if wheel.use_measured_speed:
@@ -178,13 +217,15 @@ class RideSensorInputs:
             ):
                 return 0, wheel.speed_age
         if not math.isnan(gps_speed):
-            return gps_speed, timestamp_age(now, gps)
+            return gps_speed, timestamp_age(
+                now, gps, now_s=now_s, mono_key="timestamp_s"
+            )
         return self.config.G_SENSOR_NULLVALUE, math.inf
 
-    def temperature(self, now, i2c):
+    def temperature(self, now, i2c, *, now_s=None):
         protocol, data = self._input("TEMP")
         if protocol == "ANT+":
-            age = timestamp_age(now, data)
+            age = timestamp_age(now, data, now_s=now_s, mono_key="timestamp_monotonic")
             value = data["temperature"]
             if age < self.ANT_TIMEOUT_S["TEMP"] and math.isfinite(value):
                 return value, protocol, age

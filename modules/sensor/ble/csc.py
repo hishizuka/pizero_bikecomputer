@@ -58,6 +58,8 @@ class CscSpeedProcessor(BleMeasurementProcessor):
         super().__init__(health)
         self.speed = MetricReading()
         self.distance = 0.0
+        self.on_wheel_revolution = None
+        self.on_wheel_disconnected = None
         self._recording_boundary = False
         self._previous_wheel: tuple[int, int] | None = None
         self._last_wheel_change_received_at: float | None = None
@@ -118,6 +120,7 @@ class CscSpeedProcessor(BleMeasurementProcessor):
         if previous is None or wheel_revs < previous[0] < WHEEL_REVOLUTION_WRAP_MIN:
             self._set_baseline(wheel_revs, wheel_event_time, timestamp)
             self.speed = MetricReading(0.0, timestamp, timestamp)
+            self._emit_wheel_revolution(timestamp, 0, reset_baseline=True)
             return 0.0
 
         previous_revs, previous_event_time = previous
@@ -135,8 +138,10 @@ class CscSpeedProcessor(BleMeasurementProcessor):
                 self.speed.measured_at,
                 timestamp,
             )
+            self._emit_wheel_revolution(timestamp, 0)
             return None
         if event_delta == 0 or revolution_delta >= REVOLUTION_SPIKE_THRESHOLD:
+            self._emit_wheel_revolution(timestamp, 0, reset_baseline=True)
             return None
 
         circumference = self.wheel_circumference
@@ -145,11 +150,10 @@ class CscSpeedProcessor(BleMeasurementProcessor):
             event_delta,
             CSC_EVENT_TIME_HZ,
         )
-        if speed > MAX_SPEED_MPS:
-            return None
-        if self.speed.is_available and (
-            speed - self.speed.value >= SPEED_SPIKE_THRESHOLD
+        if speed > MAX_SPEED_MPS or (
+            self.speed.is_available and speed - self.speed.value >= SPEED_SPIKE_THRESHOLD
         ):
+            self._emit_wheel_revolution(timestamp, 0, reset_baseline=True)
             return None
 
         self._last_event_interval = event_delta / (CSC_EVENT_TIME_HZ * revolution_delta)
@@ -158,7 +162,12 @@ class CscSpeedProcessor(BleMeasurementProcessor):
         self.speed = MetricReading(speed, timestamp, timestamp)
         if accumulate_distance:
             self.distance += circumference * revolution_delta
+        self._emit_wheel_revolution(timestamp, revolution_delta)
         return speed
+
+    def _emit_wheel_revolution(self, timestamp, rev_delta, *, reset_baseline=False):
+        if self.on_wheel_revolution is not None:
+            self.on_wheel_revolution(timestamp, rev_delta, reset_baseline=reset_baseline)
 
     def tick(self, now: float | None = None) -> None:
         """Update the stopped state while preserving a live BLE connection."""
@@ -196,6 +205,8 @@ class CscSpeedProcessor(BleMeasurementProcessor):
         self._last_wheel_change_received_at = None
         self._last_event_interval = None
         self._stopped = False
+        if self.on_wheel_disconnected is not None:
+            self.on_wheel_disconnected()
 
 
 class CscCadenceProcessor(BleMeasurementProcessor):

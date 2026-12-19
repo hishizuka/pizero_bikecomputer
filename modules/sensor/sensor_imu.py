@@ -79,6 +79,8 @@ class GyroInterval:
     received_at: float = math.nan
     debug_id: tuple[int, int | None] | None = None
     uncalibrated_angular_velocity: tuple[float, float, float] | None = None
+    freshness_ref_s: float | None = None
+    observed_at_s: float | None = None
 
 
 @dataclass(slots=True)
@@ -159,6 +161,8 @@ class SensorIMU:
         self._pitch_roll_calibration_details = {}
         self._pitch_roll_variance_min_order = 0
         self._riding_roll_done = False
+        self._riding_roll_save_task = None
+        self._riding_roll_save_pending = False
         self._straight_motion = StraightMotion()
         self._riding_roll_acceleration = deque()
         self._riding_roll_samples = []
@@ -324,25 +328,25 @@ class SensorIMU:
             samples.popleft()
         samples.append((received_at, acceleration))
 
-    async def update_riding_roll(
+    def update_riding_roll(
         self, now, now_s, wheel_speed, gps_speed, gps_heading, gps_fix_s,
     ):
         # The integration loop can see the same GNSS fix more than once.
         if not self.collects_riding_roll or self._riding_roll_gps_fix_s == gps_fix_s:
-            return
+            return None
         self._riding_roll_gps_fix_s = gps_fix_s
         window = self._straight_motion.update(
             wheel_speed, gps_speed, gps_heading, now_s
         )
         if window is None:
-            return
+            return None
         acceleration = [
             value
             for received_at, value in self._riding_roll_acceleration
             if window.start_s <= received_at < window.end_s
         ]
         if len(acceleration) < self.RIDING_ROLL_MIN_ACCELERATION_SAMPLES:
-            return
+            return None
         _, roll = pitch_roll(np.mean(acceleration, axis=0))
         self._riding_roll_samples.append(roll)
         # Overlapping windows each contribute only the time represented by their center.
@@ -353,10 +357,10 @@ class SensorIMU:
         )
         self._riding_roll_previous_center_s = window.center_s
         if self._riding_roll_straight_s < self.RIDING_ROLL_MIN_STRAIGHT_S:
-            return
-        await self._apply_riding_roll(now)
+            return None
+        return self._apply_riding_roll(now)
 
-    async def _apply_riding_roll(self, now):
+    def _apply_riding_roll(self, now):
         samples = self._riding_roll_samples
         q1, roll, q3 = quantiles(samples, method="inclusive")
         previous = self.values["fixed_roll"]
@@ -375,11 +379,41 @@ class SensorIMU:
             straight_s=self._riding_roll_straight_s,
         )
         self._reset_riding_roll_estimate()
+        return self._schedule_riding_roll_state_write(state)
+
+    def _schedule_riding_roll_state_write(self, state):
+        self._riding_roll_save_pending = True
+        task = getattr(self, "_riding_roll_save_task", None)
+        if task is not None and not task.done():
+            return task
         try:
-            # Write the latest snapshot so a concurrent manual calibration still wins.
-            await asyncio.to_thread(state.write)
-        except OSError as error:
-            app_logger.warning("[RIDING_ROLL_AUTO] state save failed: %s", error)
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._riding_roll_save_pending = False
+            try:
+                state.write()
+            except OSError as error:
+                app_logger.warning("[RIDING_ROLL_AUTO] state save failed: %s", error)
+            return None
+        task = loop.create_task(self._drain_riding_roll_state_writes(state))
+        self._riding_roll_save_task = task
+        return task
+
+    async def _drain_riding_roll_state_writes(self, state):
+        try:
+            while self._riding_roll_save_pending:
+                self._riding_roll_save_pending = False
+                try:
+                    # Write the latest snapshot so a concurrent manual calibration still wins.
+                    await asyncio.to_thread(state.write)
+                except (OSError, RuntimeError) as error:
+                    app_logger.warning("[RIDING_ROLL_AUTO] state save failed: %s", error)
+        finally:
+            self._riding_roll_save_task = None
+
+    async def wait_riding_roll_save(self):
+        while (task := getattr(self, "_riding_roll_save_task", None)) is not None:
+            await asyncio.gather(task, return_exceptions=True)
 
     def invalidate_motion_basis(self, *, reset=False):
         if reset:
@@ -557,17 +591,24 @@ class SensorIMU:
             )
 
     def _sync_native_magnetic(self, magnetic, gyro, read_at):
-        offset = (magnetic.observed_at - read_at).total_seconds()
-        captured_at = gyro.received_at + offset
+        if magnetic.observed_at_s is not None and math.isfinite(gyro.received_at):
+            offset = magnetic.observed_at_s - gyro.received_at
+            captured_at = magnetic.observed_at_s
+        else:
+            offset = (magnetic.observed_at - read_at).total_seconds()
+            captured_at = gyro.received_at + offset
         source_s = self._heading_yaw.source_time(captured_at)
         if source_s is not None and abs(offset) <= self.motion_observation_max_gap:
+            # Pass host capture time as freshness_ref_s so the reverse-mapped source
+            # timestamp never feeds back into the short-window freshness estimator.
             self._queue_heading_magnetic(
                 magnetic, epoch=gyro.epoch, ts_ms=round(source_s * 1000),
-                received_at=captured_at,
+                received_at=captured_at, freshness_ref_s=captured_at,
             )
 
     def _queue_heading_magnetic(
-        self, magnetic: MagneticSample, *, epoch, ts_ms, received_at, seq=None
+        self, magnetic: MagneticSample, *, epoch, ts_ms, received_at, seq=None,
+        freshness_ref_s=None,
     ):
         if seq is None:
             self._heading_mag_seq = (self._heading_mag_seq + 1) % 2**32
@@ -577,9 +618,17 @@ class SensorIMU:
                 "magnetic_sync", epoch, seq, ts_ms, received_at,
                 magnetic.observed_at.timestamp(), *magnetic.value,
             )
+        ref_s = freshness_ref_s if freshness_ref_s is not None else magnetic.freshness_ref_s
         self._magnetic_observations.append(
             TimedMagneticSample(
-                epoch, seq, ts_ms, received_at, magnetic.value, magnetic.observed_at,
+                epoch,
+                seq,
+                ts_ms,
+                received_at,
+                magnetic.value,
+                magnetic.observed_at,
+                magnetic.observed_at_s,
+                ref_s,
             )
         )
 
@@ -655,10 +704,11 @@ class SensorIMU:
     def _stationary_gyro_temperature(self):
         return self._imu_temperature
 
-    def heading_turn_rate(self, start_s, end_s):
-        now = datetime.now().timestamp()
+    def heading_turn_rate(self, start_s, end_s, *, now_s=None):
+        if now_s is None:
+            now_s = time.monotonic()
         return self._heading_yaw.turn_rate(
-            now - start_s, now - end_s, now_s=time.monotonic()
+            now_s - start_s, now_s - end_s, now_s=now_s
         )
 
     @staticmethod
@@ -965,11 +1015,17 @@ class SensorIMU:
             if start_ms <= cutoff else None
         )
 
+    def _motion_is_fresh(self, now):
+        return (
+            self._m_stat_observed_s is not None
+            and 0 <= now - self._m_stat_observed_s <= self.motion_observation_max_gap
+        )
+
     def acceleration_motion(self, now):
         if (
-            self.do_mag_calibration or self.do_stationary_calibration
-            or self._m_stat_observed_s is None
-            or not 0 <= now - self._m_stat_observed_s <= self.motion_observation_max_gap
+            self.do_mag_calibration
+            or self.do_stationary_calibration
+            or not self._motion_is_fresh(now)
         ):
             return MotionState.UNKNOWN
         state = self.values["m_stat"]
@@ -997,7 +1053,7 @@ class SensorIMU:
             self._process_mag(magnetic)
         return acceleration is not None
 
-    def _read_bhi3_samples(self):
+    def _read_bhi3_samples(self, *, now_s=None, now_wall=None):
         if not self.available_sensors["MOTION"].get("BHI3_S"):
             return None, None
 
@@ -1019,15 +1075,28 @@ class SensorIMU:
             (acceleration, acc_ns), (magnetic, mag_ns) = samples[:2]
             if mag_ns < capture.started_unix_ns:
                 mag_ns = 0
+        mono_s = monotonic() if now_s is None else now_s
+        wall_s = (
+            time.time_ns() / 1e9 if now_wall is None else now_wall.timestamp()
+        )
+        wall_to_mono_s = mono_s - wall_s
         acc = (
-            self._acceleration_sample(acceleration, datetime.fromtimestamp(acc_ns / 1e9))
+            self._acceleration_sample(
+                acceleration,
+                datetime.fromtimestamp(acc_ns / 1e9),
+                observed_at_s=acc_ns / 1e9 + wall_to_mono_s,
+            )
             if acc_ns else None
         )
         mag = (
-            self._magnetic_sample(magnetic, datetime.fromtimestamp(mag_ns / 1e9))
+            self._magnetic_sample(
+                magnetic,
+                datetime.fromtimestamp(mag_ns / 1e9),
+                observed_at_s=mag_ns / 1e9 + wall_to_mono_s,
+            )
             if mag_ns else None
         )
-        return acc, replace(mag, received_at_s=monotonic()) if mag is not None else None
+        return acc, replace(mag, received_at_s=mono_s) if mag is not None else None
 
     @staticmethod
     def _make_axis_transform(swap, conversion, name):
@@ -1144,19 +1213,29 @@ class SensorIMU:
                 acceleration = sampler.read_acceleration()
             elif self.available_sensors["MOTION"].get("BHI3_S"):
                 (acceleration, unix_ns), _ = imu.motion_samples
-                return (
-                    self._acceleration_sample(acceleration, datetime.fromtimestamp(unix_ns / 1e9))
-                    if unix_ns else None
+                if not unix_ns:
+                    return None
+                wall_to_mono_ns = time.monotonic_ns() - time.time_ns()
+                return self._acceleration_sample(
+                    acceleration,
+                    datetime.fromtimestamp(unix_ns / 1e9),
+                    observed_at_s=(unix_ns + wall_to_mono_ns) / 1e9,
                 )
             else:
                 acceleration = self._read_acc_sample(imu)
         except (OSError, TypeError, ValueError):
             return None
-        return self._acceleration_sample(acceleration, datetime.now())
+        return self._acceleration_sample(
+            acceleration, datetime.now(), observed_at_s=monotonic()
+        )
 
-    def _acceleration_sample(self, value, observed_at):
+    def _acceleration_sample(
+        self, value, observed_at, observed_at_s=None, freshness_ref_s=None
+    ):
         if self._acceleration is None or observed_at != self._acceleration.observed_at:
-            return AccelerationSample.from_reading(value, observed_at)
+            return AccelerationSample.from_reading(
+                value, observed_at, observed_at_s, freshness_ref_s
+            )
         return None
 
     def _process_acc(self, sample: AccelerationSample, *, return_raw=False):
@@ -1215,7 +1294,9 @@ class SensorIMU:
                 if capture is not None:
                     now_ns = time.monotonic_ns()
                     capture.record("mag", "sample", now_ns, now_ns / 1e9, vector)
-                return self._magnetic_sample(vector, datetime.now())
+                return self._magnetic_sample(
+                    vector, datetime.now(), observed_at_s=monotonic()
+                )
         except Exception as e:
             if capture is not None and isinstance(e, OSError):
                 raise
@@ -1228,9 +1309,13 @@ class SensorIMU:
         self._process_mag(sample)
         return True
 
-    def _magnetic_sample(self, value, observed_at):
+    def _magnetic_sample(
+        self, value, observed_at, observed_at_s=None, freshness_ref_s=None
+    ):
         if self._magnetic is None or observed_at != self._magnetic.observed_at:
-            return MagneticSample.from_reading(value, observed_at)
+            return MagneticSample.from_reading(
+                value, observed_at, observed_at_s, freshness_ref_s
+            )
         return None
 
     def _process_mag(self, sample: MagneticSample):
@@ -1317,33 +1402,47 @@ class SensorIMU:
             and np.any(quaternion)
         ):
             self._update_mag_declination()
-            self._quaternion_observation = quaternion, datetime.now()
+            self._quaternion_observation = quaternion, datetime.now(), monotonic()
 
-    def magnetic_heading_without_gyro(self, now, max_age):
+    def magnetic_heading_without_gyro(self, now, max_age, *, now_s=None):
         if self.motion_sensor["QUATERNION"]:
             if self._quaternion_observation is None:
                 return math.nan, None
-            (w, x, y, z), observed_at = self._quaternion_observation
+            if len(self._quaternion_observation) == 3:
+                (w, x, y, z), observed_at, observed_at_s = self._quaternion_observation
+            else:
+                (w, x, y, z), observed_at = self._quaternion_observation
+                observed_at_s = None
             # Preserve the BNO055 compass convention for its native axes.
             yaw = math.atan2(1 - 2 * (y * y + z * z), 2 * (w * z + x * y))
         else:
             if self._magnetic is None:
                 return math.nan, None
             observed_at = self._magnetic.observed_at
+            observed_at_s = self._magnetic.freshness_time_s
             magnetic = self._magnetic.value
             if self.motion_sensor["ACC"]:
                 acceleration = self._acceleration
-                if acceleration is None or not (
-                    0 <= (now - acceleration.observed_at).total_seconds()
-                    <= self.motion_observation_max_gap
-                ):
+                if acceleration is None:
+                    return math.nan, None
+                acc_ref_s = acceleration.freshness_time_s
+                acc_age = (
+                    now_s - acc_ref_s
+                    if now_s is not None and acc_ref_s is not None
+                    else (now - acceleration.observed_at).total_seconds()
+                )
+                if not 0 <= acc_age <= self.motion_observation_max_gap:
                     return math.nan, None
                 magnetic = level(magnetic, *pitch_roll(acceleration.value))
             yaw = math.atan2(magnetic[Y], magnetic[X])
-        if (
-            observed_at is None or not math.isfinite(yaw)
-            or not 0 <= (now - observed_at).total_seconds() <= max_age
-        ):
+        if observed_at is None or not math.isfinite(yaw):
+            return math.nan, None
+        age = (
+            now_s - observed_at_s
+            if now_s is not None and observed_at_s is not None
+            else (now - observed_at).total_seconds()
+        )
+        if not 0 <= age <= max_age:
             return math.nan, None
         return (math.degrees(yaw) + self.config.G_IMU_MAG_DECLINATION) % 360, observed_at
 
@@ -1354,8 +1453,13 @@ class SensorIMU:
         if motion_time == _USE_ACCELERATION_TIMESTAMP:
             motion_time = None
             if self._acceleration is not None:
-                observed_at = self._acceleration.observed_at.timestamp()
-                age = datetime.now().timestamp() - observed_at
+                ref_s = self._acceleration.freshness_time_s
+                if ref_s is not None:
+                    observed_at = ref_s
+                    age = monotonic() - ref_s
+                else:
+                    observed_at = self._acceleration.observed_at.timestamp()
+                    age = datetime.now().timestamp() - observed_at
                 if 0 <= age <= self.motion_observation_max_gap:
                     motion_time = observed_at
                 elif self._motion_observations:
@@ -1364,8 +1468,12 @@ class SensorIMU:
             self.modified_acc(acceleration, motion_time, gyro_sample)
 
     def detect_motion(self, acceleration: AccelerationSample, observed_at, gyro_sample=None):
-        sample_age = (datetime.now() - acceleration.observed_at).total_seconds()
-        observed_s = time.monotonic() - max(0.0, sample_age)
+        ref_s = acceleration.freshness_time_s
+        if ref_s is not None:
+            observed_s = ref_s
+        else:
+            sample_age = (datetime.now() - acceleration.observed_at).total_seconds()
+            observed_s = time.monotonic() - max(0.0, sample_age)
         # The observation clock depends on the transport; compare in host monotonic time.
         if self.do_stationary_calibration:
             measure_after = self._stationary_calibration_measure_after_s

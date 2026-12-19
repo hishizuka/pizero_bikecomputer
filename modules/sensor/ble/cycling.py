@@ -378,6 +378,8 @@ class BleCyclingSession:
                     )
 
             def on_csc_measurement(measurement) -> None:
+                if link.disconnected.is_set():
+                    return
                 received_at = time.monotonic()
                 log_first_notification(PROFILE_CSCS, received_at)
                 speed = None

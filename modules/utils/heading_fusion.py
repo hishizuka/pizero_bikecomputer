@@ -61,9 +61,10 @@ class HeadingFusion:
     def has_confirmed_reference(self):
         return self._reference is not None and not self._reference.provisional
 
-    def apply_gnss_resync(self, now, heading, shift_deg):
+    def apply_gnss_resync(self, now, heading, shift_deg, *, now_s=None):
+        observed_at = now.timestamp() if now_s is None else now_s
         self._reference = _YawReference(
-            (self._reference.offset + shift_deg) % 360, now.timestamp(),
+            (self._reference.offset + shift_deg) % 360, observed_at,
         )
         self._window.clear()
         self._heading_before_gap = (heading.heading_deg + shift_deg) % 360
@@ -83,13 +84,33 @@ class HeadingFusion:
             )
         )
 
-    def _observe(self, sample, now_s, correct_phase):
+    def _observe(self, sample, now_s, correct_phase, *, use_monotonic=False):
         key = (sample.checked_epoch, sample.checked_seq)
-        if key == self._checked or sample.magnetic_observed_at is None:
+        if key == self._checked:
             return False
-        at = sample.magnetic_observed_at.timestamp()
+        if use_monotonic:
+            freshness_at = (
+                sample.magnetic_freshness_ref_s
+                if sample.magnetic_freshness_ref_s is not None
+                else sample.magnetic_observed_at_s
+            )
+            at = (
+                sample.magnetic_observed_at_s
+                if sample.magnetic_observed_at_s is not None
+                else freshness_at
+            )
+            if (
+                at is None
+                or freshness_at is None
+                or not (math.isfinite(at) and math.isfinite(freshness_at))
+            ):
+                return False
+        else:
+            if sample.magnetic_observed_at is None:
+                return False
+            at = freshness_at = sample.magnetic_observed_at.timestamp()
         if (
-            not 0 <= now_s - at <= self.G_MAX_MAG_AGE_S
+            not 0 <= now_s - freshness_at <= self.G_MAX_MAG_AGE_S
             or sample.magnetic_segment != self._segment
         ):
             return False
@@ -231,6 +252,8 @@ class HeadingFusion:
         magnetic_field,
         model_ready,
         physical_ready,
+        now_s=None,
+        magnetic_at_s=None,
     ):
         if not physical_ready:
             self.reset()
@@ -239,8 +262,9 @@ class HeadingFusion:
                 math.nan, "INVALID", "CALIBRATING", "CALIBRATING"
             )
 
-        now_s = now.timestamp()
-        while self._fields and now_s - self._fields[0][0] > self.G_FIELD_HISTORY_S:
+        use_monotonic = now_s is not None
+        clock_s = now_s if use_monotonic else now.timestamp()
+        while self._fields and clock_s - self._fields[0][0] > self.G_FIELD_HISTORY_S:
             self._fields.popleft()
         reason = "NO_GYRO"
         if motion is not None and motion.gyro_segment != self._segment:
@@ -258,12 +282,14 @@ class HeadingFusion:
         if motion is not None and math.isfinite(motion.gyro_yaw_deg):
             used = False
             for sample in motion.magnetic_updates or (motion,):
-                used |= self._observe(sample, now_s, correct_phase)
+                used |= self._observe(
+                    sample, clock_s, correct_phase, use_monotonic=use_monotonic
+                )
             reference = self._reference
             if reference is not None:
                 heading = (motion.gyro_yaw_deg + reference.offset) % 360
                 self._heading_before_gap = heading
-                self.yaw_diagnostics = ("FUSED", max(0.0, now_s - reference.observed_at))
+                self.yaw_diagnostics = ("FUSED", max(0.0, clock_s - reference.observed_at))
                 return HeadingFusionResult(
                     heading,
                     "FUSED",
@@ -277,10 +303,20 @@ class HeadingFusion:
             reason = "GYRO_STALE"
         self.yaw_diagnostics = (reason, None)
 
+        if use_monotonic:
+            magnetic_fresh = (
+                magnetic_at_s is not None
+                and math.isfinite(magnetic_at_s)
+                and 0 <= clock_s - magnetic_at_s <= self.G_MAX_MAG_AGE_S
+            )
+        else:
+            magnetic_fresh = (
+                isinstance(magnetic_at, datetime)
+                and 0 <= clock_s - magnetic_at.timestamp() <= self.G_MAX_MAG_AGE_S
+            )
         if (
             not self.magnetic_rejected
-            and isinstance(magnetic_at, datetime)
-            and 0 <= now_s - magnetic_at.timestamp() <= self.G_MAX_MAG_AGE_S
+            and magnetic_fresh
             and math.isfinite(magnetic_heading)
             and self._field_normal(magnetic_field)
         ):

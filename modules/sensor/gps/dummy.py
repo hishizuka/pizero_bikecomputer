@@ -1,4 +1,5 @@
 from datetime import datetime
+import time
 
 import numpy as np
 
@@ -45,6 +46,8 @@ class Dummy_GPS(AbstractSensorGPS):
             )
         else:
             self.values["heading_gps_timestamp"] = datetime.now()
+        self.values["heading_gps_timestamp_s"] = time.monotonic()
+        self.values["heading_gps_fix_id"] = self.values.get("gnss_fix_id")
         self.values["heading_gps_deg"] = heading_gps_deg
 
     def set_position_from_course(self, course, idx):
@@ -75,6 +78,8 @@ class Dummy_GPS(AbstractSensorGPS):
             )[0]
         )
         self.values["heading_gps_timestamp"] = datetime.now()
+        self.values["heading_gps_timestamp_s"] = time.monotonic()
+        self.values["heading_gps_fix_id"] = self.values.get("gnss_fix_id")
 
     async def update(self):
         if not self.config.G_DUMMY_OUTPUT:
@@ -145,9 +150,11 @@ class Dummy_GPS(AbstractSensorGPS):
                 self.azimuth_cutoff,
             )
 
+            now_mono = time.monotonic()
             self.values["timestamp"] = datetime.now()
+            self.values["timestamp_s"] = now_mono
             self.values["heading_speed_observation"] = (
-                SpeedSample(self.values["speed"], self.values["timestamp"])
+                SpeedSample(self.values["speed"], now_mono)
                 if self.values["mode"] >= 3 else None
             )
             self.get_sleep_time(self.config.G_GPS_INTERVAL)

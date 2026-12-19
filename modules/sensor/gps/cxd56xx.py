@@ -82,6 +82,7 @@ def _summarize_satellites(satellites, used_count):
 
 class CXD56xxGPSBase(QzssDcrSupport, AbstractSensorGPS):
     WAIT_READY = True
+    POLL_INTERVAL_S = None
     PEEK_REPEATS_SNAPSHOTS = True
     ALT_IS_MSL = False
     USED_SATS_IS_FIX_COUNT = False
@@ -116,6 +117,7 @@ class CXD56xxGPSBase(QzssDcrSupport, AbstractSensorGPS):
             received_at,
             timestamp,
             fix_id=fix_id,
+            receiver_fix_id=timestamp,
             fix_type=dev.mode,
             lat=dev.lat,
             lon=dev.lon,
@@ -147,10 +149,10 @@ class CXD56xxGPSBase(QzssDcrSupport, AbstractSensorGPS):
             await self.device_call(self.dev.wait_ready, 15.0)
         self._dcreports_dropped = 0
         self.finish_qzss_dcr_change(enabled)
+        self._start_gnss_connection_epoch()
 
     async def _close_device(self):
         dev, self.dev = self.dev, None
-        self._gnss_fix_ids.pop("cxd56xx", None)
         self._qzss_dcr_active = False
         self.init_values()
         if dev is not None:
@@ -167,14 +169,15 @@ class CXD56xxGPSBase(QzssDcrSupport, AbstractSensorGPS):
         try:
             if self.config.G_GPS_QZSS_DCR["STATUS"]:
                 await self.start_qzss_dcr()
+            next_deadline = time.monotonic()
             while not self.quit_status:
-                self.start_time = time.perf_counter()
                 try:
                     if self.dev is None:
                         async with self._qzss_dcr_lock:
                             if self.quit_status:
                                 break
                             await self._open_device()
+                            next_deadline = time.monotonic()
                     # Drain independent reports even when no position snapshot is available.
                     messages = self.dev.read_dcreports()
                     ready = self.qzss_dcr_ready()
@@ -194,10 +197,14 @@ class CXD56xxGPSBase(QzssDcrSupport, AbstractSensorGPS):
                             f"[CXD56xx] DCR queue overflow: +{dropped - self._dcreports_dropped}"
                         )
                     self._dcreports_dropped = dropped
-                    ret = self.dev.peek()
-                    if ret == 0:
+                    while not self.quit_status and (dev := self.dev) is not None:
+                        ret = dev.peek()
+                        if ret == -errno.EAGAIN:
+                            break
+                        if ret != 0:
+                            raise OSError(-ret, "CXD56xx snapshot failed")
                         received_at = time.monotonic()
-                        ts = self.dev.timestamp
+                        ts = dev.timestamp
                         self._record_position(received_at, ts)
                         self._qzss_dcr_clock.observe_gnss(ts)
                         gps_time = (
@@ -206,20 +213,25 @@ class CXD56xxGPSBase(QzssDcrSupport, AbstractSensorGPS):
                             else None
                         )
                         await self.get_basic_values(
-                            self.dev.lat,
-                            self.dev.lon,
-                            self.dev.alt,
-                            self.dev.speed,
-                            self.dev.track,
-                            self.dev.mode,
-                            self.dev.status,
+                            dev.lat,
+                            dev.lon,
+                            dev.alt,
+                            dev.speed,
+                            dev.track,
+                            dev.mode,
+                            dev.status,
                             None,
-                            (self.dev.pdop, self.dev.hdop, self.dev.vdop),
-                            (self.dev.used_sats, self.dev.total_sats),
+                            (dev.pdop, dev.hdop, dev.vdop),
+                            (dev.used_sats, dev.total_sats),
                             gps_time,
+                            speed_fix_id=ts if self.PEEK_REPEATS_SNAPSHOTS else None,
+                            received_at=received_at,
+                            receiver_fix_id=ts,
+                            gps_source="cxd56xx",
+                            gps_time_s=ts,
                         )
-                    elif ret != -errno.EAGAIN:
-                        raise OSError(-ret, "CXD56xx snapshot failed")
+                        if self.PEEK_REPEATS_SNAPSHOTS:
+                            break
                 except OSError as exc:
                     # Session errors are OSErrors; all read/startup failures require reopening.
                     self.qzss_dcr_status.update(status="error", error=str(exc))
@@ -228,8 +240,15 @@ class CXD56xxGPSBase(QzssDcrSupport, AbstractSensorGPS):
                         await self._close_device()
                     await asyncio.sleep(1.0)
                     continue
-                self.get_sleep_time(self.config.G_GPS_INTERVAL)
-                await self.sleep()
+                if self.quit_status:
+                    break
+                # Skip missed slots without shifting the polling phase.
+                interval = self.POLL_INTERVAL_S or self.config.G_GPS_INTERVAL
+                now = time.monotonic()
+                next_deadline += max(1, int((now - next_deadline) / interval)) * interval
+                if next_deadline <= now:
+                    next_deadline += interval
+                await asyncio.sleep(next_deadline - now)
         finally:
             async with self._qzss_dcr_lock:
                 await self._close_device()
@@ -303,6 +322,7 @@ class CXD56xx_GPS(CXD56xxGPSBase):
 
 class UARTCXD56xxGPS(CXD56xxGPSBase):
     WAIT_READY = False
+    POLL_INTERVAL_S = 0.05
     PEEK_REPEATS_SNAPSHOTS = False
     ALT_IS_MSL = True
     USED_SATS_IS_FIX_COUNT = True
@@ -358,6 +378,10 @@ class UARTCXD56xxGPS(CXD56xxGPSBase):
 
     def get_utc_time(self, gps_time, mode=None):
         if gps_time is not None:
-            stamp = datetime.fromisoformat(gps_time)
+            stamp = (
+                gps_time
+                if isinstance(gps_time, datetime)
+                else datetime.fromisoformat(gps_time)
+            )
             self.values["time"] = stamp.strftime(self.datetime_format)
             self.values["utctime"] = stamp

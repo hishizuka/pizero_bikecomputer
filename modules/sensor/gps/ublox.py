@@ -306,6 +306,7 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
             )
             app_logger.info(f"[UBlox] connected via {self._transport_name()}")
             self._reset_receiver_state()
+            self._start_gnss_connection_epoch()
             self._transport_open_time = time.monotonic()
             self._last_ubx_receive_time = self._transport_open_time
         except Exception:
@@ -351,6 +352,8 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
                     self._bridge_needs_detect = True
                     self.init_values()
                     self.values["heading_gps_timestamp"] = None
+                    self.values["heading_gps_timestamp_s"] = None
+                    self.values["heading_gps_fix_id"] = None
                 with self._transport_lock:
                     self._transport_closing = False
 
@@ -373,10 +376,12 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
 
     def _read_transport(self):
         try:
-            return _retry_interrupted_system_call(self._reader.read)
+            raw, parsed = _retry_interrupted_system_call(self._reader.read)
+            received_at = time.monotonic() if parsed is not None else None
+            return raw, parsed, received_at
         except Exception as exc:
             if _is_interrupted_system_call(exc):
-                return None, None
+                return None, None, None
             raise
 
     def _write_transport_now(self, data):
@@ -1252,10 +1257,19 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
                     self._poll_mon_ver(force=True, direct=True)
                 self._maybe_start_assistnow()
                 await self._drain_write_queue()
-                raw, parsed = await asyncio.to_thread(self._read_transport)
+                result = await asyncio.to_thread(self._read_transport)
+                if len(result) == 3:
+                    raw, parsed, received_at = result
+                else:
+                    raw, parsed = result
+                    received_at = None
                 if parsed is not None:
-                    self._last_ubx_receive_time = time.monotonic()
-                    await self._handle_reader_message(raw, parsed)
+                    self._last_ubx_receive_time = (
+                        time.monotonic() if received_at is None else received_at
+                    )
+                    await self._handle_reader_message(
+                        raw, parsed, received_at=self._last_ubx_receive_time
+                    )
                 else:
                     if (
                         self._bridge_gps
@@ -1274,12 +1288,12 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
             await asyncio.gather(*tasks, return_exceptions=True)
             self._receiver_diagnostics_task = self._nav_cov_task = None
 
-    async def _handle_reader_message(self, raw, parsed):
+    async def _handle_reader_message(self, raw, parsed, *, received_at=None):
         identity = parsed.identity
         if identity in ("ACK-ACK", "ACK-NAK", "CFG-VALGET", "CFG-NAV5"):
             self._handle_configuration_reply(parsed)
         if identity == "NAV-PVT":
-            await self._handle_nav_pvt(parsed)
+            await self._handle_nav_pvt(parsed, received_at=received_at)
         elif identity == "NAV-DOP":
             self._handle_nav_dop(parsed)
         elif identity == "NAV-SAT":
@@ -1297,8 +1311,9 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
         elif identity.startswith("MGA-ACK"):
             app_logger.info(f"[UBlox] AssistNow ACK: {parsed}")
 
-    async def _handle_nav_pvt(self, parsed):
-        received_at = time.monotonic()
+    async def _handle_nav_pvt(self, parsed, *, received_at=None):
+        if received_at is None:
+            received_at = time.monotonic()
         if parsed.fixType >= 3:
             mode = NMEA_MODE_3D
         elif parsed.fixType == 2:
@@ -1308,7 +1323,7 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
         else:
             mode = NMEA_MODE_UNKNOWN
 
-        gps_time = _nav_pvt_time(parsed)
+        gps_time, gps_time_s = _nav_pvt_time_and_seconds(parsed)
 
         self._qzss_dcr_clock.observe_gnss(gps_time)
 
@@ -1323,7 +1338,7 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
         h_acc = parsed.hAcc / 1000.0
         v_acc = parsed.vAcc / 1000.0
         s_acc = parsed.sAcc / 1000.0
-        self._record_nav_pvt(parsed, received_at, gps_time, h_acc, v_acc, s_acc)
+        self._record_nav_pvt(parsed, received_at, gps_time_s, h_acc, v_acc, s_acc)
 
         await self.get_basic_values(
             parsed.lat,
@@ -1342,26 +1357,26 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
             gps_time,
             head_acc=parsed.headAcc,
             speed_acc=s_acc,
+            received_at=received_at,
+            receiver_fix_id=parsed.iTOW,
+            gps_source="ublox",
+            gps_time_s=gps_time_s,
         )
         if parsed.fixType >= 3:
             self._has_fix = True
             self._maybe_apply_power_save("first fix", direct=True)
 
-    def _record_nav_pvt(self, parsed, received_at, gps_time, h_acc, v_acc, s_acc):
+    def _record_nav_pvt(self, parsed, received_at, gps_time_s, h_acc, v_acc, s_acc):
         payload = parsed.payload
         # pyubx2 decodes bitfields but retains the original bytes in the payload.
         # The legacy 84-byte layout has reserved bytes after pDOP.
         extended = len(payload) >= 92
-        gps_time_s = (
-            datetime.fromisoformat(gps_time).timestamp() + parsed.nano / 1e9
-            if gps_time is not None
-            else None
-        )
         self._record_gnss_fix(
             "ublox",
             received_at,
             gps_time_s,
             heading_fix_id=parsed.iTOW,
+            receiver_fix_id=parsed.iTOW,
             itow_ms=parsed.iTOW,
             fix_type=parsed.fixType,
             lat=parsed.lat,
@@ -1593,12 +1608,12 @@ def _nonnegative_diag_speed(value):
     return max(value, 0) / 1000.0
 
 
-def _nav_pvt_time(parsed):
+def _nav_pvt_time_and_seconds(parsed):
     if not parsed.validDate or not parsed.validTime:
-        return None
+        return None, None
     leap_second = parsed.second == 60
     try:
-        stamp = datetime(
+        base = datetime(
             parsed.year,
             parsed.month,
             parsed.day,
@@ -1608,8 +1623,17 @@ def _nav_pvt_time(parsed):
             tzinfo=timezone.utc,
         )
     except ValueError:
-        return None
-    return (stamp + timedelta(seconds=1) if leap_second else stamp).isoformat()
+        return None, None
+    if leap_second:
+        base += timedelta(seconds=1)
+    nano = getattr(parsed, "nano", 0) or 0
+    gps_time_s = base.timestamp() + nano / 1e9
+    stamp = base + timedelta(microseconds=round(nano / 1000)) if nano else base
+    return stamp.isoformat(), gps_time_s
+
+
+def _nav_pvt_time(parsed):
+    return _nav_pvt_time_and_seconds(parsed)[0]
 
 
 def _diagnostic_poll_mon_ver(gps):

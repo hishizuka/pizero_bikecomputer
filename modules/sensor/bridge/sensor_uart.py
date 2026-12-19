@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from modules.app_logger import app_logger
+from modules.utils.sensor_clock import ShortWindowClockFreshness
 from modules.utils.sensor_samples import AccelerationSample, MagneticSample, TemperatureSample
 
 from ..sensor_i2c import SensorI2C
@@ -56,16 +57,33 @@ class SensorUARTBridge(SensorI2C):
         self._last_seq = {}
         self._previous_imu = None
         self._mag_period_task = None
+        self._freshness_clock = ShortWindowClockFreshness(
+            clock_id="nrf_uptime",
+            on_reset=self._on_freshness_clock_reset,
+        )
+        self._last_imu_freshness = None
         super().__init__(config, values)
+
+    def _on_freshness_clock_reset(self, reason, epoch, received_at):
+        if self.imu_db is not None and self.imu_db.active:
+            self.imu_db.event(
+                "clock_freshness_reset",
+                source="uart",
+                clock_id="nrf_uptime",
+                reason=reason,
+                epoch=epoch,
+                received_at=received_at,
+            )
 
     def reset(self, *, discard_pending=True):
         super().reset()
         self._last_seq.clear()
+        self._freshness_clock.reset()
+        self._last_imu_freshness = None
         self._discard_bridge_motion(discard_pending=discard_pending)
 
     def start_coroutine(self):
-        if self.imu_db is not None:
-            self.bridge.sample_observers.add(self._record_baro_sample)
+        self.bridge.sample_observers.add(self._record_baro_sample)
         super().start_coroutine()
 
     def sensor_init(self):
@@ -226,6 +244,11 @@ class SensorUARTBridge(SensorI2C):
         if self._epoch != self.bridge.epoch:
             self._epoch = self.bridge.epoch
             self._motion_control_boundary = None
+            self._freshness_clock.reset(
+                reason="epoch_change",
+                epoch=self._epoch,
+                received_at=time.monotonic(),
+            )
             self._invalidate_readings()
 
     def flush_imu_log(self):
@@ -244,8 +267,6 @@ class SensorUARTBridge(SensorI2C):
     async def update_environment(self):
         self._check_epoch()
         self.values["timestamp"] = datetime.now()
-        self.timestamp_array[:-1] = self.timestamp_array[1:]
-        self.timestamp_array[-1] = self.values["timestamp"]
         self._update_baro()
         self._update_light()
         self._record_barometer_temperature("BMP580")
@@ -293,20 +314,49 @@ class SensorUARTBridge(SensorI2C):
         self._check_motion_control_boundary()
         return super().current_motion_window(now)
 
+    def _stamp_freshness(self, imu_samples, mag_samples, imu_recent):
+        # Observe each real sample once in receipt order on the shared nRF clock.
+        refs = {}
+        ordered = []
+        for idx, sample in enumerate(imu_samples):
+            ordered.append((sample.received_at, 0, idx, sample))
+        for idx, sample in enumerate(mag_samples):
+            ordered.append((sample.received_at, 1, idx, sample))
+        ordered.sort(key=lambda item: (item[0], item[1], item[2]))
+        for _, _, _, sample in ordered:
+            refs[id(sample)] = self._freshness_clock.observe(
+                epoch=sample.epoch,
+                source_s=sample.ts_ms / 1000,
+                received_at=sample.received_at,
+                stream=sample.sensor,
+            )
+        if imu_samples:
+            last_imu = imu_samples[-1]
+            self._last_imu_freshness = (
+                last_imu.epoch,
+                last_imu.seq,
+                refs[id(last_imu)],
+            )
+        if imu_recent is None:
+            self._last_imu_freshness = None
+        elif (
+            self._last_imu_freshness is None
+            or self._last_imu_freshness[:2] != (imu_recent.epoch, imu_recent.seq)
+        ):
+            ref_s = self._freshness_clock.observe(
+                epoch=imu_recent.epoch,
+                source_s=imu_recent.ts_ms / 1000,
+                received_at=imu_recent.received_at,
+                stream=imu_recent.sensor,
+            )
+            self._last_imu_freshness = (imu_recent.epoch, imu_recent.seq, ref_s)
+        return refs
+
     def _update_motion(self):
         self._check_motion_control_boundary()
         imu_recent = self.bridge.latest(
             "bmi270", max_age=max(2.0, self.motion_observation_max_gap)
         )
-        motion_fresh = False
-        if imu_recent is not None:
-            self._heading_yaw.observe_clock(imu_recent)
-            motion_fresh = (
-                self._heading_yaw.source_age(imu_recent, time.monotonic())
-                <= self.motion_observation_max_gap
-            )
-        if not motion_fresh and self._motion_observations:
-            self._reset_motion_history()
         mag_recent = self.bridge.latest("bmm150")
         imu_samples = self.bridge.drain("bmi270")
         mag_samples = self.bridge.drain("bmm150")
@@ -315,12 +365,28 @@ class SensorUARTBridge(SensorI2C):
             imu_samples = [imu for imu in imu_samples if imu.dt_us is not None]
         if mag_recent is None:
             mag_samples.clear()
+        freshness_refs = self._stamp_freshness(imu_samples, mag_samples, imu_recent)
+        motion_fresh = False
+        if imu_recent is not None:
+            # Keep the 100 ppm mapping strictly for cross-sensor alignment (Item 7).
+            self._heading_yaw.observe_clock(imu_recent)
+            last_fresh = self._last_imu_freshness
+            if (
+                last_fresh is not None
+                and last_fresh[:2] == (imu_recent.epoch, imu_recent.seq)
+                and last_fresh[2] is not None
+            ):
+                motion_fresh = (
+                    time.monotonic() - last_fresh[2] <= self.motion_observation_max_gap
+                )
+        if not motion_fresh and self._motion_observations:
+            self._reset_motion_history()
         self.motion_sensor["ACC"] = imu_recent is not None or bool(imu_samples)
         self.motion_sensor["GYRO"] = self.motion_sensor["ACC"]
         self.motion_sensor["MAG"] = mag_recent is not None
         capture = self.mag_calibration_log
         self._update_interval_motion(self._motion_updates(
-            imu_samples, mag_samples, imu_recent, motion_fresh, capture,
+            imu_samples, mag_samples, imu_recent, motion_fresh, capture, freshness_refs,
         ))
 
         if mag_recent is None:
@@ -344,17 +410,26 @@ class SensorUARTBridge(SensorI2C):
             self._magnetic_observations.clear()
             self._heading_yaw.reset()
 
-    def _motion_updates(self, imu_samples, mag_samples, imu_recent, motion_fresh, capture):
+    def _motion_updates(
+        self, imu_samples, mag_samples, imu_recent, motion_fresh, capture, freshness_refs,
+    ):
         # UARTBridge has already rejected duplicate and out-of-order samples.
         for imu in imu_samples:
             if imu_recent is not None:
                 self.update_motion_events(imu.motion_events, imu.received_at, imu.ts_ms)
             values = imu.values
-            observed_at = self._observation_time(imu)
+            observed_at, observed_at_s = self._observation_time(imu)
+            freshness_ref_s = freshness_refs.get(id(imu))
             acc = None
-            if self._acceleration is None or observed_at != self._acceleration.observed_at:
+            if (
+                self._acceleration is None
+                or observed_at_s != self._acceleration.observed_at_s
+            ):
                 acc = AccelerationSample(
-                    (values["ax_g"], values["ay_g"], values["az_g"]), observed_at,
+                    (values["ax_g"], values["ay_g"], values["az_g"]),
+                    observed_at,
+                    observed_at_s,
+                    freshness_ref_s,
                 )
             rate = tuple(values[key] for key in ("gx_rads", "gy_rads", "gz_rads"))
             self._motion_dt = (
@@ -389,6 +464,7 @@ class SensorUARTBridge(SensorI2C):
                 update.gyro = GyroInterval(
                     imu.epoch, imu.seq, imu.ts_ms, imu.dt_us, rate, continuous,
                     acc.value if acc is not None else None, imu.received_at,
+                    freshness_ref_s=freshness_ref_s,
                 )
             basis = self.magnetic_heading_calibration_epoch
             yield update
@@ -399,25 +475,34 @@ class SensorUARTBridge(SensorI2C):
         for mag in mag_samples:
             if capture is not None and mag.received_at < capture.started_s:
                 continue
-            observed_at = self._observation_time(mag)
-            if self._magnetic is None or observed_at != self._magnetic.observed_at:
+            observed_at, observed_at_s = self._observation_time(mag)
+            freshness_ref_s = freshness_refs.get(id(mag))
+            if (
+                self._magnetic is None
+                or observed_at_s != self._magnetic.observed_at_s
+            ):
                 values = mag.values
                 yield MotionUpdate(
                     magnetic=MagneticSample(
-                        (values["mx_ut"], values["my_ut"], values["mz_ut"]), observed_at,
+                        (values["mx_ut"], values["my_ut"], values["mz_ut"]),
+                        observed_at,
+                        observed_at_s,
+                        freshness_ref_s,
+                        received_at_s=mag.received_at,
                     ),
                     motion_time=None,
                     sync_magnetic=partial(
                         self._queue_heading_magnetic, epoch=mag.epoch, seq=mag.seq,
                         ts_ms=mag.ts_ms, received_at=mag.received_at,
+                        freshness_ref_s=freshness_ref_s,
                     ),
                 )
 
     def _observation_time(self, sample):
         self._heading_yaw.observe_clock(sample)
-        return datetime.now() - timedelta(
-            seconds=self._heading_yaw.source_age(sample, time.monotonic())
-        )
+        now_s = time.monotonic()
+        age = self._heading_yaw.source_age(sample, now_s)
+        return datetime.now() - timedelta(seconds=age), now_s - age
 
     def _discard_bridge_motion(self, *, discard_pending=True):
         if discard_pending:
@@ -445,26 +530,47 @@ class SensorUARTBridge(SensorI2C):
     def _record_baro_sample(self, sample):
         if sample.sensor != "bmp580":
             return
-        age = self._heading_yaw.source_age(sample, sample.received_at)
+        self._check_epoch()
+        observed_at = self._baro_observed_at(sample)
+        pressure = sample.values["pressure_hpa"]
+        if pressure > 0:
+            self._record_baro_altitude_sample(
+                observed_at, self._pressure_to_altitude(pressure)
+            )
         self._record_pressure_sample(
             "BMP580",
-            sample.values["pressure_hpa"],
+            pressure,
             sample.received_at,
-            observed_at=sample.received_at - age if math.isfinite(age) else None,
+            observed_at=observed_at,
             measured_at_ns=sample.ts_ms * 1_000_000,
             clock_id="nrf_uptime",
             stream_epoch=sample.epoch,
             seq=sample.seq,
         )
 
+    def _baro_observed_at(self, sample):
+        age = self._heading_yaw.source_age(sample, sample.received_at)
+        return sample.received_at - age if math.isfinite(age) else sample.received_at
+
     def _update_baro(self):
         baro = self.bridge.latest("bmp580")
         if self._new_sample(baro) is not None:
             self.sensor["i2c_baro_temp"].pressure = baro.values["pressure_hpa"]
             self.sensor["i2c_baro_temp"].temperature = baro.values["temperature_c"]
-            self.read_baro_temp()
-            self.calc_altitude()
+            if self.read_baro_temp():
+                self.timestamp_array[:-1] = self.timestamp_array[1:]
+                self.timestamp_array[-1] = self.values["timestamp"]
+                latest = self.latest_baro_sample()
+                observed_at = (
+                    latest[0] if latest is not None else self._baro_observed_at(baro)
+                )
+                self.calc_altitude(observed_at_s=observed_at, record_sample=False)
         elif baro is None:
+            if self._last_seq.pop("bmp580", None) is not None or self._baro_samples:
+                self.advance_baro_calibration_epoch()
+                self.timestamp_array[:] = [None] * self.timestamp_size
+                self.timestamp_mono_array[:] = [None] * self.timestamp_size
+                self.vspeed_array[:] = [np.nan] * self.vspeed_window_size
             for key in (
                 "pressure_raw",
                 "pressure_mod",

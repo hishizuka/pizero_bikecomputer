@@ -2,7 +2,8 @@
 
 import math
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import KW_ONLY, dataclass
+from datetime import datetime
 from statistics import median
 
 from .geo import get_angle_difference
@@ -17,6 +18,26 @@ class HeadingResyncFix:
     speed_mps: float | None
     course_deg: float | None
     head_acc_deg: float | None
+    _: KW_ONLY
+    fix_id: int | None = None
+    source: str | None = None
+    connection_epoch: int = 0
+    gps_time_s: float | None = None
+    receiver_fix_id: object = None
+    app_heading_deg: float | None = None
+    app_heading_timestamp: datetime | None = None
+    app_heading_timestamp_s: float | None = None
+    app_speed_mps: float | None = None
+    app_mode: int | None = None
+    position_basic_valid: bool | None = None
+    position_quality_state: int | None = None
+    position_quality_reason: int | None = None
+    position_distance_ratio: float | None = None
+    position_distance_error: float | None = None
+    heading_updated: bool = False
+    for_resync: bool = True
+    for_f1: bool = False
+    queue_overflowed: bool = False
 
 
 class HeadingResyncShadow:
@@ -31,9 +52,9 @@ class HeadingResyncShadow:
     G_GYRO_WINDOW_S = 3.0
     G_MAX_GYRO_SPREAD_DEG = 6.0
     G_RESIDUAL_WINDOW_S = 30.0
-    G_MIN_RESIDUALS = 12
-    G_MIN_SHIFT_DEG = 10.0
-    G_MAX_SPREAD_DEG = 5.0
+    G_MIN_RESIDUALS = 8
+    G_MIN_SHIFT_DEG = 8.0
+    G_MAX_SPREAD_DEG = 3.0
     G_EVENT_INTERVAL_S = 30.0
     G_SUMMARY_INTERVAL_S = 300.0
 
@@ -120,7 +141,7 @@ class HeadingResyncShadow:
         gyro_straight = None
 
         for fix in fixes:
-            if fix.sequence <= self._last_sequence:
+            if not fix.for_resync or fix.sequence <= self._last_sequence:
                 continue
             self._last_sequence = fix.sequence
             self._summary["received_fixes"] += 1

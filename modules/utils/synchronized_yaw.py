@@ -12,6 +12,7 @@ import math
 
 import numpy as np
 
+from modules.utils.sensor_clock import ShortWindowClockFreshness
 from modules.utils.sensor_samples import SpeedSample, TemperatureSample
 
 from .geo import get_angle_difference
@@ -55,6 +56,8 @@ class HeadingMotionResult:
     roll_rad: float = math.nan
     magnetic_riding: bool = False
     magnetic_gravity_phase_deg: float = math.nan
+    magnetic_observed_at_s: float | None = None
+    magnetic_freshness_ref_s: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +68,8 @@ class TimedMagneticSample:
     received_at: float  # Host monotonic time.
     value: tuple[float, float, float]
     observed_at: datetime  # Host wall time.
+    observed_at_s: float | None = None  # Host monotonic observation time.
+    freshness_ref_s: float | None = None  # Host monotonic freshness reference.
 
 
 @dataclass(frozen=True)
@@ -76,6 +81,8 @@ class _Span:
     yaw_deg: float
     segment: int
     acceleration: tuple[float, float, float] | None
+    host_start_s: float | None = None
+    host_end_s: float | None = None
 
 
 @dataclass
@@ -136,6 +143,9 @@ class SynchronizedYaw:
         self._offset = None
         self._clock_ts_ms = 0
         self._clock_drift = clock_drift_ppm / 1_000_000
+        self._freshness_clock = ShortWindowClockFreshness(
+            on_reset=self._on_freshness_clock_reset
+        )
         self._result = HeadingMotionResult("UNVERIFIED")
         self._segment = 0
         self._bias = np.zeros(3)
@@ -181,14 +191,26 @@ class SynchronizedYaw:
         if not physical:
             self._offset = None
             self._clock_ts_ms = 0
+            self._freshness_clock.reset()
 
-    def observe_clock(self, sample):
-        if not math.isfinite(sample.received_at):
+    def _on_freshness_clock_reset(self, reason, epoch, received_at):
+        if self.imu_db is not None and self.imu_db.active:
+            self.imu_db.event(
+                "clock_freshness_reset",
+                source="synchronized_yaw",
+                reason=reason,
+                epoch=epoch,
+                received_at=received_at,
+            )
+
+    def observe_clock(self, sample, *, host_time_s=None):
+        reference_s = sample.received_at if host_time_s is None else host_time_s
+        if not math.isfinite(reference_s):
             return
         if sample.epoch != self._epoch:
             self.reset(reason="sensor_epoch")
             self._epoch = sample.epoch
-        offset = sample.received_at - sample.ts_ms / 1000
+        offset = reference_s - sample.ts_ms / 1000
         if self._offset is None:
             self._offset = offset
         else:
@@ -203,6 +225,72 @@ class SynchronizedYaw:
         if self._offset is None or sample.epoch != self._epoch:
             return math.inf
         return max(0.0, now_s - sample.ts_ms / 1000 - self._offset)
+
+    def sample_age(self, sample, now_s):
+        if sample.epoch != self._epoch:
+            return math.inf
+        if sample.freshness_ref_s is not None:
+            return max(0.0, now_s - sample.freshness_ref_s)
+        return self.source_age(sample, now_s)
+
+    def advance_freshness_clock(self, delta_s: float):
+        """Shift stored freshness references back by a host suspend delta."""
+        if not (math.isfinite(delta_s) and delta_s > 0.0):
+            return
+        if self._previous_imu is not None and self._previous_imu.freshness_ref_s is not None:
+            self._previous_imu = replace(
+                self._previous_imu,
+                freshness_ref_s=self._previous_imu.freshness_ref_s - delta_s,
+            )
+        if self._checked is not None and self._checked.freshness_ref_s is not None:
+            self._checked = replace(
+                self._checked,
+                freshness_ref_s=self._checked.freshness_ref_s - delta_s,
+            )
+        if self._pending:
+            self._pending = deque(
+                replace(item, freshness_ref_s=item.freshness_ref_s - delta_s)
+                if item.freshness_ref_s is not None
+                else item
+                for item in self._pending
+            )
+        if self._result.magnetic_freshness_ref_s is not None:
+            self._result = replace(
+                self._result,
+                magnetic_freshness_ref_s=self._result.magnetic_freshness_ref_s - delta_s,
+            )
+
+    def _stamp_freshness_batch(self, intervals, observations):
+        # Only stamp samples whose freshness_ref_s was not already assigned by the adapter.
+        # Host-derived synthetic timestamps (e.g. native magnetic) pass freshness_ref_s
+        # explicitly and must not feed back into the short-window estimator.
+        pending = []
+        for idx, sample in enumerate(intervals):
+            if sample.freshness_ref_s is None:
+                pending.append((sample.received_at, 0, idx, "gyro", sample))
+        for idx, sample in enumerate(observations):
+            if sample.freshness_ref_s is None:
+                pending.append((sample.received_at, 1, idx, "mag", sample))
+        if not pending:
+            return intervals, observations
+        stamped_intervals = list(intervals)
+        stamped_observations = list(observations)
+        pending.sort(key=lambda item: (item[0], item[1], item[2]))
+        for _, kind, idx, stream, sample in pending:
+            ref_s = self._freshness_clock.observe(
+                epoch=sample.epoch,
+                source_s=sample.ts_ms / 1000,
+                received_at=sample.received_at,
+                stream=stream,
+            )
+            if ref_s is None:
+                continue
+            updated = replace(sample, freshness_ref_s=ref_s)
+            if kind == 0:
+                stamped_intervals[idx] = updated
+            else:
+                stamped_observations[idx] = updated
+        return stamped_intervals, stamped_observations
 
     def source_time(self, monotonic_s):
         return None if self._offset is None else monotonic_s - self._offset
@@ -268,6 +356,7 @@ class SynchronizedYaw:
         end = interval.ts_ms / 1000
         self._last_gravity = up
         self._segment += 1
+        host_end_s = None if self._offset is None else end + self._offset
         self._spans.append(
             _Span(
                 end,
@@ -277,6 +366,8 @@ class SynchronizedYaw:
                 0.0,
                 self._segment,
                 interval.acceleration,
+                host_end_s,
+                host_end_s,
             )
         )
         self._prune_spans(end)
@@ -543,7 +634,7 @@ class SynchronizedYaw:
             and np.isfinite(velocity).all()
         )
         self._previous_imu = interval
-        age = self.source_age(interval, now_s)
+        age = self.sample_age(interval, now_s)
         evidence = None
         if not continuous:
             if self.imu_db is not None and self.imu_db.active and self._orientation is not None:
@@ -567,6 +658,18 @@ class SynchronizedYaw:
             self._orientation = None
             self.finish_stop(now_s, "attitude")
             return
+        host_end_s = None if self._offset is None else end + self._offset
+        if host_end_s is None:
+            host_start_s = None
+        elif (
+            self._spans
+            and self._spans[-1].segment == self._segment
+            and self._spans[-1].host_end_s is not None
+        ):
+            # Chain host boundaries to the previous span so a suspend jump cannot overlap it.
+            host_start_s = min(self._spans[-1].host_end_s, host_end_s)
+        else:
+            host_start_s = host_end_s - duration
         self._spans.append(
             _Span(
                 end - duration,
@@ -576,11 +679,18 @@ class SynchronizedYaw:
                 self._yaw,
                 self._segment,
                 interval.acceleration,
+                host_start_s,
+                host_end_s,
             )
         )
         self._prune_spans(end)
         self._yaw += delta
-        self._correct_gravity(interval.acceleration, velocity, duration, now_s - age)
+        speed_at_s = (
+            interval.observed_at_s
+            if interval.observed_at_s is not None
+            else (end + self._offset if self._offset is not None else now_s - age)
+        )
+        self._correct_gravity(interval.acceleration, velocity, duration, speed_at_s)
         if not bias_on_chip:
             return self._update_bias(
                 interval.acceleration,
@@ -607,9 +717,27 @@ class SynchronizedYaw:
                     return (*current, span.acceleration) if include_acceleration else current
         return None
 
+    def _at_host(self, host_s):
+        for span in reversed(self._spans):
+            if span.host_start_s is None or span.host_end_s is None:
+                continue
+            if span.host_start_s - self.G_BOUNDARY_ERROR_S <= host_s <= span.host_end_s + 1e-9:
+                host_span = span.host_end_s - span.host_start_s
+                source_span = span.end_s - span.start_s
+                if host_span > 0 and source_span > 0:
+                    frac = min(max((host_s - span.host_start_s) / host_span, 0.0), 1.0)
+                    duration = frac * source_span
+                else:
+                    duration = 0.0
+                _, delta = self._advance(
+                    span.orientation, span.velocity, duration
+                )
+                if math.isfinite(delta):
+                    return (span.yaw_deg + delta, span.segment)
+        return None
+
     def yaw_at_age(self, age_s, *, now_s):
-        timestamp = self.source_time(now_s - age_s)
-        return self._at(timestamp) if timestamp is not None and 0 <= age_s else None
+        return self._at_host(now_s - age_s) if self._offset is not None and 0 <= age_s else None
 
     def _speed_at(self, observed_at):
         for sample in reversed(self._speeds):
@@ -625,7 +753,12 @@ class SynchronizedYaw:
         previous = self._at(start)
         if previous is None or previous[1] != current[1]:
             return None
-        speed_observation = self._speed_at(end + self._offset)
+        speed_at_s = (
+            sample.observed_at_s
+            if sample.observed_at_s is not None
+            else end + self._offset
+        )
+        speed_observation = self._speed_at(speed_at_s)
         if speed_observation is None:
             return 0.0
         speed_at, speed = speed_observation.observed_at, speed_observation.value
@@ -644,21 +777,23 @@ class SynchronizedYaw:
             self._offset is None
             or not 0 <= end_age_s < start_age_s
             or self._previous_imu is None
-            or self.source_age(self._previous_imu, now_s) > self.G_MAX_AGE_S
+            or self.sample_age(self._previous_imu, now_s) > self.G_MAX_AGE_S
         ):
             return math.nan
-        start = now_s - self._offset - start_age_s
-        end = now_s - self._offset - end_age_s
-        first, last = self._at(start), self._at(end)
+        start_host = now_s - start_age_s
+        end_host = now_s - end_age_s
+        first, last = self._at_host(start_host), self._at_host(end_host)
         if first is None or last is None or first[1] != last[1]:
             return math.nan
         headings = [first[0], last[0]]
-        headings.extend(
-            span.yaw_deg
-            for span in self._spans
-            if start < span.start_s < end and span.segment == first[1]
-        )
-        return (max(headings) - min(headings)) / (end - start)
+        for span in self._spans:
+            if (
+                span.segment == first[1]
+                and span.host_start_s is not None
+                and start_host < span.host_start_s < end_host
+            ):
+                headings.append(span.yaw_deg)
+        return (max(headings) - min(headings)) / (end_host - start_host)
 
     def _gyro_checkpoint(self):
         previous = self._previous_imu
@@ -692,7 +827,7 @@ class SynchronizedYaw:
                 now_s, stop_end_evidence or ("bias_on_chip" if bias_on_chip else "motion"),
                 apply_candidate=not bias_on_chip,
             )
-        elif self._previous_imu is not None and self.source_age(self._previous_imu, now_s) > self.G_MAX_AGE_S:
+        elif self._previous_imu is not None and self.sample_age(self._previous_imu, now_s) > self.G_MAX_AGE_S:
             self.finish_stop(now_s, "stale")
         if bias_on_chip:
             self._bias = np.zeros(3)
@@ -734,9 +869,10 @@ class SynchronizedYaw:
     ):
         magnetic_updates = []
         for sample in intervals:
-            self.observe_clock(sample)
+            self.observe_clock(sample, host_time_s=sample.observed_at_s)
         for sample in observations:
             self.observe_clock(sample)
+        intervals, observations = self._stamp_freshness_batch(intervals, observations)
         mounting = (fixed_pitch, fixed_roll)
         if calibration_epoch != self._calibration_epoch or mounting != self._mounting:
             self.reset(physical=True)
@@ -765,7 +901,7 @@ class SynchronizedYaw:
             gyro_fresh = (
                 self._orientation is not None
                 and self._previous_imu is not None
-                and self.source_age(self._previous_imu, now_s) <= self.G_MAX_AGE_S
+                and self.sample_age(self._previous_imu, now_s) <= self.G_MAX_AGE_S
             )
             row_id = db.put(
                 "yaw_update", now_s, self._offset, self._epoch, stationary, bias_on_chip,
@@ -797,7 +933,7 @@ class SynchronizedYaw:
         while self._pending:
             sample = self._pending[0]
             timestamp = sample.ts_ms / 1000
-            stale = self.source_age(sample, now_s) > self.G_MAX_AGE_S
+            stale = self.sample_age(sample, now_s) > self.G_MAX_AGE_S
             latest = self._previous_imu
             if not stale and (latest is None or timestamp > latest.ts_ms / 1000):
                 break
@@ -807,7 +943,12 @@ class SynchronizedYaw:
             heading = gravity_heading = math.nan
             magnetic_riding = False
             if magnetic_heading is not None and current is not None:
-                speed = self._speed_at(timestamp + self._offset) if riding else None
+                speed_at_s = (
+                    sample.observed_at_s
+                    if sample.observed_at_s is not None
+                    else timestamp + self._offset
+                )
+                speed = self._speed_at(speed_at_s) if riding else None
                 magnetic_riding = (
                     speed is not None and speed.value >= self.G_MAGNETIC_MIN_SPEED_MPS
                 )
@@ -849,10 +990,34 @@ class SynchronizedYaw:
                 ),
                 magnetic_riding=magnetic_riding,
                 magnetic_gravity_phase_deg=gravity_heading,
+                # Keep aligned observed_at_s (Item 7) for cross-sensor interpolation (F1)
+                # and pass short-window freshness_ref_s separately for expiry checks.
+                magnetic_observed_at_s=(
+                    (
+                        sample.observed_at_s
+                        if sample.observed_at_s is not None
+                        else sample.received_at
+                    )
+                    if magnetic_heading is not None
+                    else None
+                ),
+                magnetic_freshness_ref_s=(
+                    (
+                        sample.freshness_ref_s
+                        if sample.freshness_ref_s is not None
+                        else (
+                            sample.observed_at_s
+                            if sample.observed_at_s is not None
+                            else sample.received_at
+                        )
+                    )
+                    if magnetic_heading is not None
+                    else None
+                ),
             )
             magnetic_updates.append(self._result)
         gyro_age = (
-            self.source_age(self._previous_imu, now_s)
+            self.sample_age(self._previous_imu, now_s)
             if self._orientation is not None and self._previous_imu is not None
             else math.inf
         )
@@ -872,7 +1037,7 @@ class SynchronizedYaw:
             gravity_residual_deg=self._gravity_residual if gyro_fresh else math.nan,
             gyro_bias_rad_s=tuple(self._bias),
             checked_age_s=(
-                self.source_age(self._checked, now_s)
+                self.sample_age(self._checked, now_s)
                 if self._checked is not None
                 else math.inf
             ),
@@ -885,10 +1050,10 @@ class SynchronizedYaw:
                 **evidence,
             )
         if self._checked is not None and (
-            self.source_age(self._checked, now_s) > self.G_MAX_AGE_S
+            self.sample_age(self._checked, now_s) > self.G_MAX_AGE_S
             or (
                 self._previous_imu is not None
-                and self.source_age(self._previous_imu, now_s) > self.G_MAX_AGE_S
+                and self.sample_age(self._previous_imu, now_s) > self.G_MAX_AGE_S
             )
         ):
             self._previous_mag = None

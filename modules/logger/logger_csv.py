@@ -42,15 +42,7 @@ _CSV_COLUMNS = (
 
 class LoggerCsv(Logger):
     def write_log(self, filename):
-        with closing(
-            sqlite3.connect(
-                self.config.G_LOG_DB,
-                detect_types=sqlite3.PARSE_DECLTYPES | sqlite3.PARSE_COLNAMES,
-            )
-        ) as con:
-            sqlite3.dbapi2.converters["DATETIME"] = sqlite3.dbapi2.converters[
-                "TIMESTAMP"
-            ]
+        with closing(sqlite3.connect(self.config.G_LOG_DB)) as con:
             table_columns = {
                 row[1] for row in con.execute("PRAGMA table_info(BIKECOMPUTER_LOG)")
             }

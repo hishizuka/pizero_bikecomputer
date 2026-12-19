@@ -14,6 +14,20 @@ from modules.utils.cycling_sensor import (
 from . import ant_device
 
 
+def _resume_wheel_distance(device, revolutions):
+    state = device.config.state
+    previous = state.get_value(device.pickle_key, revolutions)
+    diff = counter_delta(revolutions, previous, 65536)
+    if not diff:
+        return
+    distance = device.config.G_WHEEL_CIRCUMFERENCE * diff
+    device.values["distance"] += distance
+    # A receiver can be recreated before the next wheel revolution.
+    state.set_value(device.pickle_key, revolutions)
+    app_logger.info(f"### resume spd {revolutions}, {previous}, {diff} ###")
+    app_logger.info(f"### resume spd {int(distance)} [m] ###")
+
+
 class ANT_Device_Speed_Cadence(ant_device.ANT_Device):
     ant_config = {
         "interval": (8086, 16172, 32344),
@@ -36,18 +50,24 @@ class ANT_Device_Speed_Cadence(ant_device.ANT_Device):
     def reset_value(self):
         self.set_message_interval()
         self.values["distance"] = 0.0
+        self.values["distance_reset"] = True
         self.sc_values = [-1, -1, -1, -1]
         self.pre_values = [-1, -1, -1, -1]
         self.delta = [-1, -1, -1, -1]
         self.values["on_data_timestamp"] = None
+        self.values["on_data_monotonic"] = None
+        self.values["timestamp_monotonic"] = None
         self.values["last_event_timestamp_spd"] = None
         self.values["last_event_timestamp_cdc"] = None
+        self.values["last_event_monotonic_spd"] = None
+        self.values["last_event_monotonic_cdc"] = None
         self.values["last_event_interval_spd"] = None
         self.values["last_event_interval_cdc"] = None
         super().reset_value()
 
-    def on_data(self, data):
-        received_at = monotonic()
+    def on_data(self, data, *, received_at=None):
+        if received_at is None:
+            received_at = monotonic()
         self.sc_values = self.structPattern[self.name].unpack(data[0:8])
         t = datetime.now()
         circumference = self.config.G_WHEEL_CIRCUMFERENCE
@@ -57,28 +77,17 @@ class ANT_Device_Speed_Cadence(ant_device.ANT_Device):
             self.values["speed"] = 0
             self.values["cadence"] = 0
             self.values["on_data_timestamp"] = t
+            self.values["on_data_monotonic"] = received_at
             self.values["last_event_timestamp_spd"] = t
             self.values["last_event_timestamp_cdc"] = t
+            self.values["last_event_monotonic_spd"] = received_at
+            self.values["last_event_monotonic_cdc"] = received_at
 
-            pre_speed_value = self.config.state.get_value(
-                self.pickle_key, self.pre_values[3]
-            )
-            diff = self.pre_values[3] - pre_speed_value
-            if -65535 <= diff < 0:
-                diff += 65536
-            if diff > 0:
-                self.values["distance"] += circumference * diff
-                app_logger.info(
-                    f"### resume spd {self.pre_values[3]} {pre_speed_value} {diff} ###"
-                )
-                app_logger.info(
-                    f"### resume spd {int(self.values['distance'])} "
-                    f"{int(circumference * diff)} [m] ###"
-                )
-
+            _resume_wheel_distance(self, self.sc_values[3])
             self._record_wheel_event(
                 received_at, "ant_speed_cadence", *self.sc_values[2:], False, 0
             )
+            self._emit_wheel_revolution(received_at, 0, reset_baseline=True)
             return
 
         # cad_time, cad, speed_time, speed
@@ -102,6 +111,7 @@ class ANT_Device_Speed_Cadence(ant_device.ANT_Device):
             ):
                 self.values["speed"] = speed = spd
                 self.values["last_event_timestamp_spd"] = t
+                self.values["last_event_monotonic_spd"] = received_at
                 self.values["last_event_interval_spd"] = self.delta[2] / (
                     1024 * self.delta[3]
                 )
@@ -110,14 +120,15 @@ class ANT_Device_Speed_Cadence(ant_device.ANT_Device):
                     self.values["distance"] += circumference * self.delta[3]
                 # refresh timestamp called from sensor_core
                 self.values["timestamp"] = t
+                self.values["timestamp_monotonic"] = received_at
             else:
                 self.print_spike(
                     "Speed(S&C)", spd, self.values["speed"], self.delta, []
                 )
         elif self.delta[3] == 0:
             if self.is_stopped_by_event_age(
-                t,
-                self.values["last_event_timestamp_spd"],
+                received_at,
+                self.values["last_event_monotonic_spd"],
                 self.values["last_event_interval_spd"],
             ):
                 self.values["speed"] = speed = 0
@@ -132,15 +143,17 @@ class ANT_Device_Speed_Cadence(ant_device.ANT_Device):
             if cad <= MAX_CADENCE_RPM:
                 self.values["cadence"] = cad
                 self.values["last_event_timestamp_cdc"] = t
+                self.values["last_event_monotonic_cdc"] = received_at
                 self.values["last_event_interval_cdc"] = self.delta[0] / (
                     1024 * self.delta[1]
                 )
                 # refresh timestamp called from sensor_core
                 self.values["timestamp"] = t
+                self.values["timestamp_monotonic"] = received_at
         elif self.delta[1] == 0:
             if self.is_stopped_by_event_age(
-                t,
-                self.values["last_event_timestamp_cdc"],
+                received_at,
+                self.values["last_event_monotonic_cdc"],
                 self.values["last_event_interval_cdc"],
             ):
                 self.values["cadence"] = 0
@@ -149,7 +162,13 @@ class ANT_Device_Speed_Cadence(ant_device.ANT_Device):
         self.pre_values = list(self.sc_values)
         # on_data timestamp
         self.values["on_data_timestamp"] = t
+        self.values["on_data_monotonic"] = received_at
         self.pre_delta = self.delta[:]
+        revs_accepted = self.delta[3] == 0 or speed is not None
+        self._emit_wheel_revolution(
+            received_at, self.delta[3] if revs_accepted else 0,
+            reset_baseline=not revs_accepted,
+        )
         self._record_wheel_event(
             received_at,
             "ant_speed_cadence",
@@ -189,7 +208,10 @@ class ANT_Device_Cadence(ant_device.ANT_Device):
         self.delta = [-1, -1]
         self.pre_delta = [-1, -1]
         self.values["on_data_timestamp"] = None
+        self.values["on_data_monotonic"] = None
+        self.values["timestamp_monotonic"] = None
         self.values["last_event_timestamp"] = None
+        self.values["last_event_monotonic"] = None
         self.values["last_event_interval"] = None
         self.resetExtra()
         super().reset_value()
@@ -197,7 +219,9 @@ class ANT_Device_Cadence(ant_device.ANT_Device):
     def resetExtra(self):
         pass
 
-    def on_data(self, data):
+    def on_data(self, data, *, received_at=None):
+        if received_at is None:
+            received_at = monotonic()
         self.sc_values = self.structPattern[self.name].unpack(data[0:8])
         t = datetime.now()
         page = data[0] & 0b01111111  # Bit7 is toggle, bits 0-6 are page number
@@ -209,7 +233,9 @@ class ANT_Device_Cadence(ant_device.ANT_Device):
             self.pre_values = list(self.sc_values)
             self.values[self.elements[0]] = 0
             self.values["on_data_timestamp"] = t
+            self.values["on_data_monotonic"] = received_at
             self.values["last_event_timestamp"] = t
+            self.values["last_event_monotonic"] = received_at
             self.resumeAccumulatedValue()
             return 0
 
@@ -234,20 +260,22 @@ class ANT_Device_Cadence(ant_device.ANT_Device):
             ):
                 self.values[self.elements[0]] = value = val
                 self.values["last_event_timestamp"] = t
+                self.values["last_event_monotonic"] = received_at
                 self.values["last_event_interval"] = self.delta[0] / (
                     1024 * self.delta[1]
                 )
                 self.accumulateValue(coefficient)
                 # refresh timestamp called from sensor_core
                 self.values["timestamp"] = t
+                self.values["timestamp_monotonic"] = received_at
             else:
                 self.print_spike(
                     self.elements[0], val, self.values[self.elements[0]], self.delta, []
                 )
         elif self.delta[1] == 0:
             if self.is_stopped_by_event_age(
-                t,
-                self.values["last_event_timestamp"],
+                received_at,
+                self.values["last_event_monotonic"],
                 self.values["last_event_interval"],
             ):
                 self.values[self.elements[0]] = value = 0
@@ -257,6 +285,7 @@ class ANT_Device_Cadence(ant_device.ANT_Device):
         self.pre_values = list(self.sc_values)
         # on_data timestamp
         self.values["on_data_timestamp"] = t
+        self.values["on_data_monotonic"] = received_at
         self.pre_delta = self.delta[:]
         return value
 
@@ -283,11 +312,17 @@ class ANT_Device_Speed(ANT_Device_Cadence):
     def const(self):
         return self.config.G_WHEEL_CIRCUMFERENCE
 
-    def on_data(self, data):
-        received_at = monotonic()
+    def on_data(self, data, *, received_at=None):
+        if received_at is None:
+            received_at = monotonic()
         previous_revs = self.pre_values[1]
-        speed = super().on_data(data)
+        speed = super().on_data(data, received_at=received_at)
         event_time, revs = self.sc_values
+        revs_accepted = previous_revs != -1 and (self.delta[1] == 0 or speed is not None)
+        self._emit_wheel_revolution(
+            received_at, self.delta[1] if revs_accepted else 0,
+            reset_baseline=not revs_accepted,
+        )
         self._record_wheel_event(
             received_at,
             "ant_speed",
@@ -299,20 +334,10 @@ class ANT_Device_Speed(ANT_Device_Cadence):
 
     def resetExtra(self):
         self.values["distance"] = 0.0
+        self.values["distance_reset"] = True
 
     def resumeAccumulatedValue(self):
-        pre_speed_value = self.config.state.get_value(
-            self.pickle_key, self.pre_values[1]
-        )
-        diff = self.pre_values[1] - pre_speed_value
-        if -65535 <= diff < 0:
-            diff += 65536
-        if diff > 0:
-            self.values["distance"] += self.config.G_WHEEL_CIRCUMFERENCE * diff
-            app_logger.info(
-                f"### resume spd {self.pre_values[1]}, {pre_speed_value}, {diff} ###"
-            )
-            app_logger.info(f"### resume spd {int(self.values['distance'])} [m] ###")
+        _resume_wheel_distance(self, self.sc_values[1])
 
     def accumulateValue(self, circumference):
         if self.config.G_STOPWATCH_STATUS == "START":

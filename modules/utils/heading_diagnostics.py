@@ -74,15 +74,23 @@ class HeadingChangeMonitor:
         self._generation = None
         self._last_clock = -math.inf
 
-    def _observe(self, name, timestamp, phase, usable, clock, transform):
+    def _observe(
+        self, name, timestamp, phase, usable, clock, transform, *, use_monotonic=False
+    ):
         history = self._history[name]
         if not usable or not math.isfinite(phase):
             history.clear()
             return _HeadingChange("FILTERED")
-        if not isinstance(timestamp, datetime):
-            history.clear()
-            return _HeadingChange("UNAVAILABLE")
-        end = timestamp.timestamp()
+        if use_monotonic:
+            if timestamp is None or not math.isfinite(timestamp):
+                history.clear()
+                return _HeadingChange("UNAVAILABLE")
+            end = float(timestamp)
+        else:
+            if not isinstance(timestamp, datetime):
+                history.clear()
+                return _HeadingChange("UNAVAILABLE")
+            end = timestamp.timestamp()
         if not 0 <= clock - end <= self.G_MAX_AGE_S:
             history.clear()
             return _HeadingChange("STALE")
@@ -129,8 +137,10 @@ class HeadingChangeMonitor:
         generation,
         physical_ready,
         transform_heading=None,
+        now_s=None,
     ):
-        clock = now.timestamp()
+        use_monotonic = now_s is not None
+        clock = float(now_s) if use_monotonic else now.timestamp()
         if generation != self._generation or clock < self._last_clock:
             for history in self._history.values():
                 history.clear()
@@ -145,22 +155,24 @@ class HeadingChangeMonitor:
         )
         gps = self._observe(
             "gps",
-            inputs["heading_gps_timestamp"],
+            inputs.get("heading_gps_timestamp_s") if use_monotonic else inputs["heading_gps_timestamp"],
             inputs["heading_gps_deg"],
             gps_usable,
             clock,
             None,
+            use_monotonic=use_monotonic,
         )
         phase = (
             inputs["heading_magnetic_deg"] - inputs["heading_magnetic_declination_deg"]
         ) % 360
         magnetic = self._observe(
             "mag",
-            inputs["heading_magnetic_timestamp"],
+            inputs.get("heading_magnetic_timestamp_s") if use_monotonic else inputs["heading_magnetic_timestamp"],
             phase,
             physical_ready,
             clock,
             transform_heading,
+            use_monotonic=use_monotonic,
         )
         speed = (
             wheel_speed
@@ -249,6 +261,8 @@ class HeadingEventLogger:
         magnetic_rejected=False,
         magnetic_residual=None,
         magnetic_at=None,
+        magnetic_at_s=None,
+        now_s=None,
     ):
         db = self.imu_db
         if db is None:
@@ -267,12 +281,13 @@ class HeadingEventLogger:
             self._changes = HeadingChangeMonitor()
             self._previous = None
             self._session = db.session
-        clock = time.monotonic()
+        clock = time.monotonic() if now_s is None else now_s
         relative = self._changes.update(
             now=now,
             inputs=inputs | {
                 "heading_magnetic_deg": integrated["heading_magnetic_raw_deg"],
                 "heading_magnetic_timestamp": magnetic_at,
+                "heading_magnetic_timestamp_s": magnetic_at_s,
                 "heading_magnetic_declination_deg": integrated["heading_magnetic_declination_deg"],
             },
             position_state=integrated["gps_position_quality_state"],
@@ -281,6 +296,7 @@ class HeadingEventLogger:
             generation=generation,
             physical_ready=physical_ready,
             transform_heading=transform_heading,
+            now_s=now_s,
         )
         source = integrated["heading_source"]
         mag_state = integrated["heading_magnetic_state"]

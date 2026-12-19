@@ -10,14 +10,34 @@ from typing import Self
 class _VectorSample:
     value: tuple[float, float, float]
     observed_at: datetime  # Host wall time, after mapping any device clock.
+    observed_at_s: float | None = None  # Host monotonic time, when available.
+    freshness_ref_s: float | None = None  # Host monotonic freshness reference.
+
+    @property
+    def freshness_time_s(self) -> float | None:
+        return (
+            self.freshness_ref_s
+            if self.freshness_ref_s is not None
+            else self.observed_at_s
+        )
 
     @classmethod
-    def from_reading(cls, value, observed_at: datetime) -> Self | None:
+    def from_reading(
+        cls,
+        value,
+        observed_at: datetime,
+        observed_at_s: float | None = None,
+        freshness_ref_s: float | None = None,
+    ) -> Self | None:
         try:
             x, y, z = value
             vector = (float(x), float(y), float(z))
             if all(map(math.isfinite, vector)):
-                return cls(vector, observed_at)
+                if observed_at_s is not None and not math.isfinite(observed_at_s):
+                    observed_at_s = None
+                if freshness_ref_s is not None and not math.isfinite(freshness_ref_s):
+                    freshness_ref_s = None
+                return cls(vector, observed_at, observed_at_s, freshness_ref_s)
         except (TypeError, ValueError, OverflowError):
             pass
         return None

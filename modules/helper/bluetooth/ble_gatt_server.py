@@ -2,6 +2,7 @@ import asyncio
 from contextlib import AsyncExitStack
 from datetime import datetime
 from pathlib import Path
+from time import monotonic
 
 from bluez_peripheral.advert import Advertisement
 from bluez_peripheral.agent import NoIoAgent
@@ -33,7 +34,7 @@ from gadgetbridge_rpi_link.bluez import BluezGadgetbridgeUartServer
 
 from modules.app_logger import app_logger
 from modules.sensor.ble.discovery import get_ble_discovery_coordinator
-from modules.utils.time import set_time
+from modules.utils.time import is_recording_active, set_time
 
 
 class GadgetbridgeService:
@@ -89,6 +90,7 @@ class GadgetbridgeService:
         self.logger = app_logger
         self._startup_task = None
         self._nav_message_cache = None
+        self._set_time_task = None
 
         if init_statuses and init_statuses[0]:
             self.auto_connect_gps = init_statuses[1]
@@ -350,7 +352,7 @@ class GadgetbridgeService:
         elif isinstance(event, FindDeviceEvent) and event.active:
             self._show_find_device_dialog(event)
         elif isinstance(event, GpsFixEvent):
-            asyncio.create_task(self._update_sensor_gps(event))
+            asyncio.create_task(self._update_sensor_gps(event, monotonic()))
         elif isinstance(event, GpsActiveQueryEvent):
             if self.auto_connect_gps:
                 self.logger.info("[GB][GPS] active query received; request GPS ON")
@@ -361,8 +363,9 @@ class GadgetbridgeService:
         elif isinstance(event, NavigationEvent):
             self._handle_navigation(event)
         elif isinstance(event, SetTimeEvent):
+            received_at = monotonic()
             self.logger.info(f"[GB] setTime received: utc={event.utc_time.isoformat()}")
-            self._set_system_time(event)
+            self._set_system_time(event, received_at=received_at)
         elif isinstance(event, ParseErrorEvent):
             self.logger.error(
                 "[GB] failed to parse message: "
@@ -391,7 +394,7 @@ class GadgetbridgeService:
     def _show_find_device_dialog(self, _event):
         self.gui.show_dialog_ok_only(fn=None, title="Gadgetbridge")
 
-    async def _update_sensor_gps(self, event):
+    async def _update_sensor_gps(self, event, received_at):
         sensor = self.sensor
         if sensor is None:
             return
@@ -414,6 +417,9 @@ class GadgetbridgeService:
             hdop_values,
             (event.satellites or 0, None),
             event.timestamp_utc if event.timestamp_utc is not None else null,
+            received_at=received_at,
+            receiver_fix_id=event.timestamp_utc,
+            gps_source="gadgetbridge",
         )
 
     def _handle_navigation(self, event):
@@ -448,5 +454,45 @@ class GadgetbridgeService:
         except Exception:
             return False
 
-    def _set_system_time(self, event):
-        set_time(event.utc_time.isoformat())
+    def _set_time_skip_reason(self):
+        config = getattr(self.gui, "config", None)
+        if is_recording_active(config):
+            return "while recording is active"
+        logger = getattr(config, "logger", None)
+        if logger is not None and logger.values.get("start_time") is not None:
+            return "while an open ride exists"
+        if getattr(self.sensor, "is_time_modified", False) or getattr(
+            self.sensor, "_utc_time_confirmed", False
+        ):
+            return "because GNSS already synced time"
+        return None
+
+    def _can_set_system_time(self):
+        return self._set_time_skip_reason() is None
+
+    def _set_system_time(self, event, *, received_at=None):
+        reason = self._set_time_skip_reason()
+        if reason is not None:
+            self.logger.info("[GB] setTime skipped %s", reason)
+            return False
+        iso_time = event.utc_time.isoformat()
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return set_time(
+                iso_time,
+                received_monotonic=received_at,
+                allow_check=self._can_set_system_time,
+            )
+        task = self._set_time_task
+        if task is not None and not task.done():
+            return False
+        self._set_time_task = asyncio.create_task(
+            asyncio.to_thread(
+                set_time,
+                iso_time,
+                received_monotonic=received_at,
+                allow_check=self._can_set_system_time,
+            )
+        )
+        return True

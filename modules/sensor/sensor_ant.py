@@ -1,12 +1,15 @@
 from datetime import datetime
+from functools import partial
 import random
 import struct
+import time
 import asyncio
 
 import numpy as np
 
-from modules.app_logger import app_logger
 from modules.board_config import BridgeType
+from modules.app_logger import app_logger
+from modules.utils.gps_position_quality import DistanceSource
 from .sensor import Sensor
 from .ant import ant_device_heartrate
 from .ant import ant_device_speed_cadence
@@ -39,16 +42,31 @@ if _SENSOR_ANT:
 
 
 class SensorANT(Sensor):
+    search_class = ant_device_search.ANT_Device_Search
+    G_DEVICE_CLASSES = {
+        0x78: ant_device_heartrate.ANT_Device_HeartRate,
+        0x79: ant_device_speed_cadence.ANT_Device_Speed_Cadence,
+        0x7A: ant_device_speed_cadence.ANT_Device_Cadence,
+        0x7B: ant_device_speed_cadence.ANT_Device_Speed,
+        0x0B: ant_device_power.ANT_Device_Power,
+        0x23: ant_device_light.ANT_Device_Light,
+        0x28: ant_device_radar.ANT_Device_Radar,
+        0x10: ant_device_ctrl.ANT_Device_CTRL,
+        0x19: ant_device_temperature.ANT_Device_Temperature,
+    }
     # for openant
     node = None
     NETWORK_NUM = 0x00
     scanner = None
     searcher = None
     device = {}
+    on_wheel_revolution = None
+    on_wheel_disconnected = None
 
     def _init_runtime_state(self):
         self._start_task = None
         self.on_wheel_event = None
+        self._wheel_connection_epoch = {}
 
     def _init_transport_disconnect_state(self):
         self.transport_disconnected = False
@@ -211,6 +229,7 @@ class SensorANT(Sensor):
                 )
 
     def reset(self):
+        self._advance_wheel_connection()
         for dv in self.device.values():
             dv.reset_value()
 
@@ -251,6 +270,7 @@ class SensorANT(Sensor):
         self.searcher.set_main_ant_device(self.device)
 
     def _drop_runtime_devices(self):
+        self._advance_wheel_connection()
         for device in self.device.values():
             if isinstance(device, ant_device_light.ANT_Device_Light):
                 device._stop_workers()
@@ -305,11 +325,14 @@ class SensorANT(Sensor):
         return device.get_snapshot()
 
     @staticmethod
-    def _has_recent_data(device, now=None):
+    def _has_recent_data(device, now=None, now_s=None):
+        valid_time = max(device.valid_time, 5)
+        mono = getattr(device, "last_data_monotonic", None)
+        if mono is not None:
+            return ((time.monotonic() if now_s is None else now_s) - mono) <= valid_time
         timestamp = device.last_data_timestamp
         if timestamp is None:
             return False
-        valid_time = max(device.valid_time, 5)
         return ((now or datetime.now()) - timestamp).total_seconds() <= valid_time
 
     def is_receiving(self):
@@ -319,8 +342,10 @@ class SensorANT(Sensor):
         if not self.is_transport_available():
             return False
         now = datetime.now()
+        now_s = time.monotonic()
         return any(
-            self._has_recent_data(device, now) for device in self.device.values()
+            self._has_recent_data(device, now, now_s)
+            for device in self.device.values()
         )
 
     def get_sensor_connection_status(self, ant_name):
@@ -348,11 +373,13 @@ class SensorANT(Sensor):
     def invalidate_sensor_values(self, ant_name=None):
         devices = []
         if ant_name is None:
+            self._advance_wheel_connection()
             devices = list({id(dv): dv for dv in self.device.values()}.values())
         else:
             ant_id_type = self.config.get_ant_id_type(ant_name)
             device = self.device.get(ant_id_type)
             if device is not None:
+                self._advance_wheel_connection(ant_id_type)
                 devices.append(device)
 
         for dv in devices:
@@ -488,7 +515,11 @@ class SensorANT(Sensor):
             )
             if not connectStatus or created:
                 self._connect_ant_device(antName, antIDType, antType)
+            elif antName == "SPD" and previous_ant_id_type != antIDType:
+                self._advance_wheel_connection(antIDType)
             if previous_ant_id_type and previous_ant_id_type != antIDType:
+                if antName == "SPD":
+                    self._advance_wheel_connection(previous_ant_id_type)
                 self._release_replaced_sensor(antName, previous_ant_id_type)
             if not self.is_transport_available():
                 raise RuntimeError("Transport disconnected during pairing")
@@ -500,34 +531,75 @@ class SensorANT(Sensor):
             app_logger.warning("ANT+ %s pairing failed: %s", antName, exc)
             return False
 
-    def _record_wheel_event(self, *event):
-        if self.on_wheel_event is not None:
-            self.on_wheel_event(*event)
-
-    def _connect_ant_device(self, ant_name, ant_id_type, ant_type):
+    def _create_ant_device(self, ant_name, ant_id_type, ant_type):
         if ant_id_type not in self.device:
-            device_class = {
-                0x78: ant_device_heartrate.ANT_Device_HeartRate,
-                0x79: ant_device_speed_cadence.ANT_Device_Speed_Cadence,
-                0x7A: ant_device_speed_cadence.ANT_Device_Cadence,
-                0x7B: ant_device_speed_cadence.ANT_Device_Speed,
-                0x0B: ant_device_power.ANT_Device_Power,
-                0x23: ant_device_light.ANT_Device_Light,
-                0x28: ant_device_radar.ANT_Device_Radar,
-                0x10: ant_device_ctrl.ANT_Device_CTRL,
-                0x19: ant_device_temperature.ANT_Device_Temperature,
-            }[ant_type]
+            device_class = self.G_DEVICE_CLASSES[ant_type]
             self.values[ant_id_type] = {}
-            self.device[ant_id_type] = device_class(
+            device = device_class(
                 self.node,
                 self.config,
                 self.values[ant_id_type],
                 ant_name,
                 auto_connect=False,
             )
-            self.device[ant_id_type].device_id = int.from_bytes(ant_id_type[:2], "little")
-            self.device[ant_id_type].on_wheel_event = self._record_wheel_event
-        device = self.device[ant_id_type]
+            device.device_id = int.from_bytes(ant_id_type[:2], "little")
+            device.on_wheel_event = self._record_wheel_event
+            device.on_wheel_revolution = partial(
+                self._queue_wheel_revolution, ant_id_type, device
+            )
+            self.device[ant_id_type] = device
+        return self.device[ant_id_type]
+
+    def _record_wheel_event(self, *event):
+        if self.on_wheel_event is not None:
+            self.on_wheel_event(*event)
+
+    def _dispatch_wheel_callback(self, callback, *args):
+        try:
+            loop = getattr(self.config, "loop", None)
+        except RuntimeError:
+            loop = None
+        if loop is not None and loop.is_running():
+            loop.call_soon_threadsafe(callback, *args)
+        else:
+            callback(*args)
+
+    def _queue_wheel_revolution(
+        self, ant_id_type, device, received_at, rev_delta, *, reset_baseline=False
+    ):
+        if self.on_wheel_revolution is not None:
+            epoch = self._wheel_connection_epoch.get(ant_id_type, 0)
+            self._dispatch_wheel_callback(
+                self._record_wheel_revolution, ant_id_type, device, epoch,
+                received_at, rev_delta, reset_baseline,
+            )
+
+    def _record_wheel_revolution(
+        self, ant_id_type, device, epoch, received_at, rev_delta, reset_baseline
+    ):
+        callback = self.on_wheel_revolution
+        if (
+            callback is not None and self.device.get(ant_id_type) is device
+            and epoch == self._wheel_connection_epoch.get(ant_id_type, 0)
+        ):
+            callback(
+                DistanceSource.ANT, struct.unpack("<HB", ant_id_type), epoch,
+                received_at, rev_delta, reset_baseline=reset_baseline,
+            )
+
+    def _advance_wheel_connection(self, ant_id_type=None):
+        if self.on_wheel_revolution is None and self.on_wheel_disconnected is None:
+            return
+        keys = tuple(self.device) if ant_id_type is None else (ant_id_type,)
+        for key in keys:
+            self._wheel_connection_epoch[key] = self._wheel_connection_epoch.get(key, 0) + 1
+        if self.on_wheel_disconnected is not None:
+            key = struct.unpack("<HB", ant_id_type) if ant_id_type is not None else None
+            self._dispatch_wheel_callback(self.on_wheel_disconnected, DistanceSource.ANT, key)
+
+    def _connect_ant_device(self, ant_name, ant_id_type, ant_type):
+        device = self._create_ant_device(ant_name, ant_id_type, ant_type)
+        self._advance_wheel_connection(ant_id_type)
         if not device.connect(isCheck=False, isChange=False):
             raise RuntimeError("Sensor channel did not open")
         device.ant_state = "connect_ant_sensor"
@@ -593,6 +665,8 @@ class SensorANT(Sensor):
         shared_names = self._active_roles_for_id_type(ant_id_type, exclude=ant_name)
         device = self.device.get(ant_id_type)
 
+        if ant_name == "SPD" or not shared_names:
+            self._advance_wheel_connection(ant_id_type)
         self.config.clear_sensor(ant_name)
 
         if shared_names:
@@ -627,6 +701,7 @@ class SensorANT(Sensor):
         if not self.can_start_multiscan() or self.scanner.isUse:
             return False
         self.scanner.set_wait_quick_mode()
+        self._advance_wheel_connection()
         for dv in self.device.values():
             dv.ant_state = "continuous_scan"
             dv.disconnect(isCheck=True, isChange=False)  # USE: True -> True
@@ -639,6 +714,7 @@ class SensorANT(Sensor):
             return
         self.scanner.set_wait_quick_mode()
         self.scanner.stop()
+        self._advance_wheel_connection()
         antIDTypes = set()
         for k in self.config.G_SENSORS:
             antIDType = self.config.get_ant_id_type(k)

@@ -2,6 +2,7 @@ import array
 import asyncio
 import struct
 import threading
+import time
 from datetime import datetime
 
 from modules.app_logger import app_logger
@@ -127,11 +128,14 @@ class ANT_Device:
         self.structPattern = self.structPattern.copy()
         self.send_lock = threading.RLock()
         self._closing = False
+        self._invalidated = False
         self._metadata_requested = False
         self._metadata_task = None
         self._battery_task = None
         self.last_data_timestamp = None
+        self.last_data_monotonic = None
         self.on_wheel_event = None
+        self.on_wheel_revolution = None
         self.device_id = None
 
     def on_data(self):
@@ -171,6 +175,7 @@ class ANT_Device:
             self.config.loop.call_soon_threadsafe(self._start_battery_request)
 
     def invalidate_values(self):
+        self._invalidated = True
         try:
             self.reset_value()
         finally:
@@ -213,6 +218,8 @@ class ANT_Device:
         )
         if last_event_timestamp is None or cutoff is None:
             return False
+        if isinstance(t, (int, float)) and isinstance(last_event_timestamp, (int, float)):
+            return (t - last_event_timestamp) >= cutoff
         return (t - last_event_timestamp).total_seconds() >= cutoff
 
     @staticmethod
@@ -232,9 +239,10 @@ class ANT_Device:
 
     def _on_data(self, data):
         """Record reception before dispatching a packet to the device parser."""
-        if len(data) < 8:
+        if self._invalidated or len(data) < 8:
             return
         self.last_data_timestamp = datetime.now()
+        self.last_data_monotonic = time.monotonic()
         self.on_data(data)
         if self.metadata_pages and not self._metadata_requested and not self._closing:
             self._metadata_requested = True
@@ -253,6 +261,10 @@ class ANT_Device:
                 new_event,
                 speed,
             )
+
+    def _emit_wheel_revolution(self, received_at, rev_delta, *, reset_baseline=False):
+        if self.on_wheel_revolution is not None:
+            self.on_wheel_revolution(received_at, rev_delta, reset_baseline=reset_baseline)
 
     def _start_metadata_request(self):
         if not self._closing:
@@ -329,18 +341,22 @@ class ANT_Device:
         if isCheck:
             if not self.config.sensor_uses(self.name, self.config.SENSOR_PROTOCOL_ANT):
                 return False
-        if self.state_check("OPEN"):
-            return self.is_transport_available()
-        if not self.is_transport_available():
-            return False
-        try:
-            self.channel.open()
+        if not self.state_check("OPEN"):
+            if not self.is_transport_available():
+                return False
+            try:
+                self.channel.open()
+            except Exception as exc:
+                app_logger.warning("ANT+ %s channel open failed: %s", self.name, exc)
+                return False
             self._closing = False
             self._metadata_requested = False
-            return self.is_transport_available()
-        except Exception as exc:
-            app_logger.warning("ANT+ %s channel open failed: %s", self.name, exc)
+        if not self.is_transport_available():
             return False
+        if self._invalidated:
+            self.reset_value()
+            self._invalidated = False
+        return True
 
     def is_transport_available(self):
         return (

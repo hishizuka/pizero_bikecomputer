@@ -2,9 +2,11 @@ import asyncio
 import math
 import sys
 from dataclasses import dataclass
+from functools import partial
 
 from modules.app_logger import app_logger
 from modules.sensor.light_control import LightControlState
+from modules.utils.gps_position_quality import DistanceSource
 
 from .ble.adapter import (
     BleAdapterPolicy,
@@ -82,6 +84,9 @@ class SensorBLE(Sensor):
     ):
         self.transport = transport or BleakTransport()
         self.on_wheel_event = None
+        self.on_wheel_revolution = None
+        self.on_wheel_disconnected = None
+        self._wheel_connection_epoch = 0
         self._closed = False
         self._light_health = BleSessionHealth()
         super().__init__(config, values)
@@ -548,6 +553,7 @@ class SensorBLE(Sensor):
             name,
         )
         self.config.setting.write_config()
+        self.click.reset_lock_recovery()
         self.connect_zwift_click_v2()
 
     def _select_pairing_profile(
@@ -728,13 +734,22 @@ class SensorBLE(Sensor):
     ) -> None:
         roles = spec.roles
         stop_event = asyncio.Event()
+        speed_processor = self._csc_speed_processor if "SPD" in roles else None
+        if speed_processor is not None:
+            self._wheel_connection_epoch += 1
+            speed_processor.on_wheel_revolution = partial(
+                self._record_wheel_revolution, identifier
+            )
+            speed_processor.on_wheel_disconnected = partial(
+                self._disconnect_wheel_source, identifier
+            )
         session = BleCyclingSession(
             identifier,
             transport=self.transport,
             heart_rate_processor=(
                 self._hrs_heart_rate_processor if "HR" in roles else None
             ),
-            speed_processor=(self._csc_speed_processor if "SPD" in roles else None),
+            speed_processor=speed_processor,
             cadence_processor=(self._csc_cadence_processor if "CDC" in roles else None),
             power_processor=(self._cps_power_processor if "PWR" in roles else None),
             cadence_profile=spec.cadence_profile,
@@ -759,6 +774,20 @@ class SensorBLE(Sensor):
         self._cycling_session_roles[identifier] = roles
         self._cycling_session_specs[identifier] = spec
         self._cycling_tasks[identifier] = asyncio.create_task(session.run(stop_event))
+
+    def _record_wheel_revolution(
+        self, identifier, received_at, rev_delta, *, reset_baseline=False
+    ):
+        if self.on_wheel_revolution is not None:
+            self.on_wheel_revolution(
+                DistanceSource.BLE, identifier, self._wheel_connection_epoch,
+                received_at, rev_delta, reset_baseline=reset_baseline,
+            )
+
+    def _disconnect_wheel_source(self, identifier):
+        self._wheel_connection_epoch += 1
+        if self.on_wheel_disconnected is not None:
+            self.on_wheel_disconnected(DistanceSource.BLE, identifier)
 
     def _cycling_adapter_available(self, adapter):
         return (

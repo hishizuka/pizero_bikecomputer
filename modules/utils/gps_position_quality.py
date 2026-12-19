@@ -27,6 +27,7 @@ class GPSPositionQualityReason(IntEnum):
     LOW_SPEED = 4
     WHEEL_DISTANCE_MISMATCH = 5
     RECOVERY_WAIT = 6
+    TIMING_UNCERTAIN = 7
 
 
 @dataclass(frozen=True)
@@ -124,8 +125,21 @@ class GPSPositionQuality:
         wheel_step_m,
         distance_source,
         dt_s,
+        wheel_timing_uncertain: bool = False,
     ):
         distance_source = DistanceSource(distance_source)
+        if wheel_timing_uncertain and self._is_wheel_source(distance_source):
+            self._clear_window()
+            state = GPSPositionQualityState.REJECTED
+            if gps_basic_valid is not True:
+                reason = GPSPositionQualityReason.BASIC_INVALID
+            elif self._rejected:
+                reason = GPSPositionQualityReason.RECOVERY_WAIT
+            else:
+                state = GPSPositionQualityState.UNVERIFIED
+                reason = GPSPositionQualityReason.TIMING_UNCERTAIN
+            return GPSPositionQualityResult(state, reason, math.nan, math.nan)
+
         sample_valid = self._append_sample(
             distance_source,
             wheel_step_m,

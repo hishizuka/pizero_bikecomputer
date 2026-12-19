@@ -72,16 +72,8 @@ class Logger:
         raise TypeError(f"Unsupported datetime value type: {type(value)}")
 
     def get_db_start_end_dates(self):
-        with closing(
-            sqlite3.connect(
-                self.config.G_LOG_DB,
-                detect_types=sqlite3.PARSE_DECLTYPES | sqlite3.PARSE_COLNAMES,
-            )
-        ) as con:
-            sqlite3.dbapi2.converters["DATETIME"] = sqlite3.dbapi2.converters[
-                "TIMESTAMP"
-            ]
+        with closing(sqlite3.connect(self.config.G_LOG_DB)) as con:
             start_date, end_date = con.execute(
-                'SELECT MIN(timestamp) as "ts [timestamp]", MAX(timestamp) as "ts [timestamp]" FROM BIKECOMPUTER_LOG'
+                "SELECT MIN(timestamp), MAX(timestamp) FROM BIKECOMPUTER_LOG"
             ).fetchone()
         return self._to_utc_datetime(start_date), self._to_utc_datetime(end_date)

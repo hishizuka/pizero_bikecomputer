@@ -1,5 +1,6 @@
-from datetime import datetime, timedelta
 import asyncio
+from collections import deque
+from datetime import datetime, timedelta
 import math
 import time
 
@@ -9,6 +10,7 @@ from modules.app_logger import app_logger
 from modules.board_config import BridgeType
 from modules.utils.altitude import TOTAL_ASCENT_THRESHOLD, update_altitude_reference
 from .sensor import Sensor
+from modules.utils.sensor_clock import ShortWindowClockFreshness
 from modules.utils.sensor_samples import AccelerationSample, TemperatureSample
 from .sensor_imu import G as G
 from .sensor_imu import GyroInterval, MotionUpdate, SensorIMU
@@ -102,6 +104,8 @@ class SensorI2C(SensorIMU, Sensor):
         self.median_val = {}
         self.average_val = {}
         self.sensor = {}
+        self._baro_samples = deque(maxlen=256)
+        self._baro_calibration_epoch = 0
         self._i2c_imu_name = None
         self._i2c_baro_name = None
         self.available_sensors = {
@@ -151,6 +155,7 @@ class SensorI2C(SensorIMU, Sensor):
                     app_logger.info(f"  {group}: {name}")
 
     def set_sensors(self, devices):
+        previous_baro = self.sensor.get("i2c_baro_temp")
         barometers = (
             "BHI3_S",
             "BMP280",
@@ -182,6 +187,10 @@ class SensorI2C(SensorIMU, Sensor):
             (name for name in barometers if name in devices),
             None,
         )
+        if previous_baro is not None and previous_baro is not self.sensor.get(
+            "i2c_baro_temp"
+        ):
+            self.advance_baro_calibration_epoch()
         imu_name = next(
             (
                 name
@@ -254,9 +263,24 @@ class SensorI2C(SensorIMU, Sensor):
             QUATERNION=imu_name == "BNO055",
         )
 
+    def _on_imu_freshness_reset(self, reason, epoch, received_at):
+        if self.imu_db is not None and self.imu_db.active:
+            self.imu_db.event(
+                "clock_freshness_reset",
+                source="i2c",
+                clock_id=self._i2c_imu_name or "native_imu",
+                reason=reason,
+                epoch=epoch,
+                received_at=received_at,
+            )
+
     def reset(self):
+        self.advance_baro_calibration_epoch()
         self.finish_mag_calibration("interrupted")
-        self._acc_clock_offset = None
+        self._imu_freshness_clock = ShortWindowClockFreshness(
+            clock_id=self._i2c_imu_name or "native_imu",
+            on_reset=self._on_imu_freshness_reset,
+        )
         self._imu_temperature = self._baro_temperature = None
         self._bhi3_temperature = None
         self.values.update(temperature_source=None, imu_temperature_source=None)
@@ -274,6 +298,7 @@ class SensorI2C(SensorIMU, Sensor):
         self.vspeed_window_size = self.vspeed_window_duration * samples_per_second
         self.timestamp_size = self.timestamp_duration * samples_per_second
         self.timestamp_array = [None] * self.timestamp_size
+        self.timestamp_mono_array = [None] * self.timestamp_size
         self.vspeed_array = [np.nan] * self.vspeed_window_size
 
     def start_coroutine(self):
@@ -432,7 +457,12 @@ class SensorI2C(SensorIMU, Sensor):
             self._update_interval_motion((update,))
 
     async def _read_motion_update(self, read_interval):
-        acceleration, magnetic = self._read_bhi3_samples()
+        if self.available_sensors["MOTION"].get("BHI3_S"):
+            acceleration, magnetic = self._read_bhi3_samples(
+                now_s=time.monotonic(), now_wall=datetime.now()
+            )
+        else:
+            acceleration = magnetic = None
 
         def read_interval_with_time():
             interval = read_interval()
@@ -448,7 +478,7 @@ class SensorI2C(SensorIMU, Sensor):
             self._gyro_intervals.clear()
             self._heading_yaw.reset(reason=str(error))
             self._native_gyro_seq = 0
-            self._acc_clock_offset = None
+            self._imu_freshness_clock.reset(reason="io_error")
             interval = None
 
         if self.quit_status or self.do_mag_calibration:
@@ -466,24 +496,51 @@ class SensorI2C(SensorIMU, Sensor):
         raw_acc, rate, dt_us, end_us, continuous = interval
         self._motion_dt = dt_us / 1_000_000
         if self._i2c_imu_name == "BHI3_S":
-            aligned = AccelerationSample.from_reading(raw_acc, read_at)
+            gyro_freshness_ref_s = self._imu_freshness_clock.observe(
+                epoch=0,
+                source_s=end_us / 1e6,
+                received_at=received_at,
+                stream="bhi3_gyro",
+            )
+            aligned = AccelerationSample.from_reading(
+                raw_acc,
+                read_at,
+                observed_at_s=received_at,
+                freshness_ref_s=gyro_freshness_ref_s,
+            )
         else:
             observed_at = read_at
+            observed_at_s = received_at
             if "gyro_sampler" not in self.sensor:
                 # The native FIFO's final combined sample carries the gyro endpoint.
-                offset = received_at - end_us / 1e6
-                if not continuous or self._acc_clock_offset is None:
-                    self._acc_clock_offset = offset
-                else:
-                    self._acc_clock_offset = min(self._acc_clock_offset, offset)
-                observed_at -= timedelta(seconds=offset - self._acc_clock_offset)
-            aligned = acceleration = self._acceleration_sample(raw_acc, observed_at)
+                gyro_freshness_ref_s = self._imu_freshness_clock.observe(
+                    epoch=0,
+                    source_s=end_us / 1e6,
+                    received_at=received_at,
+                    stream=self._i2c_imu_name or "native_fifo",
+                )
+                if gyro_freshness_ref_s is not None:
+                    lag = max(0.0, received_at - gyro_freshness_ref_s)
+                    observed_at -= timedelta(seconds=lag)
+                    observed_at_s = gyro_freshness_ref_s
+                acc_freshness_ref_s = gyro_freshness_ref_s
+            else:
+                # PolledGyro timestamps end_us directly in host monotonic time.
+                gyro_freshness_ref_s = min(received_at, end_us / 1e6)
+                acc_freshness_ref_s = received_at
+            aligned = acceleration = self._acceleration_sample(
+                raw_acc,
+                observed_at,
+                observed_at_s=observed_at_s,
+                freshness_ref_s=acc_freshness_ref_s,
+            )
         if not continuous or (calibrating_gyro and acceleration is None):
             self._reset_motion_history()
         gyro = GyroInterval(
             self.magnetic_heading_calibration_epoch, self._native_gyro_seq, end_us // 1000,
             dt_us, rate, continuous and self._native_gyro_seq > 0,
             aligned.value if aligned is not None else None, received_at,
+            freshness_ref_s=gyro_freshness_ref_s,
         )
         self._native_gyro_seq = (self._native_gyro_seq + 1) % 2**32
         return MotionUpdate(acceleration, magnetic, gyro, gyro_read_at=read_at)
@@ -544,14 +601,16 @@ class SensorI2C(SensorIMU, Sensor):
 
     async def update_environment(self):
         self.values["timestamp"] = datetime.now()
-        self.timestamp_array[:-1] = self.timestamp_array[1:]
-        self.timestamp_array[-1] = self.values["timestamp"]
         self.values["baro_temperature"] = np.nan
-        self.read_baro_temp()
+        baro_read = self.read_baro_temp()
+        observed_at_s = time.monotonic()
         if self._i2c_baro_name != "BHI3_S":
             self._record_barometer_temperature()
         await self._record_i2c_imu_diagnostics()
-        self.calc_altitude()
+        if baro_read:
+            self.timestamp_array[:-1] = self.timestamp_array[1:]
+            self.timestamp_array[-1] = self.values["timestamp"]
+            self.calc_altitude(observed_at_s=observed_at_s)
 
         self.read_light()
         self.read_gas()
@@ -784,7 +843,7 @@ class SensorI2C(SensorIMU, Sensor):
 
     def read_baro_temp(self):
         if not any(self.available_sensors["PRESSURE"].values()):
-            return
+            return False
 
         sp = self.available_sensors["PRESSURE"]
         baro = self.sensor["i2c_baro_temp"]
@@ -813,7 +872,7 @@ class SensorI2C(SensorIMU, Sensor):
             self.values["pressure_raw"] = baro.pressure_raw
             self.values["humidity"] = baro.humidity
             get_discomfort_index()
-            return
+            return True
 
         try:
             capture = (
@@ -828,7 +887,7 @@ class SensorI2C(SensorIMU, Sensor):
                 self.values["humidity"] = baro.relative_humidity
                 get_discomfort_index()
         except:
-            return
+            return False
 
         self.values["pressure_mod"] = self.values["pressure_raw"]
 
@@ -841,27 +900,76 @@ class SensorI2C(SensorIMU, Sensor):
 
         # finalize
         self.values["pressure"] = self.values["pressure_mod"]
+        return True
 
-    def calc_altitude(self):
-        if np.isnan(self.values["pressure"]):
-            return
-
-        altitude_raw = (
-            self.sealevel_temp
-            / 0.0065
-            * (1 - pow(self.values["pressure"] / self.sealevel_pa, 1.0 / 5.257))
+    def _pressure_to_altitude(self, pressure_hpa) -> float:
+        return self.sealevel_temp / 0.0065 * (
+            1 - pow(pressure_hpa / self.sealevel_pa, 1.0 / 5.257)
         )
+
+    def advance_baro_calibration_epoch(self):
+        self._baro_calibration_epoch += 1
+        self._baro_samples.clear()
+
+    def _record_baro_altitude_sample(self, observed_at_s, altitude_m):
+        if not (math.isfinite(observed_at_s) and math.isfinite(altitude_m)):
+            return
+        if self._baro_samples:
+            last_t = self._baro_samples[-1][0]
+            if observed_at_s < last_t:
+                self.advance_baro_calibration_epoch()
+            elif observed_at_s == last_t:
+                self._baro_samples.pop()
+        self._baro_samples.append((observed_at_s, altitude_m, self._baro_calibration_epoch))
+
+    def latest_baro_sample(self) -> tuple[float, float, int] | None:
+        return self._baro_samples[-1] if self._baro_samples else None
+
+    def baro_altitude_at(
+        self, t_s, *, epoch=None, max_age_s=5.0
+    ) -> tuple[float, int] | None:
+        if not self._baro_samples or not math.isfinite(t_s):
+            return None
+        if epoch is None:
+            epoch = self._baro_samples[-1][2]
+        following = None
+        for sample_t, alt, sample_epoch in reversed(self._baro_samples):
+            if sample_epoch != epoch:
+                continue
+            if sample_t > t_s:
+                following = sample_t, alt
+                continue
+            age = t_s - sample_t
+            if age > max_age_s:
+                break
+            if following is not None:
+                span = following[0] - sample_t
+                if span <= max_age_s:
+                    alt += (following[1] - alt) * age / span
+            return alt, epoch
+        return None
+
+    def calc_altitude(self, *, observed_at_s=None, record_sample=True):
+        pressure = self.values["pressure"]
+        if not (math.isfinite(pressure) and pressure > 0):
+            return
+        if observed_at_s is None:
+            observed_at_s = time.monotonic()
+        altitude_raw = self._pressure_to_altitude(pressure)
 
         if any(
             self.available_sensors["PRESSURE"].get(sensor)
             for sensor in ("BHI3_S", "BMP3XX", "BMP581")
         ):
-            self.values["altitude"] = round(altitude_raw, 1)
+            alt_unrounded = altitude_raw
         else:
             # average filter
             self.average_val["altitude"][0:-1] = self.average_val["altitude"][1:]
             self.average_val["altitude"][-1] = altitude_raw
-            self.values["altitude"] = round(np.nanmean(self.average_val["altitude"]), 1)
+            alt_unrounded = float(np.nanmean(self.average_val["altitude"]))
+        self.values["altitude"] = round(alt_unrounded, 1)
+        if record_sample:
+            self._record_baro_altitude_sample(observed_at_s, alt_unrounded)
 
         if self.config.G_STOPWATCH_STATUS == "START":
             # total ascent/descent
@@ -879,18 +987,23 @@ class SensorI2C(SensorIMU, Sensor):
 
             # vertical speed (m/s)
             self.vspeed_array[0:-1] = self.vspeed_array[1:]
-            # self.vspeed_array[-1] = self.values['altitude']
             self.vspeed_array[-1] = self.values["pre_altitude"]
-            if (
+            self.timestamp_mono_array[:-1] = self.timestamp_mono_array[1:]
+            self.timestamp_mono_array[-1] = observed_at_s
+            if self.timestamp_mono_array[0] is not None:
+                time_delta = self.timestamp_mono_array[-1] - self.timestamp_mono_array[0]
+            elif (
                 self.timestamp_array[0] is not None
                 and self.timestamp_array[-1] is not None
             ):
                 time_delta = (
                     self.timestamp_array[-1] - self.timestamp_array[0]
                 ).total_seconds()
-                if time_delta > 0:
-                    altitude_delta = self.vspeed_array[-1] - self.vspeed_array[0]
-                    self.values["vertical_speed"] = altitude_delta / time_delta
+            else:
+                time_delta = 0.0
+            if time_delta > 0:
+                altitude_delta = self.vspeed_array[-1] - self.vspeed_array[0]
+                self.values["vertical_speed"] = altitude_delta / time_delta
         else:
             # Keep the reference current so resume excludes paused altitude changes.
             self.values["pre_altitude"] = self.values["altitude"]
@@ -944,6 +1057,7 @@ class SensorI2C(SensorIMU, Sensor):
         self.sealevel_pa = self.values["pressure"] * pow(
             (self.sealevel_temp - 0.0065 * alt) / self.sealevel_temp, -5.257
         )
+        self.advance_baro_calibration_epoch()
         self.config.state.set_value("sealevel_pa", self.sealevel_pa)
         self.config.state.set_value(
             "sealevel_temp", self.sealevel_temp, force_apply=True

@@ -266,11 +266,7 @@ class LoggerFit(Logger):
         except ImportError:  # pragma: no cover
             from modules.logger.cython.crc16_p import crc16
 
-        con = sqlite3.connect(
-            self.config.G_LOG_DB,
-            detect_types=sqlite3.PARSE_DECLTYPES | sqlite3.PARSE_COLNAMES,
-        )
-        sqlite3.dbapi2.converters["DATETIME"] = sqlite3.dbapi2.converters["TIMESTAMP"]
+        con = sqlite3.connect(self.config.G_LOG_DB)
         cur = con.cursor()
 
         local_message_num = 0
@@ -588,6 +584,8 @@ class LoggerFit(Logger):
         return local_message_num
 
     def get_epoch_time(self, nowdate):
+        if isinstance(nowdate, str):
+            nowdate = self._to_utc_datetime(nowdate)
         if nowdate.tzinfo:
             if nowdate.tzinfo == timezone.utc:
                 nowdate = nowdate.replace(tzinfo=None)
