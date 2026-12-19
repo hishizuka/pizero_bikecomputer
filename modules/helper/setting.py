@@ -566,6 +566,7 @@ class Setting:
             if section_name == "RIDEWITHGPS_API":
                 self.config_parser[section_name]["APIKEY"] = config["APIKEY"]
             if section_name == "THINGSBOARD_API":
+                self.config_parser[section_name]["SERVER"] = config["SERVER"]
                 self.config_parser[section_name]["STATUS"] = str(config["STATUS"])
 
         self.config_parser["GARMINCONNECT_API"] = {}

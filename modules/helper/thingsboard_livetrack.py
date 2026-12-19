@@ -31,6 +31,7 @@ class ThingsBoardLiveTrackClient:
         self.config = config
         self._gadgetbridge_service_getter = gadgetbridge_service_getter
         self.mqtt_client = None
+        self.mqtt_tls = False
         self.telemetry_url = None
         self.attributes_url = None
         self.course_send_status = "RESET"
@@ -38,19 +39,25 @@ class ThingsBoardLiveTrackClient:
 
         settings = config.G_THINGSBOARD_API
         server = settings["SERVER"].strip()
-        if server and not server.startswith(("http://", "https://")):
+        token = settings["TOKEN"].strip()
+        if not server or not token:
+            return
+        if not server.startswith(("http://", "https://")):
             server = f"https://{server}"
         server = server.rstrip("/")
-        token = settings["TOKEN"].strip()
 
-        if token and server:
-            access_token = urllib.parse.quote(token, safe="")
-            self.telemetry_url = f"{server}/api/v1/{access_token}/telemetry"
-            self.attributes_url = f"{server}/api/v1/{access_token}/attributes"
+        host = urllib.parse.urlsplit(server).hostname
+        self.mqtt_tls = host in ("thingsboard.cloud", "eu.thingsboard.cloud")
+        if self.mqtt_tls:
+            server, host = f"https://{host}", f"mqtt.{host}"
 
-        if _IMPORT_THINGSBOARD and token and server:
+        device_url = f"{server}/api/v1/{urllib.parse.quote(token, safe='')}"
+        self.telemetry_url = f"{device_url}/telemetry"
+        self.attributes_url = f"{device_url}/attributes"
+
+        if _IMPORT_THINGSBOARD:
             self.mqtt_client = TBDeviceMqttClient(
-                settings["SERVER"], 1883, settings["TOKEN"]
+                host, 8883 if self.mqtt_tls else 1883, token
             )
 
     def enabled(self):
@@ -90,7 +97,7 @@ class ThingsBoardLiveTrackClient:
         return True
 
     def _publish_mqtt(self, method, data):
-        self.mqtt_client.connect()
+        self.mqtt_client.connect(tls=self.mqtt_tls)
         try:
             return getattr(self.mqtt_client, method)(data).get()
         finally:

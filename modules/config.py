@@ -463,7 +463,8 @@ class Config:
     G_THINGSBOARD_API = {
         "STATUS": False,
         "HAVE_API_TOKEN": False,
-        "SERVER": "demo.thingsboard.io",
+        # Require an explicit server so existing device tokens stay on their host.
+        "SERVER": "",
         "TOKEN": "",
         "INTERVAL_SEC": 180,
     }
