@@ -139,6 +139,7 @@ class SensorIMU:
 
     def init_motion(self):
         self._imu_temperature = self._baro_temperature = None
+        self.motion_for_display = MotionState.UNKNOWN
         self.host_gyro_bias = None  # In sensor axes, when the host owns calibration.
         self.magnetic_heading_calibration_epoch = 0
         self.on_motion_update = None
@@ -667,7 +668,7 @@ class SensorIMU:
         if not self.supports_gyro_intervals:
             self._heading_yaw.reset()
             if self.values["m_stat"] == MotionState.STATIONARY:
-                self.values["m_stat"] = MotionState.STOPPED
+                self._set_confirmed_motion(MotionState.STOPPED)
             return None
         if self.do_mag_calibration or self.do_stationary_calibration:
             self._heading_yaw.reset(physical=True)
@@ -692,7 +693,7 @@ class SensorIMU:
             stationary_inputs=stationary_inputs,
         )
         if motion <= MotionState.STOPPED:
-            self.values["m_stat"] = (
+            self._set_confirmed_motion(
                 MotionState.STATIONARY
                 if self._heading_yaw.is_stationary(now_s, self.motion_observation_max_gap)
                 else MotionState.STOPPED
@@ -1020,6 +1021,9 @@ class SensorIMU:
             self._m_stat_observed_s is not None
             and 0 <= now - self._m_stat_observed_s <= self.motion_observation_max_gap
         )
+
+    def _set_confirmed_motion(self, state: MotionState):
+        self.values["m_stat"] = self.motion_for_display = state
 
     def acceleration_motion(self, now):
         if (
@@ -1498,7 +1502,7 @@ class SensorIMU:
             rate = np.linalg.norm(np.subtract(gyro_sample[0], reference_bias))
             if not rate <= rate_limit:
                 self._reset_motion_history()
-                self.values["m_stat"] = MotionState.MOVING
+                self._set_confirmed_motion(MotionState.MOVING)
                 self._m_stat_observed_s = observed_s
                 return
         if observations:
@@ -1522,14 +1526,13 @@ class SensorIMU:
         if vertical_variance < self.G_MOTION_VERTICAL_VARIANCE_THRESHOLD_G2:
             if self._quiet_since is None:
                 self._quiet_since = observed_at
-            self.values["m_stat"] = (
-                MotionState.STOPPED
-                if observed_at >= self._quiet_since + G_MOTION_WINDOW_SECONDS
-                else np.nan
-            )
+            if observed_at >= self._quiet_since + G_MOTION_WINDOW_SECONDS:
+                self._set_confirmed_motion(MotionState.STOPPED)
+            else:
+                self.values["m_stat"] = np.nan
         else:
             self._quiet_since = None
-            self.values["m_stat"] = MotionState.MOVING
+            self._set_confirmed_motion(MotionState.MOVING)
 
         if self.do_stationary_calibration:
             self._calibrate_if_stopped(observed_at, gyro_sample, vertical_variance)
@@ -1566,7 +1569,7 @@ class SensorIMU:
                 acceleration_sd > _GYRO_CALIBRATION_MAX_ACC_STD
             ):
                 self._reset_motion_history()
-                self.values["m_stat"] = MotionState.MOVING
+                self._set_confirmed_motion(MotionState.MOVING)
                 return
             if self.host_gyro_bias is not None:
                 bias = tuple(map(float, np.average(rates, axis=0, weights=durations)))
