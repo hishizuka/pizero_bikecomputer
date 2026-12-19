@@ -1,0 +1,89 @@
+{
+  "ruleChain": {
+    "name": "Pizero Public Messages",
+    "type": "CORE",
+    "firstRuleNodeId": null,
+    "root": false,
+    "debugMode": false,
+    "configuration": null,
+    "additionalInfo": null
+  },
+  "metadata": {
+    "firstNodeIndex": 0,
+    "nodes": [
+      {
+        "type": "org.thingsboard.rule.engine.filter.TbJsFilterNode",
+        "name": "Bikecomputer message request",
+        "debugSettings": null,
+        "singletonMode": false,
+        "queueName": null,
+        "configurationVersion": 0,
+        "configuration": {
+          "scriptLang": "TBEL",
+          "jsScript": "return msg.temperature > 20;",
+          "tbelScript": "return msgType == 'POST_TELEMETRY_REQUEST' && metadata.deviceName == 'Pizero Message Inbox' && msg.kind == 'bikecomputer_notification' && msg.notify_title != null && msg.notify_title.startsWith('Ride - ') && msg.notify_title.length <= 71 && msg.notify_body != null && msg.notify_body.trim().length > 0 && msg.notify_body.length <= 500;"
+        },
+        "additionalInfo": {
+          "description": "",
+          "layoutX": 200,
+          "layoutY": 200
+        }
+      },
+      {
+        "type": "org.thingsboard.rule.engine.deduplication.TbMsgDeduplicationNode",
+        "name": "Limit inbox bursts",
+        "debugSettings": null,
+        "singletonMode": false,
+        "queueName": null,
+        "configurationVersion": 0,
+        "configuration": {
+          "interval": 3,
+          "strategy": "FIRST",
+          "maxPendingMsgs": 100,
+          "maxRetries": 3
+        },
+        "additionalInfo": {
+          "description": "",
+          "layoutX": 480,
+          "layoutY": 200
+        }
+      },
+      {
+        "type": "org.thingsboard.rule.engine.notification.TbNotificationNode",
+        "name": "Send to ThingsBoard Live",
+        "debugSettings": null,
+        "singletonMode": false,
+        "queueName": null,
+        "configurationVersion": 0,
+        "configuration": {
+          "templateId": {
+            "entityType": "NOTIFICATION_TEMPLATE",
+            "id": "00000000-0000-0000-0000-000000000001"
+          },
+          "targets": [
+            "00000000-0000-0000-0000-000000000002"
+          ]
+        },
+        "additionalInfo": {
+          "description": "",
+          "layoutX": 760,
+          "layoutY": 200
+        }
+      }
+    ],
+    "connections": [
+      {
+        "fromIndex": 0,
+        "toIndex": 1,
+        "type": "True"
+      },
+      {
+        "fromIndex": 1,
+        "toIndex": 2,
+        "type": "Success"
+      }
+    ],
+    "ruleChainConnections": null,
+    "version": 2
+  }
+}

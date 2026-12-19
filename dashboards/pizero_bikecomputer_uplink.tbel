@@ -1,0 +1,19 @@
+var data = decodeToJson(payload);
+if (data.kind != 'bikecomputer_notification' || data.notify_title == null || data.notify_body == null) {
+    return [];
+}
+var title = data.notify_title.trim();
+var body = data.notify_body.trim();
+if (title.length > 64 || body.length == 0 || body.length > 500) {
+    return [];
+}
+return {
+    deviceName: 'Pizero Message Inbox',
+    deviceType: 'Pizero Inbox',
+    attributes: {},
+    telemetry: {
+        kind: 'bikecomputer_notification',
+        notify_title: 'Ride - ' + (title.length == 0 ? 'Guest' : title),
+        notify_body: body
+    }
+};

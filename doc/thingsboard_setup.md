@@ -7,9 +7,13 @@
 - [About Live Track](#about-live-track)
 - [Dashboard template](#dashboard-template)
 - [Create an account and device](#create-an-account-and-device)
+- [Find your Cloud server](#find-your-cloud-server)
 - [Configure Pizero Bikecomputer](#configure-pizero-bikecomputer)
 - [Import and connect the dashboard](#import-and-connect-the-dashboard)
+- [View the dashboard on your phone](#view-the-dashboard-on-your-phone)
 - [Configure dashboard messages](#configure-dashboard-messages)
+- [Allow messages without signing in](#allow-messages-without-signing-in)
+- [Test dashboard messages](#test-dashboard-messages)
 - [Enable and verify Live Track](#enable-and-verify-live-track)
 - [Data and transport](#data-and-transport)
 - [Map behavior and customization](#map-behavior-and-customization)
@@ -21,25 +25,25 @@
 Bikecomputer uses it to publish the current ride values, recorded track, and
 loaded course to a web dashboard.
 
-This guide uses the [ThingsBoard Live Demo](https://demo.thingsboard.io). The
-dashboard can be viewed in a browser or with the ThingsBoard Live mobile app.
-
-- [Google Play](https://play.google.com/store/apps/details?id=org.thingsboard.demo.app)
-- [App Store](https://apps.apple.com/us/app/thingsboard-live/id1594355695)
+This guide uses the [ThingsBoard Cloud Free plan](https://thingsboard.io/pricing/).
+You can view the dashboard in a browser or in the
+[ThingsBoard Cloud mobile app](#view-the-dashboard-on-your-phone).
 
 ## Dashboard template
 
-The repository provides one responsive dashboard and its supporting
-ThingsBoard definitions:
+Use the JSON files from the same checkout as the bikecomputer software.
+If downloading from GitHub, use **Download raw file** for each file.
 
-- [Pizero Bikecomputer](../dashboards/pizero_bikecomputer.json)
-- [Pizero Bikecomputer widgets](../dashboards/pizero_bikecomputer_widgets.json)
-- [Pizero Bikecomputer rule chain](../dashboards/pizero_bikecomputer_rule_chain.json)
+| Import order | File | Set up in your ThingsBoard tenant |
+|---|---|---|
+| 1 | [Widget bundle][widgets-json] | Import once to provide the message composer. |
+| 2 | [Dashboard][dashboard-json] | Point the device alias at your bikecomputer. The dashboard includes desktop and mobile layouts. |
+| 3A (public messages) | [Public rule chain][public-json] and [uplink decoder][decoder] | Import the chain, then paste the decoder into your own HTTP integration. |
+| 3B (signed-in only) | [REST rule chain][rule-chain-json] | Connect this chain to the root chain if you want to use the signed-in route. |
 
-It replaces the former separate track, course, and desktop dashboard
-templates. The same dashboard contains layouts for desktop and mobile screens.
-The widget bundle supplies the message composer, while the rule chain connects
-the composer to ThingsBoard Live notifications.
+For ride tracking, complete steps 1 and 2. The **Send a message** form appears
+with the dashboard, but sending requires [notification setup](#configure-dashboard-messages).
+If you already see ride data, you can skip directly to that section.
 
 ### Current dashboard
 
@@ -82,26 +86,48 @@ to your own device. The widgets will not receive data before this is done.
 
 ## Create an account and device
 
-1. Create an account on the [ThingsBoard Live Demo](https://demo.thingsboard.io/signup)
-   and sign in.
+1. Sign up for **Free** in [North America](https://thingsboard.cloud/signup)
+   or [Europe](https://eu.thingsboard.cloud/signup), verify your email and sign in.
 2. Open **Entities > Devices**.
 3. Add a device. `Pizero Bikecomputer` is the recommended device name.
-4. Open the new device and copy its device access token.
+4. Open the new device and select **Copy access token**.
 
 The access token authenticates data uploads. Treat it as a secret.
 
+## Find your Cloud server
+
+Open **Entities > Devices** and select your bikecomputer. Read the hostname
+in the browser address bar. For example, if the URL starts with
+`https://eu.thingsboard.cloud/`, enter `SERVER = eu.thingsboard.cloud`.
+Use only the hostname, without the scheme, port, path or trailing slash.
+
+| Cloud region | `SERVER` in `setting.conf` (HTTPS) | MQTT broker (TLS, port 8883, selected automatically) |
+|---|---|---|
+| North America | `thingsboard.cloud` | `mqtt.thingsboard.cloud` |
+| Europe | `eu.thingsboard.cloud` | `mqtt.eu.thingsboard.cloud` |
+
+Use the region where the device is registered. You can also check the HTTP
+and MQTT examples under **Check connectivity** on the device page. Only the
+HTTPS hostname goes in `SERVER`. Keep the example commands private because
+they may contain the device token.
+
 ## Configure Pizero Bikecomputer
 
-Add the device access token to `setting.conf`:
+Stop the application before editing `setting.conf`. Set the server and device
+token together. If you used the retired Live Demo, replace its token with the
+new Cloud device token. The example below uses North America. For Europe,
+use `SERVER = eu.thingsboard.cloud`.
 
 ```ini
 [THINGSBOARD_API]
+SERVER = thingsboard.cloud
 TOKEN = YOUR_DEVICE_ACCESS_TOKEN
 STATUS = False
 ```
 
-`demo.thingsboard.io` is the default server. `STATUS` stores the Live Track
-on/off state and can normally be changed from the application menu.
+The server is blank by default to prevent sending an existing token to a new
+host. Restart the application after editing. Leave `STATUS` off until you
+are ready to share ride and location data with your Cloud account.
 
 Install dependencies with `install.sh`. Live Track requires the
 `tb-mqtt-client` package installed by that script.
@@ -111,69 +137,206 @@ or a Git commit. `setting.conf` is intentionally excluded from Git.
 
 ## Import and connect the dashboard
 
-1. Open **Resources > Widget library** in ThingsBoard.
-2. Import
-   [`dashboards/pizero_bikecomputer_widgets.json`](../dashboards/pizero_bikecomputer_widgets.json).
-3. Open **Dashboards** in ThingsBoard.
+1. Open **Resources > Widgets > Widgets bundles** in ThingsBoard.
+2. Select **Add widgets bundle > Import widgets bundle** and upload
+   [`dashboards/pizero_bikecomputer_widgets.json`][widgets-json].
+3. Open **Dashboards > Add dashboard**.
 4. Select **Import dashboard** and upload
-   [`dashboards/pizero_bikecomputer.json`](../dashboards/pizero_bikecomputer.json).
+   [`dashboards/pizero_bikecomputer.json`][dashboard-json].
 5. Open the imported **Pizero Bikecomputer** dashboard and enter edit mode.
 6. Open **Entity aliases** and edit the `Pizero Bikecomputer` alias.
-7. Select the device created above.
-8. Save the Entity Alias and then save the dashboard.
+7. Set **Filter type** to **Single entity**, **Type** to **Device**, and
+   **Device** to the device created above.
+8. Save the alias, save the alias list, then apply the dashboard changes.
+   Reload and check that the **Device** field still shows the selected device.
 
 ThingsBoard menu placement and icon shapes can differ by release, but the
 required operation is always to replace the zero-UUID single-device alias with
 your device.
 
+## View the dashboard on your phone
+
+1. Install **ThingsBoard Cloud** from [Google Play](https://play.google.com/store/apps/details?id=org.thingsboard.cloud)
+   for Android or the [App Store](https://apps.apple.com/us/app/thingsboard-cloud/id6499209395)
+   for iPhone or iPad.
+2. Choose the [region where you registered your device](#find-your-cloud-server)
+   (**North America** or **Europe**) and sign in with the same Cloud account
+   you use in the browser. The device access token belongs in `setting.conf`.
+3. Open **Dashboards** and select **Pizero Bikecomputer**. You can keep the
+   dashboard private.
+
+The app is optional for Live Track uploads. To receive messages from the
+dashboard, allow notifications for ThingsBoard Cloud on your phone and
+complete the notification setup below. You can skip it for viewing rides.
+
 ## Configure dashboard messages
 
-The message composer sends an authenticated `POST /api/rule-engine/` request.
-The supplied notification rule chain validates that request and creates a
-ThingsBoard Live mobile notification. It is deliberately separate from the
-tenant's root rule chain so importing it cannot replace the tenant's standard
-telemetry, attribute, or RPC processing.
+Use a tenant administrator account. Set up the rider below, then choose
+one route per dashboard. Both routes work while the bikecomputer is offline.
+Changing the bikecomputer alias affects the displayed ride, not the recipient.
 
-1. Open **Notification center > Templates**.
-2. Create a **Rule node** template, for example
-   `Bikecomputer rule message`.
-3. Enable the **Mobile app** delivery method.
-4. Set its subject to `${notify_title}` and its message to `${notify_body}`.
-5. Import
-   [`dashboards/pizero_bikecomputer_rule_chain.json`](../dashboards/pizero_bikecomputer_rule_chain.json).
-6. Open its **Send to ThingsBoard Live** node.
-7. Replace the placeholder notification template with the template created
-   above.
-8. Replace the placeholder notification target with **Tenant
-   administrators**, or select another recipient group.
-9. Save **Pizero Bikecomputer Notifications**. Do not set it as the tenant's
-   root rule chain.
-10. Open the tenant's existing root rule chain.
-11. Add a **Rule chain** node and select **Pizero Bikecomputer
-    Notifications** as its target.
-12. Connect **REST API request** from **Message Type Switch** to the new
-    **Rule chain** node.
-13. Save the root rule chain.
+| Who can send | Instructions | Message composer setting |
+|---|---|---|
+| Anyone with the public link, including signed-in users | [Set up HTTP Integration](#allow-messages-without-signing-in) | Enter your HTTP integration URL |
+| Signed-in administrator only | [Set up REST](#2-connect-the-notification-template-to-the-supplied-chain) | Leave HTTP integration URL empty |
 
-The imported JSON contains only the four notification-processing nodes. The
-root rule chain remains tenant-owned and contains just one additional
-delegation node. If the root chain has no **Message Type Switch**, add an
-equivalent message-type routing node first; the dashboard request must enter
-the notification chain with the **REST API request** relation.
+Each rider following this guide uses their own tenant, notification group
+and integration. The supplied public route sends to one rider per tenant.
+You can leave an existing REST route in place when adding HTTP.
 
-The two zero-like UUIDs ending in `0001` and `0002` are intentional
-placeholders for the notification template and target. They prevent
-tenant-specific recipient identifiers from being committed to the repository.
+### 1. Choose the recipient and delivery methods
 
-The default target sends to tenant administrators. To support different or
-multiple destinations, create or select a notification target containing the
-required ThingsBoard users and choose it in **Send to ThingsBoard Live**.
+1. Open **Notifications > Recipients > Add recipients**. Name the group
+   `Pizero Bikecomputer owner`.
+2. Select **Platform users**, set **User filter** to **User list**, select
+   only the rider's account and click **Add**. Check the selected account
+   before saving. The initial **All users** filter includes everyone.
+3. Open **Notifications > Templates > Add template**. Name the template
+   `Pizero Bikecomputer message` and select **Rule node** as its type.
+4. Enable **Web** and **Mobile app**, then click **Next**. In **both**
+   sections enter `${notify_title}` for **Subject** and `${notify_body}` for
+   **Message**, including the dollar signs and braces. Save the template.
+
+For public messages, **skip the two REST steps below** and go to
+[Allow messages without signing in](#allow-messages-without-signing-in).
+
+### 2. Connect the notification template to the supplied chain
+
+1. Open **Rule chains > Add rule chain > Import rule chain** and import
+   [`dashboards/pizero_bikecomputer_rule_chain.json`][rule-chain-json].
+   Save **Pizero Bikecomputer Notifications** as a separate chain. Keep the
+   existing root chain in place. If the notification chain already exists,
+   open it instead of importing a second copy.
+2. Reopen the saved chain and double-click **Send to ThingsBoard Live**.
+   This is the node label in the JSON. The phone app is **ThingsBoard Cloud**.
+3. Select **Pizero Bikecomputer message** under **Template** and
+   **Pizero Bikecomputer owner** under **Recipients**. The file uses placeholder
+   IDs ending in `0001` and `0002`. They may appear as empty fields after import.
+4. **Apply the node changes** using the check mark in the node panel. Close
+   the panel, then **save the chain** using the check mark on the canvas.
+   Reload and reopen the node to confirm that both selections persisted.
+
+### 3. Route dashboard requests from the root chain
+
+1. Open the existing **Root Rule Chain**. Add a **Rule chain** node from
+   **Flow**. Set its name and target to **Pizero Bikecomputer Notifications**.
+2. Drag from the output of **Message Type Switch** to the input of the new
+   node. Select only **REST API request** as the link label and click **Add**.
+   Preserve the existing telemetry, attribute and RPC connections. If you
+   already have a custom REST route, integrate the notification filter into
+   that route so only one handler replies to each request.
+3. Save the root chain. Reload it and check that the new connection is present
+   exactly once. Reuse this connection when updating the dashboard.
+
+## Allow messages without signing in
+
+The [Cloud Free plan](https://thingsboard.io/docs/paas/reference/subscriptions/)
+allows one integration, three rule chains and five devices. This setup uses
+one HTTP integration, one uplink converter, one additional chain, and one
+virtual device with its own profile. If the integration slot is already in
+use, check what depends on it before making changes. Keep the bikecomputer
+and its existing profile unchanged.
+
+### Update an existing composer
+
+Skip this section if **Edit widget > Appearance** already shows
+**HTTP integration URL**. Keep your existing dashboard and alias.
+
+1. Export your existing **Message composer** widget as a backup. Under
+   **Resources > Widgets**, open **Message composer > Edit widget**.
+2. In **Settings form > Add property**, choose **Text**, set **Id** to
+   `inboxUrl` and **Name** to `HTTP integration URL`. Leave it optional and
+   the default value blank.
+3. From the repository root, run the following command to print the updated
+   JavaScript. Copy the output into the widget's **Javascript** editor,
+   replacing the old script. Click **Run**, check the preview and **Save**.
+   This updates all references to this widget in your tenant. Existing
+   dashboards with an empty URL continue to use REST.
+
+```sh
+python3 -c 'import json; print(json.load(open("dashboards/pizero_bikecomputer_widgets.json"))["widgetTypes"][0]["descriptor"]["controllerScript"])'
+```
+
+### Create the private inbox
+
+1. [Create the rider group and template](#1-choose-the-recipient-and-delivery-methods)
+   if needed. Reuse them if signed-in messages already work.
+2. In **Rule chains > Add rule chain > Import rule chain**, import
+   [pizero_bikecomputer_public_rule_chain.json][public-json] as
+   **Pizero Public Messages**. Leave the root chain unchanged.
+3. On **Send to ThingsBoard Live**, select the template and recipient group,
+   then save and verify them as in [REST steps 3–4](#2-connect-the-notification-template-to-the-supplied-chain).
+   Check that **True** leads to **Limit inbox bursts**, then **Success** to
+   **Send to ThingsBoard Live**.
+4. In **Device profiles**, create `Pizero Inbox` with **Default rule chain**
+   set to **Pizero Public Messages**. Under **Devices**, create a device named
+   `Pizero Message Inbox` using that profile. Keep this device private.
+   Use these exact names because the decoder and filter check them.
+
+### Connect the form
+
+1. Open **Integrations > Add integration**. Choose **HTTP**, name it
+   `Pizero Public Inbox`, enable the integration and turn off
+   **Allow create devices or assets**. The inbox device already exists.
+2. Under **Uplink data converter**, choose **Create new** and **TBEL**.
+   Replace the entire sample decoder body with the contents of
+   [pizero_bikecomputer_uplink.tbel][decoder]. Skip the downlink converter.
+3. On **Connection**, keep the HTTPS base URL for your region, leave
+   **Execute remotely** and **Headers filter** off, and keep the default
+   HTTP 204 response. Click **Add**. Open the saved integration and copy
+   **HTTP endpoint URL**. It ends in `/api/v1/integrations/http/<UUID>`.
+4. Open your dashboard in **Edit mode**. Hover over **Send a message**,
+   select its pencil icon, and paste the full URL in **Appearance > HTTP
+   integration URL**. Select **Apply**, close the widget panel, and click
+   **Save** on the dashboard. Reload and check the setting. Visitors only
+   fill in **Name** and **Message**.
+5. [Test the form](#test-dashboard-messages) before sharing. Configure
+   [public access](#public-sharing) separately when you are ready.
+
+**Treat the endpoint as public.** Anyone who can read the widget settings
+or inspect a submission can reuse the URL outside the dashboard. Never put a
+device token, account credential or private header in this field. Keep your
+configured dashboard export private. Share the blank template in this repo.
+
+The [HTTP integration](https://thingsboard.io/docs/paas/user-guide/integrations/http/)
+accepts requests before it checks the decoder and notification rules. The
+decoder chooses the inbox and accepts only the message fields. The sender
+cannot choose a device or recipient. The
+[deduplication node](https://thingsboard.io/docs/paas/reference/rule-engine/nodes/transformation/deduplication/)
+waits three seconds and forwards only the first valid message in that window
+across **all visitors**, even if their messages differ. This reduces repeated
+notifications. Direct requests still count against Cloud quotas.
+
+To stop submissions, disable **Pizero Public Inbox** in **Integrations**.
+Making a dashboard private alone leaves a previously copied endpoint usable.
+To restore signed-in sending, clear the widget URL and configure the REST route
+above. Replacing a disclosed endpoint requires updating all widgets using it.
+
+## Test dashboard messages
+
+Sign in and send a unique short message once. Allow a few seconds, then check
+**Notifications > Inbox** for the exact text. For a public dashboard, open its
+**Public link** in a private browser window with no Cloud login and repeat
+with a different message. Wait more than three seconds between submissions.
+
+| Result | Meaning or next check |
+|---|---|
+| **Accepted** | HTTP 204 or 200. The integration accepted the request. Check the rider's Inbox for actual delivery. |
+| **Accepted** but missing notification | Check the three-second window, converter events, exact device and profile names, default chain, filter and notification recipients. |
+| **Check inbox URL** or **Send failed** | Verify the full North America or Europe Cloud endpoint, integration status and header settings. A public viewer using the blank REST configuration may see HTTP 404. |
+| **Delivery unknown** | Network failure or timeout. Check the Inbox before retrying to avoid duplicates. |
+| **Sent** | The signed-in REST chain replied. If it times out, check the root REST link and **Return send result**. |
+| Inbox works but no phone alert | Check the template's **Mobile app** channel, the app's account and region, and phone notification permissions. |
+
+For Android forwarding, also allow ThingsBoard Cloud notifications in Gadgetbridge.
+
+### Message fields
 
 The dashboard composer contains two input fields:
 
-- **Name** is optional and limited to 64 characters. If it is empty,
-  `ThingsBoard` is used as the notification title. Its value is retained after
-  a successful send.
+- **Name** is optional and limited to 64 characters. The public route uses
+  `Ride - <name>` or `Ride - Guest`. Names are unverified. The signed-in
+  route uses the name or `ThingsBoard`. The form retains the name.
 - **Message** is required and limited to 500 characters. It is cleared after a
   successful send.
 
@@ -273,28 +436,22 @@ for Gadgetbridge HTTP so MQTT fallback remains possible.
 2. If the HTTP request is unavailable or fails, it falls back to ThingsBoard
    MQTT through Bluetooth tethering.
 
-The device access token is used for both paths. It must never be written to
-logs.
+Both Cloud connections use the same device access token and the
+[endpoints for your region](#find-your-cloud-server). Keep the token out of logs.
 
 ### Dashboard messages
 
-The message composer does not send through the bikecomputer device token. It
-uses the signed-in ThingsBoard user's web session:
+With a URL configured, the composer uses HTTP Integration for every sender
+and omits browser credentials. With an empty URL it uses the signed-in Cloud
+session. Neither route uses the bikecomputer token.
 
 ```text
-Dashboard message composer
-  -> POST /api/rule-engine/
-  -> Root Rule Chain
-  -> Pizero Bikecomputer Notifications
-  -> ThingsBoard Live mobile notification
-  -> Android notification
-  -> Gadgetbridge notification forwarding
-```
+HTTP Integration -> Pizero Message Inbox -> Pizero Public Messages
+Signed-in POST /api/rule-engine/ -> Root Rule Chain -> Pizero Bikecomputer Notifications
 
-The notification target determines which ThingsBoard users receive the
-message. The optional **Name** becomes the notification title; if it is empty,
-`ThingsBoard` is used. **Message** becomes the notification body. An empty
-message cannot be sent.
+Both routes -> rider's Web Inbox and ThingsBoard Cloud mobile notification
+            -> optional Gadgetbridge forwarding on Android
+```
 
 ## Map behavior and customization
 
@@ -321,12 +478,23 @@ To change these settings, edit the **Route Map** widget:
 
 ## Public sharing
 
-To share Live Track with another person, use ThingsBoard's dashboard sharing
-or public-dashboard function. Depending on the ThingsBoard release and tenant
-settings, the associated device may also need public access.
+A public ride dashboard can expose your location, track, course and health
+metrics. Review the entire dashboard and group before making them public.
+For messages alone, create a separate dashboard with just **Message composer**,
+set the same HTTP integration URL, and omit ride widgets and device aliases.
 
-Making the dashboard public exposes the ride values, recorded locations, and
-loaded course to anyone with access to the public URL. Confirm that this is
-acceptable before enabling it.
+1. In **Dashboards > Groups**, create a group containing only the intended
+   dashboard. Check its membership, then choose **Make public** for that group.
+2. Open the dashboard details and copy **Public link**. Test it while signed out.
+   Ride widgets may need their own device sharing permissions. The message form
+   works without sharing either device.
+3. Choose **Make private** on the group to withdraw access. Disable the
+   integration as well if you want to stop incoming messages.
 
 [Back to software_installation.md](software_installation.md)
+
+[dashboard-json]: ../dashboards/pizero_bikecomputer.json
+[widgets-json]: ../dashboards/pizero_bikecomputer_widgets.json
+[rule-chain-json]: ../dashboards/pizero_bikecomputer_rule_chain.json
+[public-json]: ../dashboards/pizero_bikecomputer_public_rule_chain.json
+[decoder]: ../dashboards/pizero_bikecomputer_uplink.tbel
