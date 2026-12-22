@@ -7,6 +7,7 @@ from html import escape
 from math import degrees
 
 from modules.app_logger import app_logger
+from modules.logger.mag_calibration import format_mag_calibration_feedback
 import modules.qt._qt_ver as _qt_ver
 
 _qt_ver.QtMode = "QtWidgets"
@@ -165,6 +166,7 @@ class GUI_PyQt(GUI_Qt_Base):
     # for dialog
     display_dialog = False
     _mag_calibration_dialog_active = False
+    _shown_mag_calibration_result = None
     _motion_calibration_dialog = None
     _axis_diagnostics_session = None
 
@@ -899,20 +901,33 @@ class GUI_PyQt(GUI_Qt_Base):
             self._enqueue_msg({"mag_calibration": True})
 
     def finish_mag_calibration(self):
+        self._mag_calibration_dialog_active = False
         sensor_i2c = self.sensor.sensor_i2c
         if sensor_i2c.do_mag_calibration:
             sensor_i2c.update_mag_calibration_state(show_popup=False)
+        self._show_mag_calibration_feedback()
+
+    def _show_mag_calibration_feedback(self):
+        result = self.sensor.sensor_i2c.last_mag_calibration_result
+        if result is None or result is self._shown_mag_calibration_result:
+            return
+        self._shown_mag_calibration_result = result
+        feedback = format_mag_calibration_feedback(result.get("quality_check"))
+        if feedback:
+            title, message, sound = feedback
+            self.show_popup_multiline(title, message, timeout=8, buzzer_sound=sound)
+        elif result["status"] == "timeout":
+            self.show_popup("[MAG] calibration finished (5 min limit)", 5)
 
     def mag_calibration_timed_out(self):
         self.signal_mag_calibration_timed_out.emit()
 
     def mag_calibration_timed_out_internal(self):
-        if not self._mag_calibration_dialog_active:
-            return
-        # The sensor already applied the result; closing must not cancel it.
-        self._mag_calibration_dialog_active = False
-        self.delete_popup()
-        self.show_popup("[MAG] calibration finished (5 min limit)", 5)
+        if self._mag_calibration_dialog_active:
+            # The sensor already finished; closing must not cancel it.
+            self._mag_calibration_dialog_active = False
+            self.delete_popup()
+        self._show_mag_calibration_feedback()
 
     def axis_diagnostics(self):
         if not self.display_dialog:

@@ -22,7 +22,11 @@ except ModuleNotFoundError:
 
 from modules.app_logger import app_logger
 from modules.helper.state import RIDING_ROLL_AUTO_STATUS
-from modules.logger.mag_calibration import MagCalibrationLog
+from modules.logger.mag_calibration import (
+    MagCalibrationLog,
+    format_mag_calibration_feedback,
+    mag_calibration_vector,
+)
 from modules.sensor.imu_axis_diagnostics import AxisTest
 from modules.sensor.motion_state import MOTION_EVENT_WINDOW_MS, MotionState, MotionWindow
 from modules.utils.sensor_samples import AccelerationSample, MagneticSample, TemperatureSample
@@ -179,6 +183,7 @@ class SensorIMU:
         self.sensor_label = {"MAG": "", "GYRO": ""}
         self.values.update(fixed_pitch=0.0, fixed_roll=0.0)
         self.mag_calibration_log = None
+        self.last_mag_calibration_result = None
         self._mag_calibration_writes = set()
         self._mag_declination_pending = True
         self._geomagnetic_model = None
@@ -193,8 +198,13 @@ class SensorIMU:
         if self.host_gyro_bias is not None:
             self._restore_gyro_bias()
 
-    def _restore_mag_calibration(self):
+    def _reset_mag_parameters(self):
         self.mag_calib_ready = False
+        self.values["mag_center"] = np.zeros(3)
+        self.values["mag_scale"] = np.ones(3)
+
+    def _restore_mag_calibration(self):
+        self._reset_mag_parameters()
         for k in ("mag_min", "mag_max"):
             self.values_mod[k] = self.config.state.get_value(
                 f"{k}_{self.sensor_label['MAG']}", None
@@ -416,13 +426,14 @@ class SensorIMU:
         while (task := getattr(self, "_riding_roll_save_task", None)) is not None:
             await asyncio.gather(task, return_exceptions=True)
 
-    def invalidate_motion_basis(self, *, reset=False):
+    def invalidate_motion_basis(self, *, reset=False, advance_epoch=True):
         if reset:
             self.reset_motion()
         else:
             self._clear_heading_observations()
             self._native_gyro_seq = 0
-        self.magnetic_heading_calibration_epoch += 1
+        if advance_epoch:
+            self.magnetic_heading_calibration_epoch += 1
 
     def _publish_temperature(self, source, sensor, sample: TemperatureSample | None):
         if source == "imu":
@@ -770,8 +781,8 @@ class SensorIMU:
     def mag_calibration_metadata(self):
         metadata = {
             "board": self.config.G_BOARD_TYPE,
-            "mag_min_before": self._mag_calibration_vector(self.values_mod["mag_min"]),
-            "mag_max_before": self._mag_calibration_vector(self.values_mod["mag_max"]),
+            "mag_min_before": mag_calibration_vector(self.values_mod["mag_min"]),
+            "mag_max_before": mag_calibration_vector(self.values_mod["mag_max"]),
             "fixed_pitch_rad": self.values["fixed_pitch"],
             "fixed_roll_rad": self.values["fixed_roll"],
         }
@@ -799,13 +810,23 @@ class SensorIMU:
             metadata["geomagnetic_model"] = self._geomagnetic_model
         return metadata
 
-    @staticmethod
-    def _mag_calibration_vector(vector):
-        return None if vector is None else np.asarray(vector).tolist()
+    def _reset_mag_calibration_motion(self, capture, *, applied=False):
+        # Flush pending samples, including the UART queues. SensorCore treats an
+        # epoch change as a request to discard the learned heading correction.
+        keep_epoch = not applied and (
+            capture.metadata["mag_min_before"] is not None
+            or "magnetic_heading_correction" in self.config.state.values
+        )
+        self.invalidate_motion_basis(advance_epoch=not keep_epoch)
+        self._reset_motion_event_window(after_s=monotonic())
+        self._reset_motion_history()
 
     def update_mag_calibration_state(self, show_popup=True):
+        feedback = None
         if self.do_mag_calibration:
-            self.finish_mag_calibration()
+            result = self.finish_mag_calibration()
+            if show_popup and result is not None:
+                feedback = format_mag_calibration_feedback(result.get("quality_check"))
             msg = "[MAG] calibration stopped"
         elif self.do_stationary_calibration or not self.can_calibrate_mag:
             msg = "[MAG] calibration unavailable"
@@ -813,18 +834,20 @@ class SensorIMU:
             self.mag_calibration_log = MagCalibrationLog(
                 self.mag_calibration_metadata()
             )
-            self.mag_calib_ready = False
-            self.invalidate_motion_basis()
+            self._reset_mag_parameters()
+            self._reset_mag_calibration_motion(self.mag_calibration_log)
             self.values_mod.update(mag_min=None, mag_max=None)
-            self.values["mag_center"] = np.zeros(3)
-            self.values["mag_scale"] = np.ones(3)
-            self._reset_motion_event_window(after_s=monotonic())
-            self._reset_motion_history()
             self.mag_calibration_started()
             msg = "[MAG] calibration started"
 
         if show_popup and self.config.gui is not None:
-            self.config.gui.show_popup(msg, 5)
+            if feedback:
+                title, message, sound = feedback
+                self.config.gui.show_popup_multiline(
+                    title, message, timeout=8, buzzer_sound=sound
+                )
+            else:
+                self.config.gui.show_popup(msg, 5)
         app_logger.info(msg)
 
     def mag_calibration_started(self):
@@ -840,72 +863,89 @@ class SensorIMU:
         capture.close()
         self.mag_calibration_log = None
         self.mag_calibration_stopped()
-        self._reset_motion_event_window(after_s=monotonic())
-        self._reset_motion_history()
-        self.invalidate_motion_basis()
 
         minimum = self.values_mod["mag_min"]
         maximum = self.values_mod["mag_max"]
         has_samples = minimum is not None and maximum is not None
         # A timeout ends a forgotten calibration like Finish.
-        applied = status in ("finished", "timeout") and has_samples
+        applied = False
         magnetic_result = {}
-        if applied:
+        center = self.values["mag_center"] if has_samples else None
+        scale = self.values["mag_scale"] if has_samples else None
+        if status in ("finished", "timeout"):
             extrema, magnetic_result = capture.analyze_magnetic(minimum, maximum)
+            quality = magnetic_result["quality_check"]
+            applied = has_samples and quality["verdict"] != "reject"
+            if quality["reasons"]:
+                app_logger.warning(
+                    "[MAG] calibration %s (%s): %s",
+                    quality["verdict"],
+                    quality["center_source"],
+                    ", ".join(quality["reasons"]),
+                )
             if extrema is not None:
                 minimum, maximum = extrema
-                self.values_mod.update(mag_min=minimum, mag_max=maximum)
-                self.calc_mag_scales()
+                if applied:
+                    self.values_mod.update(mag_min=minimum, mag_max=maximum)
+                    self.calc_mag_scales()
+                    center, scale = self.values["mag_center"], self.values["mag_scale"]
+                else:
+                    center, scale = self._mag_parameters(minimum, maximum)
         result = {
             "status": status,
             "applied": applied,
-            "mag_min": self._mag_calibration_vector(minimum),
-            "mag_max": self._mag_calibration_vector(maximum),
-            "mag_center": self.values["mag_center"].tolist() if has_samples else None,
-            "mag_scale": self.values["mag_scale"].tolist() if has_samples else None,
+            "mag_min": mag_calibration_vector(minimum),
+            "mag_max": mag_calibration_vector(maximum),
+            "mag_center": mag_calibration_vector(center),
+            "mag_scale": mag_calibration_vector(scale),
             **magnetic_result,
         }
-        state = self.config.state
+        self.last_mag_calibration_result = result
+        self._reset_mag_calibration_motion(capture, applied=applied)
         if applied:
-            state.values[f"mag_min_{self.sensor_label['MAG']}"] = minimum
-            state.values[f"mag_max_{self.sensor_label['MAG']}"] = maximum
-            state.values.pop("magnetic_heading_correction", None)
-            if self.imu_db is not None and self.imu_db.active:
-                self.imu_db.event(
-                    "mag_calibration",
-                    minimum=minimum,
-                    maximum=maximum,
-                    center=self.values["mag_center"],
-                    scale=self.values["mag_scale"],
-                )
+            self._apply_mag_calibration(minimum, maximum)
         else:
             for key in ("mag_min", "mag_max"):
                 old = capture.metadata[f"{key}_before"]
                 self.values_mod[key] = None if old is None else np.asarray(old)
-            self.mag_calib_ready = False
-            self.values["mag_center"] = np.zeros(3)
-            self.values["mag_scale"] = np.ones(3)
+            self._reset_mag_parameters()
             self.calc_mag_scales()
 
-        task = asyncio.create_task(
-            self._write_mag_calibration(capture, result, applied)
-        )
+        task = asyncio.create_task(self._write_mag_calibration(capture, result))
         self._mag_calibration_writes.add(task)
         task.add_done_callback(self._mag_calibration_writes.discard)
         if status == "timeout":
-            app_logger.info("[MAG] calibration finished by the %d s limit", _MAG_CALIBRATION_TIMEOUT_S)
+            app_logger.info(
+                "[MAG] calibration finished by the %d s limit",
+                _MAG_CALIBRATION_TIMEOUT_S,
+            )
             completed = getattr(self.config.gui, "mag_calibration_timed_out", None)
             if completed is not None:
                 completed()
+        return result
 
-    async def _write_mag_calibration(self, capture, result, applied):
+    def _apply_mag_calibration(self, minimum, maximum):
+        state = self.config.state
+        state.values[f"mag_min_{self.sensor_label['MAG']}"] = minimum
+        state.values[f"mag_max_{self.sensor_label['MAG']}"] = maximum
+        state.values.pop("magnetic_heading_correction", None)
+        if self.imu_db is not None and self.imu_db.active:
+            self.imu_db.event(
+                "mag_calibration",
+                minimum=minimum,
+                maximum=maximum,
+                center=self.values["mag_center"],
+                scale=self.values["mag_scale"],
+            )
+
+    async def _write_mag_calibration(self, capture, result):
         try:
             path = await asyncio.to_thread(capture.write, result)
         except (OSError, TypeError, ValueError, np.linalg.LinAlgError):
             app_logger.exception("[MAG] calibration log write failed")
         else:
             app_logger.info("[MAG] calibration log: %s", path)
-        if applied:
+        if result["applied"]:
             try:
                 await asyncio.to_thread(self.config.state.write)
             except OSError:
@@ -1359,21 +1399,23 @@ class SensorIMU:
         if minimum is None or maximum is None:
             return
 
-        self.values["mag_center"] = (maximum + minimum) / 2
-        axis = (maximum - minimum) / 2
-        if np.any(np.isnan(axis)):
-            self.mag_calib_ready = False
-            return
+        center, scale = self._mag_parameters(minimum, maximum)
+        self.values["mag_center"] = center
+        self.mag_calib_ready = scale is not None
+        if self.mag_calib_ready:
+            self.values["mag_scale"] = scale
 
+    @staticmethod
+    def _mag_parameters(minimum, maximum):
+        center = (maximum + minimum) / 2
+        axis = (maximum - minimum) / 2
         positive_axis = axis > 0
-        if not np.any(positive_axis):
-            self.mag_calib_ready = False
-            return
+        if np.any(np.isnan(axis)) or not np.any(positive_axis):
+            return center, None
 
         mag_scale = np.ones(3)
         mag_scale[positive_axis] = np.mean(axis[positive_axis]) / axis[positive_axis]
-        self.values["mag_scale"] = mag_scale
-        self.mag_calib_ready = True
+        return center, mag_scale
 
     def update_mag_calibration(self, mag_sample):
         pre_min = self.values_mod["mag_min"]

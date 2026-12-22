@@ -510,8 +510,8 @@ class SensorUARTBridge(SensorI2C):
             self.bridge.drain("bmm150")
         self._previous_imu = None
 
-    def invalidate_motion_basis(self, *, reset=False):
-        super().invalidate_motion_basis(reset=reset)
+    def invalidate_motion_basis(self, *, reset=False, advance_epoch=True):
+        super().invalidate_motion_basis(reset=reset, advance_epoch=advance_epoch)
         self._discard_bridge_motion()
         self._heading_yaw.reset(physical=True)
 

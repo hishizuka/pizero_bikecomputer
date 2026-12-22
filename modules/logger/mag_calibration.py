@@ -20,6 +20,18 @@ _OUTLIER_SIGMA_MULTIPLIER = 6
 _OUTLIER_PADDING_S = 1.0
 _OUTLIER_MIN_THRESHOLD_UT = 2.0
 _MAD_TO_SIGMA = 1.4826
+_QUALITY_MIN_SAMPLES = 30
+_QUALITY_MIN_RADIUS_UT = 15.0
+_QUALITY_MAX_RADIUS_UT = 90.0
+_QUALITY_MIN_HALF_WIDTH_UT = 15.0
+_QUALITY_MIN_HALF_OVER_RADIUS = 0.70
+_QUALITY_MAX_AXIS_RATIO = 1.50
+_QUALITY_MIN_AXIS_SPAN_P5_P95 = 1.15
+_QUALITY_MAX_POST_SIGMA_UT = 6.0
+_QUALITY_MAX_EXCLUDED_FRACTION = 0.40
+_QUALITY_MAX_CENTER_DIFF_3D_UT = 10.0
+_QUALITY_WARN_CENTER_DIFF_XY_UT = 4.5
+_QUALITY_WARN_POST_SIGMA_UT = 4.0
 
 
 def _sphere(points):
@@ -120,6 +132,170 @@ def magnetic_outlier_rejection(points, received_s):
     return excluded, quality
 
 
+def mag_calibration_vector(vector):
+    return None if vector is None else np.asarray(vector).tolist()
+
+
+def _finite_float(value):
+    return float(value) if value is not None and isfinite(value) else None
+
+
+def _mag_calibration_verdict(metrics, fit_valid):
+    reject = []
+    radius = metrics["sphere_radius_ut"]
+    sigma = metrics["post_sigma_ut"]
+    fraction = metrics["excluded_fraction"]
+    half = metrics["min_half_ut"]
+    ratio = metrics["axis_ratio"]
+    half_over_radius = metrics["min_half_over_radius"]
+    span = metrics["min_axis_span_p5_p95"]
+    diff_3d = metrics["center_diff_3d_ut"]
+    if metrics["remaining_count"] < _QUALITY_MIN_SAMPLES:
+        reject.append("too_few_samples")
+    if not fit_valid:
+        reject.append("sphere_fit_failed")
+    if (
+        radius is not None
+        and not _QUALITY_MIN_RADIUS_UT <= radius <= _QUALITY_MAX_RADIUS_UT
+    ):
+        reject.append("invalid_field_strength")
+    if (
+        half is None
+        or half < _QUALITY_MIN_HALF_WIDTH_UT
+        or ratio is None
+        or ratio > _QUALITY_MAX_AXIS_RATIO
+        or (
+            half_over_radius is not None
+            and half_over_radius < _QUALITY_MIN_HALF_OVER_RADIUS
+        )
+        or (span is not None and span < _QUALITY_MIN_AXIS_SPAN_P5_P95)
+    ):
+        reject.append("poor_3d_coverage")
+    if (
+        (sigma is not None and sigma > _QUALITY_MAX_POST_SIGMA_UT)
+        or fraction is None
+        or fraction > _QUALITY_MAX_EXCLUDED_FRACTION
+    ):
+        reject.append("magnetic_interference")
+    if diff_3d is not None and diff_3d > _QUALITY_MAX_CENTER_DIFF_3D_UT:
+        reject.append("center_mismatch")
+    if reject:
+        return "reject", reject
+
+    warn = []
+    if metrics["center_diff_xy_ut"] > _QUALITY_WARN_CENTER_DIFF_XY_UT:
+        warn.append("center_skew")
+    if sigma > _QUALITY_WARN_POST_SIGMA_UT:
+        warn.append("high_residual")
+    return ("warn" if warn else "ok"), warn
+
+
+def evaluate_mag_calibration_quality(
+    remaining_points_tf,
+    minimum,
+    maximum,
+    sphere_center_tf,
+    sphere_radius_ut,
+    excluded_fraction,
+):
+    """Check the candidate extrema against the original robust fit in bike axes."""
+    count = len(remaining_points_tf)
+    radius = _finite_float(sphere_radius_ut)
+    fit_valid = (
+        radius is not None
+        and sphere_center_tf is not None
+        and np.isfinite(sphere_center_tf).all()
+    )
+    min_half = max_half = ratio = half_over_radius = None
+    span = sigma = diff_xy = diff_3d = None
+    if minimum is not None and maximum is not None:
+        minimum, maximum = np.asarray(minimum), np.asarray(maximum)
+        half = (maximum - minimum) / 2
+        min_half, max_half = half.min(), half.max()
+        if min_half > 0:
+            ratio = max_half / min_half
+    if fit_valid and radius > 0 and count:
+        if min_half is not None:
+            half_over_radius = min_half / radius
+            delta = (maximum + minimum) / 2 - sphere_center_tf
+            diff_xy = np.hypot(delta[0], delta[1])
+            diff_3d = np.linalg.norm(delta)
+        rel = np.asarray(remaining_points_tf) - sphere_center_tf
+        dists = np.linalg.norm(rel, axis=1)
+        sigma = _MAD_TO_SIGMA * np.median(np.abs(dists - np.median(dists)))
+        nonzero = dists > 0
+        span = 0.0
+        if nonzero.any():
+            unit = rel[nonzero] / dists[nonzero, None]
+            low, high = np.percentile(unit, (5, 95), axis=0)
+            span = (high - low).min()
+
+    metrics = {
+        "remaining_count": count,
+        "excluded_fraction": _finite_float(excluded_fraction),
+        "sphere_radius_ut": radius,
+        "post_sigma_ut": _finite_float(sigma),
+        "min_half_ut": _finite_float(min_half),
+        "max_half_ut": _finite_float(max_half),
+        "axis_ratio": _finite_float(ratio),
+        "min_half_over_radius": _finite_float(half_over_radius),
+        "min_axis_span_p5_p95": _finite_float(span),
+        "center_diff_xy_ut": _finite_float(diff_xy),
+        "center_diff_3d_ut": _finite_float(diff_3d),
+    }
+    verdict, reasons = _mag_calibration_verdict(metrics, fit_valid)
+    center_source = (
+        "sphere_fallback"
+        if verdict == "warn" and "center_skew" in reasons
+        else "minmax"
+    )
+    return {
+        "verdict": verdict,
+        "reasons": reasons,
+        "center_source": center_source,
+        "metrics": metrics,
+    }
+
+
+def format_mag_calibration_feedback(quality_check):
+    """Return the popup title, message and sound for a non-silent verdict."""
+    if not quality_check or quality_check["verdict"] == "ok":
+        return None
+    metrics = quality_check["metrics"]
+    reasons = quality_check["reasons"]
+    if quality_check["verdict"] == "warn":
+        if "center_skew" in reasons:
+            detail = f"offset {metrics['center_diff_xy_ut']:.1f} uT"
+            if quality_check.get("center_source") == "sphere_fallback":
+                return (
+                    "[MAG] calibration adjusted",
+                    f"Sphere center used ({detail}). Redo optional.",
+                    "beep",
+                )
+        else:
+            detail = f"residual {metrics['post_sigma_ut']:.1f} uT"
+        return (
+            "[MAG] calibration skew",
+            f"Applied ({detail}). Redo recommended.",
+            "beep",
+        )
+    radius = metrics["sphere_radius_ut"]
+    descriptions = {
+        "too_few_samples": "too few samples",
+        "invalid_field_strength": (
+            "move bike in 3D"
+            if radius is not None and radius < _QUALITY_MIN_RADIUS_UT
+            else "magnetic field error"
+        ),
+        "sphere_fit_failed": "move bike in 3D",
+        "poor_3d_coverage": "low 3D coverage",
+        "magnetic_interference": "magnetic interference",
+        "center_mismatch": "unbalanced rotation",
+    }
+    reason = next(text for key, text in descriptions.items() if key in reasons)
+    return "[MAG] calibration rejected", f"Previous kept. Redo: {reason}", "alert"
+
+
 def _quality(rows, model, result):
     grouped = defaultdict(list)
     for sensor_ns, _, sensor, kind, _, v1, v2, v3 in rows:
@@ -208,30 +384,43 @@ class MagCalibrationLog:
             (row for row in self._rows if row[2:4] == (magnetic_input, "sample")),
             key=lambda row: row[1],
         )
-        points = np.asarray([row[5:] for row in samples], dtype=float)
+        points = np.asarray([row[5:] for row in samples], dtype=float).reshape(-1, 3)
         received_s = np.asarray([row[1] for row in samples]) - self.started_s
         excluded, result = magnetic_outlier_rejection(points, received_s)
 
+        matrix = np.asarray(self.metadata["mag_axes"]["matrix"], dtype=float)
+        remaining_tf = points[~excluded] @ matrix.T
         extrema = None
         minimum, maximum = live_min, live_max
         if np.any(excluded) and not np.all(excluded):
-            matrix = np.asarray(self.metadata["mag_axes"]["matrix"])
-            remaining = points[~excluded] @ matrix.T
-            minimum = remaining.min(axis=0)
-            maximum = remaining.max(axis=0)
+            minimum = remaining_tf.min(axis=0)
+            maximum = remaining_tf.max(axis=0)
             extrema = minimum, maximum
 
-        result["outlier_rejection"].update(
-            mag_min_live=None if live_min is None else np.asarray(live_min).tolist(),
-            mag_max_live=None if live_max is None else np.asarray(live_max).tolist(),
-            mag_min_filtered=None if minimum is None else np.asarray(minimum).tolist(),
-            mag_max_filtered=None if maximum is None else np.asarray(maximum).tolist(),
-            half_widths_ut=(
-                ((np.asarray(maximum) - minimum) / 2).tolist()
-                if minimum is not None and maximum is not None
-                else None
-            ),
+        center = result.get("sphere_center_ut")
+        sphere_center_tf = matrix @ center if center is not None else None
+        quality = evaluate_mag_calibration_quality(
+            remaining_tf,
+            minimum,
+            maximum,
+            sphere_center_tf,
+            result.get("sphere_radius_ut"),
+            result["outlier_rejection"]["excluded_fraction"],
         )
+        result["quality_check"] = quality
+        half = None
+        if minimum is not None and maximum is not None:
+            half = (np.asarray(maximum) - minimum) / 2
+        result["outlier_rejection"].update(
+            mag_min_live=mag_calibration_vector(live_min),
+            mag_max_live=mag_calibration_vector(live_max),
+            mag_min_filtered=mag_calibration_vector(minimum),
+            mag_max_filtered=mag_calibration_vector(maximum),
+            half_widths_ut=mag_calibration_vector(half),
+        )
+        if quality["center_source"] == "sphere_fallback":
+            # Preserve the filtered half-widths and shift only the applied center.
+            extrema = sphere_center_tf - half, sphere_center_tf + half
         return extrema, result
 
     def write(self, result):
