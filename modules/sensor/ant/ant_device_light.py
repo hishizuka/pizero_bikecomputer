@@ -25,8 +25,8 @@ class ANT_Device_Light(ant_device.ANT_Device):
         "transmission_type": 0x00,
         "channel_type": 0x00,  # Channel.Type.BIDIRECTIONAL_RECEIVE,
     }
-    metadata_pages = (0x50, 0x51, 0x13)
-    battery_page = 0x13
+    # Keep page 0x13 receive-only. Requesting it can freeze the SR mini radar.
+    metadata_pages = (0x50, 0x51)
     # Bike Lights profile Rev 2.0 (section 5.4.1) suggests retrying a command
     # (using the same sequence number) if the sequence number in Data Page 1
     # does not match the sequence number that was sent.
@@ -119,11 +119,12 @@ class ANT_Device_Light(ant_device.ANT_Device):
     async def send_worker(self):
         while True:
             item = await self.send_queue.get()
-            if item is None:
-                self.send_queue.task_done()
-                break
             try:
+                if item is None:
+                    return
                 if not isinstance(item, _PendingSetting):
+                    if self._invalidated:
+                        continue
                     sent = await self.send_acknowledged(item)
                     if not sent and not self._closing and self.is_transport_available():
                         app_logger.error(
@@ -288,21 +289,8 @@ class ANT_Device_Light(ant_device.ANT_Device):
             ],
         )
 
-    def build_page_request(self, page, descriptor1=0xFF, descriptor2=0xFF):
-        request = super().build_page_request(page, descriptor1, descriptor2)
-        # Common pages have no light index (Bike Lights 7.22.3.1).
-        if page == self.battery_page:
-            request[1] = self._light_index
-        return request
-
-    async def request_battery_status(self):
-        if self._closing or not self.is_transport_available():
-            return False
-        self._queue_send(self.build_page_request(self.battery_page))
-        return True
-
     async def request_device_information(self):
-        if self._closing or not self.is_transport_available():
+        if self._closing or self._invalidated or not self.is_transport_available():
             return False
         for page in self.metadata_pages:
             self._queue_send(self.build_page_request(page))
