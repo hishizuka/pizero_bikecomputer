@@ -626,6 +626,8 @@ class Button_Config:
         if getattr(gui, "stack_widget", None) is None:
             return
         stack_index = gui.stack_widget.currentIndex()
+        if stack_index < 1:  # Splash screen or empty stack
+            return
         dialog_active = gui.dialog_exists()
 
         if dialog_active:

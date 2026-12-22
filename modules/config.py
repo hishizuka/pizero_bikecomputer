@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import copy
+import inspect
 import logging
 import os
 import shutil
@@ -939,7 +940,9 @@ class Config:
 
         # gui
         await self.gui.set_boot_status("initialize screens...")
-        self.gui.delay_init()
+        screens = self.gui.delay_init()
+        if inspect.isawaitable(screens):
+            await screens
         self.rain_alert.start()
 
         if self.G_HEADLESS:

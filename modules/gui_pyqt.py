@@ -123,6 +123,8 @@ class DualDisplayWidget(QtWidgets.QWidget):
 
 
 class GUI_PyQt(GUI_Qt_Base):
+    _MENU_BATCH_SIZE = 4
+
     main_window = None
 
     stack_widget = None
@@ -164,6 +166,7 @@ class GUI_PyQt(GUI_Qt_Base):
     signal_tb_message = Signal(str, str, bool)
 
     # for dialog
+    _dialog = None
     display_dialog = False
     _mag_calibration_dialog_active = False
     _shown_mag_calibration_result = None
@@ -180,6 +183,8 @@ class GUI_PyQt(GUI_Qt_Base):
         super().__init__(config)
 
     def init_window(self):
+        self.msg_queue = asyncio.Queue()
+        self.msg_event = asyncio.Event()
         self.app = qasync.QApplication(sys.argv)
         self.config.qt_platform = self.app.platformName()
         self.touch_enabled = True
@@ -249,18 +254,20 @@ class GUI_PyQt(GUI_Qt_Base):
             widget.setFont(widget.font())
 
     def check_resolution(self):
-        if self.main_window.width() >= self.main_window.height():
-            self.horizontal = True
-        else:
-            self.horizontal = False
+        self.horizontal = self.main_window.width() >= self.main_window.height()
 
     async def set_boot_status(self, text):
         self.signal_boot_status.emit(text)
         self.draw_display(direct_update=True)
         await asyncio.sleep(0.01)
 
-    def delay_init(self):
-        asyncio.create_task(super().delay_init())
+    async def _init_checkpoint(self):
+        await asyncio.sleep(0)
+        # A native close event can run while the splash is still visible.
+        if self._quit_requested:
+            raise asyncio.CancelledError
+
+    async def delay_init(self):
         qzss_dcr_supported = bool(
             getattr(self.sensor.sensor_gps, "supports_qzss_dcr", False)
         )
@@ -275,55 +282,24 @@ class GUI_PyQt(GUI_Qt_Base):
 
         with timers[0]:
             self.add_font()
-
-            # physical button
-            self.signal_next_button.connect(self.scroll)
-            self.signal_prev_button.connect(self.scroll)
-            self.signal_menu_button.connect(self.change_menu_page)
-            self.signal_menu_back_button.connect(self.change_menu_back)
-            # other
-            self.signal_get_screenshot.connect(self.screenshot)
-            self.signal_multiscan.connect(self.multiscan_internal)
-            self.signal_calib_mag.connect(self.signal_calib_mag_internal)
-            self.signal_calib_motion.connect(self.signal_calib_motion_internal)
-            self.signal_motion_calibration_completed.connect(
-                self.motion_calibration_completed_internal
-            )
-            self.signal_mag_calibration_timed_out.connect(
-                self.mag_calibration_timed_out_internal
-            )
-
-            self.signal_start_and_stop_manual.connect(
-                self.start_and_stop_manual_internal
-            )
-            self.signal_count_laps.connect(self.count_laps_internal)
-            self.signal_reset_count.connect(self.reset_count_internal)
-
-            self.signal_change_overlay.connect(self.change_map_overlays_internal)
-            self.signal_overlay_prev_time.connect(self.map_overlay_prev_time_internal)
-            self.signal_overlay_next_time.connect(self.map_overlay_next_time_internal)
-
-            self.signal_turn_on_off_light.connect(self.turn_on_off_light_internal)
-            self.signal_tb_message.connect(self.popup_tb_message_internal)
-
-            self.msg_queue = asyncio.Queue()
-            self.msg_event = asyncio.Event()
-            asyncio.create_task(self.msg_worker())
-
-            # Cached dialog for popup messages
+            # Create the hidden dialog before page widgets (e.g. GpuMapWidget)
+            # connect to its changed signal during construction.
             self._dialog = CachedDialog(
                 self.stack_widget,
                 self.main_window,
                 QT_PE_WIDGET,
                 dual_mode=bool(self.config.G_DUAL_DISPLAY_MODE),
             )
+            self._dialog.background.hide()
 
+        await self._init_checkpoint()
         with timers[1]:
             import modules.pyqt.graph.pyqt_map as pyqt_map
             import modules.pyqt.graph.pyqt_course_profile as pyqt_course_profile
             import modules.pyqt.graph.pyqt_value_graph as pyqt_value_graph
             from modules.pyqt.pyqt_values_widget import ValuesWidget
 
+            await self._init_checkpoint()
             from modules.pyqt.menu.pyqt_menu_widget import (
                 TopMenuWidget,
                 ConnectivityMenuWidget,
@@ -363,6 +339,7 @@ class GUI_PyQt(GUI_Qt_Base):
                 ANTListWidget,
                 BLEListWidget,
             )
+            await self._init_checkpoint()
             from modules.pyqt.menu.pyqt_course_menu_widget import (
                 CoursesMenuWidget,
                 CourseListWidget,
@@ -411,6 +388,7 @@ class GUI_PyQt(GUI_Qt_Base):
 
                 GPSMenuWidget = UbloxGPSMenuWidget
 
+        await self._init_checkpoint()
         with timers[2]:
             # self.main_window
             #  stack_widget
@@ -496,19 +474,16 @@ class GUI_PyQt(GUI_Qt_Base):
                     (QzssDcrViewerWidget.HISTORY_PAGE, QzssDcrEventListWidget),
                     ("QZSS DC Report", QzssDcrViewerWidget),
                 ]
-            menu_count = max(self.gui_config.G_GUI_INDEX.values()) + 1
-            for m in menus:
-                m_widget = m[1](self.stack_widget, m[0], self.config)
+            for index, (name, widget) in enumerate(menus, 1):
+                m_widget = widget(self.stack_widget, name, self.config)
                 m_widget.setContentsMargins(0, 0, 0, 0)
-                self.stack_widget.addWidget(m_widget)
-                self.gui_config.G_GUI_INDEX[m[0]] = menu_count
-                menu_count += 1
+                self.gui_config.G_GUI_INDEX[name] = self.stack_widget.addWidget(
+                    m_widget
+                )
+                if index % self._MENU_BATCH_SIZE == 0:
+                    await self._init_checkpoint()
 
-            self.stack_widget.setCurrentIndex(1)
-
-            # hide splash to avoid accidental render when stacking all widgets
-            self.stack_widget.widget(0).hide()
-
+        await self._init_checkpoint()
         with timers[3]:
             # main layout
             main_layout = QtWidgets.QVBoxLayout(main_widget)
@@ -522,6 +497,7 @@ class GUI_PyQt(GUI_Qt_Base):
                     self.status_bar.setParent(None)
 
                 self.map_widget = pyqt_map.MapWidget(main_widget, self.config)
+                await self._init_checkpoint()
                 self.main_page = QtWidgets.QStackedWidget(main_widget)
                 self.main_page.setContentsMargins(0, 0, 0, 0)
 
@@ -550,6 +526,7 @@ class GUI_PyQt(GUI_Qt_Base):
             for k, v in self.gui_config.layout.items():
                 if not v["STATUS"]:
                     continue
+                await self._init_checkpoint()
                 if "LAYOUT" in v:
                     self.main_page.addWidget(
                         ValuesWidget(
@@ -609,6 +586,7 @@ class GUI_PyQt(GUI_Qt_Base):
                         )
                         self.main_page.addWidget(self.cuesheet_widget)
 
+            await self._init_checkpoint()
             # integrate main_layout
             if not self.dual_mode:
                 main_layout.addWidget(self.main_page)
@@ -626,18 +604,23 @@ class GUI_PyQt(GUI_Qt_Base):
                 f"button_box={self.config.show_button_box}"
             )
 
+            # Publish the complete stack in one turn. The splash remains active
+            # and incoming messages stay queued throughout construction.
+            self._dialog.add_to_stack()
+            self._connect_controls()
+            self.stack_widget.setCurrentIndex(self.gui_config.G_GUI_INDEX["Main"])
+
             # fullscreen
             if self.config.G_FULLSCREEN:
                 self.main_window.showFullScreen()
 
             if self.gpu_map_widget is not None:
                 self.gpu_map_widget.prepare_presenter(warm_up=True)
-            self.refresh_main_page()
             if self.dual_mode and self.map_widget is not None:
                 self.map_widget.start()
 
-            # Pre-add dialog to stack (after all main pages added)
-            self._dialog.add_to_stack()
+            await super().delay_init()
+            asyncio.create_task(self.msg_worker())
             if qzss_dcr_supported:
                 start_qzss_dcr_popup_monitor(self)
 
@@ -649,6 +632,35 @@ class GUI_PyQt(GUI_Qt_Base):
 
         app_logger.info("Drawing components:")
         log_timers(timers, text_total="  total : {0:.3f} sec")
+
+    def _connect_controls(self):
+        # physical button
+        self.signal_next_button.connect(self.scroll)
+        self.signal_prev_button.connect(self.scroll)
+        self.signal_menu_button.connect(self.change_menu_page)
+        self.signal_menu_back_button.connect(self.change_menu_back)
+        # other
+        self.signal_get_screenshot.connect(self.screenshot)
+        self.signal_multiscan.connect(self.multiscan_internal)
+        self.signal_calib_mag.connect(self.signal_calib_mag_internal)
+        self.signal_calib_motion.connect(self.signal_calib_motion_internal)
+        self.signal_motion_calibration_completed.connect(
+            self.motion_calibration_completed_internal
+        )
+        self.signal_mag_calibration_timed_out.connect(
+            self.mag_calibration_timed_out_internal
+        )
+
+        self.signal_start_and_stop_manual.connect(self.start_and_stop_manual_internal)
+        self.signal_count_laps.connect(self.count_laps_internal)
+        self.signal_reset_count.connect(self.reset_count_internal)
+
+        self.signal_change_overlay.connect(self.change_map_overlays_internal)
+        self.signal_overlay_prev_time.connect(self.map_overlay_prev_time_internal)
+        self.signal_overlay_next_time.connect(self.map_overlay_next_time_internal)
+
+        self.signal_turn_on_off_light.connect(self.turn_on_off_light_internal)
+        self.signal_tb_message.connect(self.popup_tb_message_internal)
 
     # for main_page page transition
     def on_change_main_page(self, index):
