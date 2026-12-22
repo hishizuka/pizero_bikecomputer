@@ -262,9 +262,16 @@ class ANT_Device:
                 speed,
             )
 
-    def _emit_wheel_revolution(self, received_at, rev_delta, *, reset_baseline=False):
+    def _emit_wheel_revolution(
+        self, received_at, rev_delta, *, reset_baseline=False,
+        event_time_raw=None, event_time_hz=1024.0, event_time_modulus=65536,
+    ):
         if self.on_wheel_revolution is not None:
-            self.on_wheel_revolution(received_at, rev_delta, reset_baseline=reset_baseline)
+            self.on_wheel_revolution(
+                received_at, rev_delta, reset_baseline=reset_baseline,
+                event_time_raw=event_time_raw, event_time_hz=event_time_hz,
+                event_time_modulus=event_time_modulus,
+            )
 
     def _start_metadata_request(self):
         if not self._closing:

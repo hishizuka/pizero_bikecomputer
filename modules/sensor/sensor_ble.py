@@ -776,12 +776,12 @@ class SensorBLE(Sensor):
         self._cycling_tasks[identifier] = asyncio.create_task(session.run(stop_event))
 
     def _record_wheel_revolution(
-        self, identifier, received_at, rev_delta, *, reset_baseline=False
+        self, identifier, received_at, rev_delta, **event
     ):
         if self.on_wheel_revolution is not None:
             self.on_wheel_revolution(
                 DistanceSource.BLE, identifier, self._wheel_connection_epoch,
-                received_at, rev_delta, reset_baseline=reset_baseline,
+                received_at, rev_delta, **event,
             )
 
     def _disconnect_wheel_source(self, identifier):

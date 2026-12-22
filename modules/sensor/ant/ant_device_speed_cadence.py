@@ -87,7 +87,9 @@ class ANT_Device_Speed_Cadence(ant_device.ANT_Device):
             self._record_wheel_event(
                 received_at, "ant_speed_cadence", *self.sc_values[2:], False, 0
             )
-            self._emit_wheel_revolution(received_at, 0, reset_baseline=True)
+            self._emit_wheel_revolution(
+                received_at, 0, reset_baseline=True, event_time_raw=self.sc_values[2]
+            )
             return
 
         # cad_time, cad, speed_time, speed
@@ -167,7 +169,7 @@ class ANT_Device_Speed_Cadence(ant_device.ANT_Device):
         revs_accepted = self.delta[3] == 0 or speed is not None
         self._emit_wheel_revolution(
             received_at, self.delta[3] if revs_accepted else 0,
-            reset_baseline=not revs_accepted,
+            reset_baseline=not revs_accepted, event_time_raw=self.sc_values[2],
         )
         self._record_wheel_event(
             received_at,
@@ -321,7 +323,7 @@ class ANT_Device_Speed(ANT_Device_Cadence):
         revs_accepted = previous_revs != -1 and (self.delta[1] == 0 or speed is not None)
         self._emit_wheel_revolution(
             received_at, self.delta[1] if revs_accepted else 0,
-            reset_baseline=not revs_accepted,
+            reset_baseline=not revs_accepted, event_time_raw=event_time,
         )
         self._record_wheel_event(
             received_at,

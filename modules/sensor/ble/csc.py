@@ -120,7 +120,7 @@ class CscSpeedProcessor(BleMeasurementProcessor):
         if previous is None or wheel_revs < previous[0] < WHEEL_REVOLUTION_WRAP_MIN:
             self._set_baseline(wheel_revs, wheel_event_time, timestamp)
             self.speed = MetricReading(0.0, timestamp, timestamp)
-            self._emit_wheel_revolution(timestamp, 0, reset_baseline=True)
+            self._emit_wheel_revolution(timestamp, 0, wheel_event_time, reset=True)
             return 0.0
 
         previous_revs, previous_event_time = previous
@@ -138,10 +138,10 @@ class CscSpeedProcessor(BleMeasurementProcessor):
                 self.speed.measured_at,
                 timestamp,
             )
-            self._emit_wheel_revolution(timestamp, 0)
+            self._emit_wheel_revolution(timestamp, 0, wheel_event_time)
             return None
         if event_delta == 0 or revolution_delta >= REVOLUTION_SPIKE_THRESHOLD:
-            self._emit_wheel_revolution(timestamp, 0, reset_baseline=True)
+            self._emit_wheel_revolution(timestamp, 0, wheel_event_time, reset=True)
             return None
 
         circumference = self.wheel_circumference
@@ -153,7 +153,7 @@ class CscSpeedProcessor(BleMeasurementProcessor):
         if speed > MAX_SPEED_MPS or (
             self.speed.is_available and speed - self.speed.value >= SPEED_SPIKE_THRESHOLD
         ):
-            self._emit_wheel_revolution(timestamp, 0, reset_baseline=True)
+            self._emit_wheel_revolution(timestamp, 0, wheel_event_time, reset=True)
             return None
 
         self._last_event_interval = event_delta / (CSC_EVENT_TIME_HZ * revolution_delta)
@@ -162,12 +162,16 @@ class CscSpeedProcessor(BleMeasurementProcessor):
         self.speed = MetricReading(speed, timestamp, timestamp)
         if accumulate_distance:
             self.distance += circumference * revolution_delta
-        self._emit_wheel_revolution(timestamp, revolution_delta)
+        self._emit_wheel_revolution(timestamp, revolution_delta, wheel_event_time)
         return speed
 
-    def _emit_wheel_revolution(self, timestamp, rev_delta, *, reset_baseline=False):
+    def _emit_wheel_revolution(self, timestamp, rev_delta, event_time, *, reset=False):
         if self.on_wheel_revolution is not None:
-            self.on_wheel_revolution(timestamp, rev_delta, reset_baseline=reset_baseline)
+            self.on_wheel_revolution(
+                timestamp, rev_delta, reset_baseline=reset,
+                event_time_raw=event_time, event_time_hz=CSC_EVENT_TIME_HZ,
+                event_time_modulus=WHEEL_EVENT_TIME_MODULUS,
+            )
 
     def tick(self, now: float | None = None) -> None:
         """Update the stopped state while preserving a live BLE connection."""

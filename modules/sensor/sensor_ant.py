@@ -565,17 +565,17 @@ class SensorANT(Sensor):
             callback(*args)
 
     def _queue_wheel_revolution(
-        self, ant_id_type, device, received_at, rev_delta, *, reset_baseline=False
+        self, ant_id_type, device, received_at, rev_delta, **event
     ):
         if self.on_wheel_revolution is not None:
             epoch = self._wheel_connection_epoch.get(ant_id_type, 0)
             self._dispatch_wheel_callback(
                 self._record_wheel_revolution, ant_id_type, device, epoch,
-                received_at, rev_delta, reset_baseline,
+                received_at, rev_delta, event,
             )
 
     def _record_wheel_revolution(
-        self, ant_id_type, device, epoch, received_at, rev_delta, reset_baseline
+        self, ant_id_type, device, epoch, received_at, rev_delta, event
     ):
         callback = self.on_wheel_revolution
         if (
@@ -584,7 +584,7 @@ class SensorANT(Sensor):
         ):
             callback(
                 DistanceSource.ANT, struct.unpack("<HB", ant_id_type), epoch,
-                received_at, rev_delta, reset_baseline=reset_baseline,
+                received_at, rev_delta, **event,
             )
 
     def _advance_wheel_connection(self, ant_id_type=None):

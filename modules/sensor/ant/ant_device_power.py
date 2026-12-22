@@ -372,7 +372,10 @@ class ANT_Device_Power(ant_device.ANT_Device):
                 device_id=device_id,
             )
             if device_id is None:
-                self._emit_wheel_revolution(received_at, 0, reset_baseline=True)
+                self._emit_wheel_revolution(
+                    received_at, 0, reset_baseline=True,
+                    event_time_raw=wheel_period, event_time_hz=self.torque_time_base,
+                )
 
             if not resume:
                 return
@@ -482,6 +485,7 @@ class ANT_Device_Power(ant_device.ANT_Device):
             self._emit_wheel_revolution(
                 received_at, delta[3] if revs_accepted else 0,
                 reset_baseline=not revs_accepted,
+                event_time_raw=wheel_period, event_time_hz=self.torque_time_base,
             )
         self._record_wheel_event(
             received_at,
