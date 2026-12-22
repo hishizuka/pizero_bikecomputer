@@ -261,6 +261,7 @@ class SensorUARTBridge(SensorI2C):
     async def update_motion(self):
         self._check_epoch()
         self._update_motion()
+        await self._wait_calibration_save()
         if self.do_mag_calibration and not self.motion_sensor["MAG"]:
             self.finish_mag_calibration("disconnected")
 
@@ -468,8 +469,11 @@ class SensorUARTBridge(SensorI2C):
                 )
             basis = self.magnetic_heading_calibration_epoch
             yield update
-            if basis != self.magnetic_heading_calibration_epoch:
-                # The remaining batch was measured before the mounting change.
+            if (
+                basis != self.magnetic_heading_calibration_epoch
+                or self._calibration_save_task is not None
+            ):
+                # The remaining batch was measured before the calibration change.
                 return
 
         for mag in mag_samples:
@@ -513,7 +517,6 @@ class SensorUARTBridge(SensorI2C):
     def invalidate_motion_basis(self, *, reset=False, advance_epoch=True):
         super().invalidate_motion_basis(reset=reset, advance_epoch=advance_epoch)
         self._discard_bridge_motion()
-        self._heading_yaw.reset(physical=True)
 
     def update_pitch_roll_calibration_state(self, show_popup=True):
         started = super().update_pitch_roll_calibration_state(show_popup=show_popup)

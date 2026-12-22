@@ -183,6 +183,7 @@ class SynchronizedYaw:
                 reason=reason or ("calibration" if physical else "stream_reset"),
             )
         if physical:
+            self._calibration_epoch = self._mounting = None
             self._bias = np.zeros(3)
             self._bias_at = self._bias_temperature_c = None
         self._clear_geometry()
@@ -192,6 +193,15 @@ class SynchronizedYaw:
             self._offset = None
             self._clock_ts_ms = 0
             self._freshness_clock.reset()
+
+    def set_bias_gate(self, now_s, temperature_c):
+        self._bias_at = now_s
+        self._bias_temperature_c = temperature_c
+
+    def restore_stationary_bias(self, residual_flu):
+        self._bias = np.asarray(residual_flu, dtype=float)
+        self.set_bias_gate(None, None)
+        self._debug_checkpoint_session = None
 
     def _on_freshness_clock_reset(self, reason, epoch, received_at):
         if self.imu_db is not None and self.imu_db.active:
@@ -483,8 +493,7 @@ class SynchronizedYaw:
 
         durations, rates, _, _, _ = zip(*samples, strict=True)
         self._bias = np.average(rates, axis=0, weights=durations)
-        self._bias_at = observed_at
-        self._bias_temperature_c = temperature
+        self.set_bias_gate(observed_at, temperature)
         stop.updated = True
         if self.on_gyro_bias is not None:
             rate_sd, acceleration_sd, gravity_change = self._stillness_statistics(samples)
@@ -875,7 +884,8 @@ class SynchronizedYaw:
         intervals, observations = self._stamp_freshness_batch(intervals, observations)
         mounting = (fixed_pitch, fixed_roll)
         if calibration_epoch != self._calibration_epoch or mounting != self._mounting:
-            self.reset(physical=True)
+            if self._calibration_epoch is not None or self._mounting is not None:
+                self.reset(physical=True)
             self._calibration_epoch = calibration_epoch
             self._mounting = mounting
         pitch, roll = mounting

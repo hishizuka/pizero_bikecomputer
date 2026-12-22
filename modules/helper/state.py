@@ -16,13 +16,9 @@ class AppState:
     def __init__(self):
         self._write_lock = Lock()
         self.last_write_time = datetime.now(timezone.utc)
-        self.values = {}
-
         try:
             with open(self.pickle_file, "rb") as f:
                 self.values = pickle.load(f)
-        except FileNotFoundError:
-            self.values = {}
         except (
             EOFError,
             OSError,
@@ -30,38 +26,42 @@ class AppState:
             AttributeError,
             ValueError,
             TypeError,
-        ):
+        ) as error:
             self.values = {}
-            self._backup_corrupted_state_file()
+            if not isinstance(error, FileNotFoundError):
+                self._backup_corrupted_state_file()
 
     def write(self, *, updates=None, remove=()):
         with self._write_lock:
-            values = self.values.copy()
+            self._write_locked(updates=updates, remove=remove)
+
+    def _write_locked(self, *, updates=None, remove=()):
+        values = self.values.copy()
+        if updates is not None:
+            values.update(updates)
+        for key in remove:
+            values.pop(key, None)
+        directory = os.path.dirname(self.pickle_file) or "."
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=".state.",
+            suffix=".tmp",
+            dir=directory,
+        )
+        try:
+            with os.fdopen(fd, "wb") as f:
+                pickle.dump(values, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, self.pickle_file)
             if updates is not None:
-                values.update(updates)
+                self.values.update(updates)
             for key in remove:
-                values.pop(key, None)
-            directory = os.path.dirname(self.pickle_file) or "."
-            fd, tmp_path = tempfile.mkstemp(
-                prefix=".state.",
-                suffix=".tmp",
-                dir=directory,
-            )
-            try:
-                with os.fdopen(fd, "wb") as f:
-                    pickle.dump(values, f)
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.replace(tmp_path, self.pickle_file)
-                if updates is not None:
-                    self.values.update(updates)
-                for key in remove:
-                    self.values.pop(key, None)
-                if updates is not None or remove:
-                    self.last_write_time = datetime.now(timezone.utc)
-            finally:
-                if os.path.exists(tmp_path):
-                    os.remove(tmp_path)
+                self.values.pop(key, None)
+            if updates is not None or remove:
+                self.last_write_time = datetime.now(timezone.utc)
+        finally:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
 
     def _backup_corrupted_state_file(self):
         if not os.path.exists(self.pickle_file):
@@ -80,18 +80,19 @@ class AppState:
             return
 
     def set_value(self, key, value, force_apply=False):
-        self.values[key] = value
+        with self._write_lock:
+            self.values[key] = value
 
-        now = datetime.now(timezone.utc)
+            now = datetime.now(timezone.utc)
 
-        if (
-            not force_apply
-            and (now - self.last_write_time).total_seconds() < self.interval
-        ):
-            return
+            if (
+                not force_apply
+                and (now - self.last_write_time).total_seconds() < self.interval
+            ):
+                return
 
-        self.write()
-        self.last_write_time = now
+            self._write_locked()
+            self.last_write_time = now
 
     def get_value(self, key, default_value):
         return self.values.get(key, default_value)
@@ -104,20 +105,22 @@ class AppState:
 
     # reset
     def reset(self):
-        self.values.pop(WHEEL_CIRCUMFERENCE_AUTO_STATUS, None)
-        for key in list(self.values):
-            if key == "magnetic_heading_correction" or key.startswith(
-                ("G_MANUAL_STATUS", "sealevel_", "ant+_", "wind_")
-            ):
-                del self.values[key]
-        self.write()
+        with self._write_lock:
+            self.values.pop(WHEEL_CIRCUMFERENCE_AUTO_STATUS, None)
+            for key in list(self.values):
+                if key == "magnetic_heading_correction" or key.startswith(
+                    ("G_MANUAL_STATUS", "sealevel_", "ant+_", "wind_", "gyro_stationary_bias_")
+                ):
+                    self.values.pop(key, None)
+            self._write_locked()
 
     # quit (power_off)
     def delete(self):
-        for key in list(self.values):
-            if key.startswith("ant+_"):
-                del self.values[key]
-        self.write()
+        with self._write_lock:
+            for key in list(self.values):
+                if key.startswith("ant+_"):
+                    self.values.pop(key, None)
+            self._write_locked()
 
 
 if __name__ == "__main__":

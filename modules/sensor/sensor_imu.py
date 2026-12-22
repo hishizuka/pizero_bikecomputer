@@ -29,6 +29,7 @@ from modules.logger.mag_calibration import (
 )
 from modules.sensor.imu_axis_diagnostics import AxisTest
 from modules.sensor.motion_state import MOTION_EVENT_WINDOW_MS, MotionState, MotionWindow
+from modules.utils import is_finite_number
 from modules.utils.sensor_samples import AccelerationSample, MagneticSample, TemperatureSample
 from modules.utils.imu_geometry import GRAVITY_MPS2 as G, axis_labels, level, pitch_roll
 from modules.utils.straight_motion import StraightMotion
@@ -47,10 +48,56 @@ G_MOTION_QUEUE_SIZE = 64
 G_MOTION_WINDOW_SECONDS = 2.0
 _STATIONARY_CALIBRATION_SETTLE_S = 2.0
 _GYRO_CALIBRATION_MAX_RATE = 0.05  # rad/s
+G_STATIONARY_BIAS_MAX_DELTA_RAD_S = 0.005
+_GYRO_BIAS_VERSION = 1
 # LSM6DS3TR-C's typical zero-rate offset is specified per axis.
 _GYRO_CALIBRATION_INITIAL_RATE_LIMITS = {"LSM6DS3TRC": math.radians(6)}
 _GYRO_CALIBRATION_MAX_RATE_STD = math.radians(0.05)  # Per-axis SD of interval means.
 _GYRO_CALIBRATION_MAX_ACC_STD = 0.02  # g per axis
+
+
+def _finite_number(value):
+    try:
+        return not isinstance(value, bool) and is_finite_number(value)
+    except OverflowError:
+        return False
+
+
+def _gyro_bias_record(bias, updated_at_utc, temperature_c, temperature_source, source):
+    if not _finite_number(temperature_c):
+        temperature_c = temperature_source = None
+    return {
+        "version": _GYRO_BIAS_VERSION,
+        "bias": tuple(map(float, bias)),
+        "updated_at_utc": float(updated_at_utc) if updated_at_utc is not None else None,
+        "temperature_c": float(temperature_c) if temperature_c is not None else None,
+        "temperature_source": temperature_source,
+        "source": source,
+    }
+
+
+def _validated_gyro_bias(record, source):
+    if not isinstance(record, dict):
+        return None
+    try:
+        version = record["version"]
+        bias = record["bias"]
+        updated = record["updated_at_utc"]
+        temp = record["temperature_c"]
+        sensor = record["temperature_source"]
+        if (
+            type(version) is not int or version != _GYRO_BIAS_VERSION
+            or not isinstance(record["source"], str) or record["source"] != source
+            or not isinstance(bias, (tuple, list)) or len(bias) != 3
+            or not all(map(_finite_number, bias))
+            or (updated is not None and not _finite_number(updated))
+            or (temp is not None and (sensor is None or not _finite_number(temp)))
+            or (sensor is not None and (not isinstance(sensor, str) or not sensor.strip()))
+        ):
+            return None
+    except KeyError:
+        return None
+    return _gyro_bias_record(bias, updated, temp, sensor, source)
 
 
 def _trim_motion_window(samples, cutoff):
@@ -145,6 +192,10 @@ class SensorIMU:
         self._imu_temperature = self._baro_temperature = None
         self.motion_for_display = MotionState.UNKNOWN
         self.host_gyro_bias = None  # In sensor axes, when the host owns calibration.
+        self._manual_gyro_bias = None
+        self._pending_stationary_bias = None
+        self._gyro_bias_updated = False
+        self._calibration_save_task = None
         self.magnetic_heading_calibration_epoch = 0
         self.on_motion_update = None
         self.values_mod = {"mag_min": None, "mag_max": None}
@@ -166,8 +217,8 @@ class SensorIMU:
         self._pitch_roll_calibration_details = {}
         self._pitch_roll_variance_min_order = 0
         self._riding_roll_done = False
-        self._riding_roll_save_task = None
-        self._riding_roll_save_pending = False
+        self._motion_save_task = None
+        self._motion_save_pending = False
         self._straight_motion = StraightMotion()
         self._riding_roll_acceleration = deque()
         self._riding_roll_samples = []
@@ -211,10 +262,87 @@ class SensorIMU:
             )
         self.calc_mag_scales()
 
+    def _trusted_utc(self, mono_s=None):
+        logger = self.config.logger
+        return logger.trusted_utc_now(mono_s) if logger is not None else None
+
     def _restore_gyro_bias(self):
-        self.host_gyro_bias = self.config.state.get_value(
-            f"gyro_bias_{self.sensor_label['GYRO']}", (0.0, 0.0, 0.0)
+        label = self.sensor_label["GYRO"]
+        state = self.config.state
+        manual = _validated_gyro_bias(state.get_value(f"gyro_bias_{label}", None), "manual")
+        self._manual_gyro_bias = manual["bias"] if manual is not None else None
+        self.host_gyro_bias = self._manual_gyro_bias or (0.0, 0.0, 0.0)
+        self._gyro_bias_updated = False
+        self._pending_stationary_bias = _validated_gyro_bias(
+            state.get_value(f"gyro_stationary_bias_{label}", None), "stationary"
         )
+        self._try_apply_pending_stationary_bias()
+
+    def _initial_gyro_rate_limit(self):
+        return _GYRO_CALIBRATION_INITIAL_RATE_LIMITS.get(
+            self.sensor_label["GYRO"], _GYRO_CALIBRATION_MAX_RATE
+        )
+
+    def _stationary_bias_in_range(self, effective_bias, residual):
+        max_delta = G_STATIONARY_BIAS_MAX_DELTA_RAD_S + 1e-12
+        if self._manual_gyro_bias is not None:
+            delta = np.subtract(effective_bias, self._manual_gyro_bias)
+            return np.linalg.norm(delta) <= max_delta
+        return (
+            np.linalg.norm(residual) <= max_delta
+            and np.linalg.norm(effective_bias) <= self._initial_gyro_rate_limit()
+        )
+
+    def _try_apply_pending_stationary_bias(self, trusted_now_utc=None):
+        saved = self._pending_stationary_bias
+        self._pending_stationary_bias = None
+        if saved is None or self._gyro_bias_updated or self.host_gyro_bias is None:
+            return
+        # Keep the host baseline in sensor axes and restore only the FLU residual.
+        residual = self._axis_transform @ np.subtract(saved["bias"], self.host_gyro_bias)
+        if not self._stationary_bias_in_range(saved["bias"], residual):
+            return
+        updated = saved["updated_at_utc"]
+        if updated is None:
+            return
+        if trusted_now_utc is None:
+            trusted_now_utc = self._trusted_utc()
+        if trusted_now_utc is None:
+            self._pending_stationary_bias = saved
+            return
+        if not 0 <= trusted_now_utc - updated < SynchronizedYaw.G_BIAS_MAX_AGE_S:
+            return
+        if saved["temperature_c"] is not None:
+            if self._stationary_gyro_temperature_source() != saved["temperature_source"]:
+                return
+            sample = self._stationary_gyro_temperature()
+            if sample is None or not math.isfinite(sample.value):
+                self._pending_stationary_bias = saved
+                return
+            delta = abs(sample.value - saved["temperature_c"])
+            if delta >= SynchronizedYaw.G_BIAS_TEMPERATURE_STEP_C:
+                return
+        self._heading_yaw.restore_stationary_bias(residual)
+
+    def _save_stationary_gyro_bias(self, bias, observed_at_s, temperature):
+        self._gyro_bias_updated = True
+        self._pending_stationary_bias = None
+        if self.host_gyro_bias is None or not (label := self.sensor_label["GYRO"]):
+            return
+        effective = (
+            np.asarray(self.host_gyro_bias, dtype=float)
+            + self._axis_transform.T @ np.asarray(bias, dtype=float)
+        )
+        # G_STATIONARY_BIAS_MAX_DELTA_RAD_S protects the persisted cache on
+        # save and restore. The live estimator uses its own acceptance gates.
+        if not self._stationary_bias_in_range(effective, bias):
+            return
+        state = self.config.state
+        state.values[f"gyro_stationary_bias_{label}"] = _gyro_bias_record(
+            effective, self._trusted_utc(observed_at_s), temperature,
+            self._stationary_gyro_temperature_source(), "stationary",
+        )
+        self._schedule_motion_state_write(state)
 
     @property
     def do_mag_calibration(self):
@@ -269,6 +397,7 @@ class SensorIMU:
         if self.axis_test is not None:
             self.axis_test.interrupted = True
         self._clear_heading_observations()
+        self._heading_yaw.finish_stop(monotonic(), "motion_reset", apply_candidate=False)
         self._heading_yaw.reset()
         self._reset_motion_event_window()
         self._motion_event_epoch += 1
@@ -283,7 +412,7 @@ class SensorIMU:
             self.pre_value[key] = np.full(3, np.nan)
         self.values["mag_scale"] = np.ones(3)
         self._quaternion_observation = None
-        if self.do_stationary_calibration:
+        if self.do_stationary_calibration and self._calibration_save_task is None:
             self._finish_stationary_calibration("Calibration interrupted.")
         self.mag_calib_ready = False
         self._motion_dt = self.motion_interval
@@ -390,43 +519,54 @@ class SensorIMU:
             straight_s=self._riding_roll_straight_s,
         )
         self._reset_riding_roll_estimate()
-        return self._schedule_riding_roll_state_write(state)
+        return self._schedule_motion_state_write(state)
 
-    def _schedule_riding_roll_state_write(self, state):
-        self._riding_roll_save_pending = True
-        task = getattr(self, "_riding_roll_save_task", None)
+    def _schedule_motion_state_write(self, state):
+        self._motion_save_pending = True
+        task = self._motion_save_task
         if task is not None and not task.done():
             return task
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            self._riding_roll_save_pending = False
+            self._motion_save_pending = False
             try:
                 state.write()
             except OSError as error:
-                app_logger.warning("[RIDING_ROLL_AUTO] state save failed: %s", error)
+                app_logger.warning("[IMU] state save failed: %s", error)
             return None
-        task = loop.create_task(self._drain_riding_roll_state_writes(state))
-        self._riding_roll_save_task = task
-        return task
+        self._motion_save_task = loop.create_task(
+            self._drain_motion_state_writes(state)
+        )
+        return self._motion_save_task
 
-    async def _drain_riding_roll_state_writes(self, state):
+    async def _drain_motion_state_writes(self, state):
         try:
-            while self._riding_roll_save_pending:
-                self._riding_roll_save_pending = False
+            while self._motion_save_pending:
+                self._motion_save_pending = False
                 try:
                     # Write the latest snapshot so a concurrent manual calibration still wins.
                     await asyncio.to_thread(state.write)
                 except (OSError, RuntimeError) as error:
-                    app_logger.warning("[RIDING_ROLL_AUTO] state save failed: %s", error)
+                    app_logger.warning("[IMU] state save failed: %s", error)
         finally:
-            self._riding_roll_save_task = None
+            self._motion_save_task = None
 
     async def wait_riding_roll_save(self):
-        while (task := getattr(self, "_riding_roll_save_task", None)) is not None:
+        while (task := self._motion_save_task) is not None:
             await asyncio.gather(task, return_exceptions=True)
 
+    async def _wait_calibration_save(self):
+        if self._calibration_save_task is not None:
+            await asyncio.shield(self._calibration_save_task)
+
+    async def wait_gyro_bias_save(self):
+        await self._wait_calibration_save()
+        # Both automatic estimates share the latest AppState snapshot.
+        await self.wait_riding_roll_save()
+
     def invalidate_motion_basis(self, *, reset=False, advance_epoch=True):
+        self._heading_yaw.reset(physical=True)
         if reset:
             self.reset_motion()
         else:
@@ -445,6 +585,8 @@ class SensorIMU:
             self.values["baro_temperature"] = sample.value if sample is not None else math.nan
         if sample is None:
             return
+        if self._pending_stationary_bias is not None:
+            self._try_apply_pending_stationary_bias()
         value, observed_at_s = sample.value, sample.observed_at_s
         if self.imu_db is not None:
             self.imu_db.put("temperature", observed_at_s, source, sensor, value)
@@ -475,6 +617,9 @@ class SensorIMU:
         self, observed_at_s, bias, duration, rate_sd, acceleration_sd,
         *, gravity_change_deg, window_end_s, temperature, reason,
     ):
+        self._save_stationary_gyro_bias(
+            bias, observed_at_s if window_end_s is None else window_end_s, temperature
+        )
         db = self.imu_db
         if db is None or not db.active:
             return
@@ -572,6 +717,7 @@ class SensorIMU:
         self.read_mag()
         self.read_quaternion()
         self.calc_motion(acceleration)
+        await self._wait_calibration_save()
 
     def _update_interval_motion(self, updates: Iterable[MotionUpdate]):
         # Keep packet order, including changes to the mounting basis during a batch.
@@ -715,6 +861,12 @@ class SensorIMU:
 
     def _stationary_gyro_temperature(self):
         return self._imu_temperature
+
+    def _stationary_gyro_temperature_source(self):
+        if self._imu_temperature is not None:
+            return self.values["imu_temperature_source"]
+        label = self.sensor_label["GYRO"]
+        return label if label in ("BMI270", "LSM6DS3TRC") else None
 
     def heading_turn_rate(self, start_s, end_s, *, now_s=None):
         if now_s is None:
@@ -973,6 +1125,8 @@ class SensorIMU:
         return self._update_stationary_calibration_state(show_popup, gyro_only=True)
 
     def _update_stationary_calibration_state(self, show_popup, *, gyro_only):
+        if self._calibration_save_task is not None:
+            return False
         if gyro_only:
             active = self.do_gyro_calibration
             available, label = self.can_calibrate_gyro, "GYRO"
@@ -995,8 +1149,9 @@ class SensorIMU:
         app_logger.info(msg)
         return result == "started"
 
-    def _finish_stationary_calibration(self, error=None):
-        gyro_only = self.do_gyro_calibration
+    def _finish_stationary_calibration(self, error=None, *, gyro_only=None):
+        if gyro_only is None:
+            gyro_only = self.do_gyro_calibration
         m_stat = self.values["m_stat"]
         self._reset_stationary_calibration(False, gyro_only=gyro_only)
         if error is None:
@@ -1196,6 +1351,8 @@ class SensorIMU:
         return self.axis_test
 
     def save_axis_test(self, session):
+        if self._calibration_save_task is not None:
+            raise ValueError("Finish calibration before saving.")
         if self.axis_test is not session or session.interrupted or not session.changes:
             raise ValueError("Run the axis test again before saving.")
         if self.config.G_MANUAL_STATUS == "START":
@@ -1535,12 +1692,11 @@ class SensorIMU:
         if observations and observed_at == observations[-1][0]:
             return
         if gyro_sample is not None:
-            rate_limit = _GYRO_CALIBRATION_MAX_RATE
             reference_bias = self.host_gyro_bias or (0.0, 0.0, 0.0)
-            if not any(reference_bias):
-                rate_limit = _GYRO_CALIBRATION_INITIAL_RATE_LIMITS.get(
-                    self.sensor_label["GYRO"], rate_limit
-                )
+            rate_limit = (
+                _GYRO_CALIBRATION_MAX_RATE
+                if any(reference_bias) else self._initial_gyro_rate_limit()
+            )
             rate = np.linalg.norm(np.subtract(gyro_sample[0], reference_bias))
             if not rate <= rate_limit:
                 self._reset_motion_history()
@@ -1628,31 +1784,62 @@ class SensorIMU:
         self, mounting, bias, *, duration_s, angular_velocity_sd_rad_s,
         acceleration_sd_g,
     ):
-        label = "GYRO" if mounting is None else "PITCH_ROLL"
+        if self._calibration_save_task is not None:
+            return
+        gyro_only = mounting is None
+        label = "GYRO" if gyro_only else "PITCH_ROLL"
         updates, remove = {}, ()
+        temperature = source = None
         if mounting is not None:
             updates.update(fixed_pitch=mounting[0], fixed_roll=mounting[1])
             remove = ("magnetic_heading_correction", RIDING_ROLL_AUTO_STATUS)
         if bias is not None:
-            updates[f"gyro_bias_{self.sensor_label['GYRO']}"] = bias
-        try:
-            self.config.state.write(updates=updates, remove=remove)
-        except OSError as error:
-            app_logger.warning("[%s] calibration save failed: %s", label, error)
-            self._finish_stationary_calibration("Calibration save failed")
-            return
+            gyro = self.sensor_label["GYRO"]
+            temperature, source = self._gyro_calibration_temperature()
+            record = _gyro_bias_record(bias, self._trusted_utc(), temperature, source, "manual")
+            updates[f"gyro_bias_{gyro}"] = record
+            remove += (f"gyro_stationary_bias_{gyro}",)
 
-        if bias is not None:
-            self.host_gyro_bias = bias
         details = dict(
             duration_s=duration_s, angular_velocity_sd_rad_s=angular_velocity_sd_rad_s,
             acceleration_sd_g=acceleration_sd_g,
             discarded_initial_s=_STATIONARY_CALIBRATION_SETTLE_S,
         )
+
+        async def save():
+            try:
+                await asyncio.to_thread(self.config.state.write, updates=updates, remove=remove)
+            except OSError as error:
+                app_logger.warning("[%s] calibration save failed: %s", label, error)
+                self._finish_stationary_calibration(
+                    "Calibration save failed", gyro_only=gyro_only
+                )
+            else:
+                self._apply_stationary_calibration(
+                    mounting, bias, label, temperature, source, details,
+                )
+                self._finish_stationary_calibration(gyro_only=gyro_only)
+            finally:
+                self._calibration_save_task = None
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            asyncio.run(save())
+        else:
+            self._calibration_save_task = loop.create_task(save())
+
+    def _apply_stationary_calibration(
+        self, mounting, bias, label, temperature, source, details,
+    ):
+        if bias is not None:
+            self.host_gyro_bias = self._manual_gyro_bias = bias
+            self._pending_stationary_bias = None
+            self._gyro_bias_updated = True
         if mounting is None:
+            self._heading_yaw.reset(physical=True)
             self._gyro_intervals.clear()
             self._magnetic_observations.clear()
-            self._heading_yaw.reset(physical=True)
         else:
             pitch, roll = mounting
             self.values.update(fixed_pitch=pitch, fixed_roll=roll)
@@ -1667,7 +1854,9 @@ class SensorIMU:
                 self.imu_db.event("mounting_calibration", pitch=pitch, roll=roll, gyro_bias=bias)
                 self.record_imu_calibration()
         if bias is not None:
-            temperature, source = self._gyro_calibration_temperature()
+            self._heading_yaw.set_bias_gate(
+                now_s=monotonic(), temperature_c=temperature if _finite_number(temperature) else None
+            )
             if mounting is None and self.imu_db is not None:
                 self.imu_db.event(
                     "gyro_calibration", gyro_bias=bias, imu_temperature_c=temperature, **details,
@@ -1678,9 +1867,11 @@ class SensorIMU:
             )
         else:
             app_logger.info("[PITCH_ROLL] calibration stopped")
-        self._finish_stationary_calibration()
 
     def _gyro_calibration_temperature(self):
+        sample = self._stationary_gyro_temperature()
+        if sample is not None:
+            return sample.value, self._stationary_gyro_temperature_source()
         return self.values["imu_temperature"], self.values["imu_temperature_source"]
 
     def modified_acc(self, sample: AccelerationSample, observed_at, gyro_sample=None):

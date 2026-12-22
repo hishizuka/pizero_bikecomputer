@@ -113,7 +113,6 @@ class MagneticHeadingCorrection:
         self.calibration_epoch = 0
         self.generation = 0
         self.revision = 0
-        self._date = None
         self.reset("initialize")
 
     imu_db = None
@@ -168,24 +167,25 @@ class MagneticHeadingCorrection:
             "bin_samples": self.bin_samples.tolist(),
         }
 
-    def restore(self, state):
+    @classmethod
+    def _parse_snapshot(cls, state):
         # Validate current-format statistics before restoring the model.
-        if (
-            not isinstance(state, dict)
-            or state.get("version") != self.G_STATE_VERSION
-        ):
-            return False
+        version = state.get("version") if isinstance(state, dict) else None
+        if type(version) is not int or version != cls.G_STATE_VERSION:
+            return None
         try:
             samples, epoch = state["samples"], state["calibration_epoch"]
-            counts = np.asarray(state["bin_samples"], dtype=float)
+            # Keep integer precision at the int64 boundary and sum in Python.
+            counts = np.asarray(state["bin_samples"], dtype=object)
+            max_count = np.iinfo(np.int64).max
             if (
-                not isinstance(samples, int) or samples < 0
-                or not isinstance(epoch, int) or epoch < 0
-                or counts.shape != (8,) or not np.isfinite(counts).all()
-                or np.any(counts < 0) or np.any(counts != np.floor(counts))
-                or float(counts.sum()) != samples
+                type(samples) is not int or samples < 0
+                or type(epoch) is not int or epoch < 0
+                or counts.shape != (8,)
+                or any(type(n) is not int or not 0 <= n <= max_count for n in counts)
+                or sum(counts) != samples
             ):
-                return False
+                return None
             model = _FourierModel(3)
             S = np.asarray(state["f1"]["S"], dtype=float)
             b = np.asarray(state["f1"]["b"], dtype=float)
@@ -194,12 +194,24 @@ class MagneticHeadingCorrection:
                 or not np.isfinite(S).all() or not np.isfinite(b).all()
                 or not np.allclose(S, S.T) or np.any(np.diag(S) < 0)
             ):
-                return False
-            np.linalg.cholesky(S + model.ridge)
+                return None
+            regularized = S + model.ridge
+            np.linalg.cholesky(regularized)
             model.S, model.b = S.copy(), b.copy()
-            model.theta = np.linalg.solve(S + model.ridge, b)
+            model.theta = np.linalg.solve(regularized, b)
         except (KeyError, TypeError, ValueError, OverflowError, np.linalg.LinAlgError):
+            return None
+        return model, samples, epoch, counts
+
+    @classmethod
+    def validate_snapshot(cls, state):
+        return cls._parse_snapshot(state) is not None
+
+    def restore(self, state):
+        parsed = self._parse_snapshot(state)
+        if parsed is None:
             return False
+        model, samples, epoch, counts = parsed
         self.reset("restore")
         self.f1 = model
         self.samples, self.calibration_epoch = samples, epoch
@@ -552,9 +564,6 @@ class MagneticHeadingCorrection:
     ):
         update_start = time.perf_counter()
         self._teacher_evidence = []
-        if self._date is not None and now.date() != self._date:
-            self.reset("date_change")
-        self._date = now.date()
         window_half_s = (
             self.G_WINDOW_HALF_S if wheel_available else self.G_GPS_ONLY_WINDOW_HALF_S
         )

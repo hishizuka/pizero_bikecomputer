@@ -455,6 +455,7 @@ class SensorI2C(SensorIMU, Sensor):
             await super().update_motion()
         elif (update := await self._read_motion_update(read_interval)) is not None:
             self._update_interval_motion((update,))
+            await self._wait_calibration_save()
 
     async def _read_motion_update(self, read_interval):
         if self.available_sensors["MOTION"].get("BHI3_S"):
@@ -683,6 +684,11 @@ class SensorI2C(SensorIMU, Sensor):
                 clock_id="host_monotonic",
             ).with_quaternion(quaternion)
             db.put_rotation(kind, observation)
+
+    def _stationary_gyro_temperature_source(self):
+        if self._i2c_imu_name == "BHI3_S":
+            return "BHI3_TEMP128"
+        return super()._stationary_gyro_temperature_source()
 
     def _stationary_gyro_temperature(self):
         if self._i2c_imu_name == "BHI3_S":

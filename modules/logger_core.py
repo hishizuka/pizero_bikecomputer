@@ -100,6 +100,7 @@ class LoggerCore:
         self.clear_short_log()
         self._db_writer = None
         self._closing = False
+        self._initializing_sensors = False
         self._manual_generation = 0
         self._wheel_circumference_write = None
         self.imu_db = None
@@ -321,7 +322,12 @@ class LoggerCore:
                 os.path.splitext(self.config.G_LOG_DB)[0] + ".imu.db",
                 self._SQL_COMMIT_INTERVAL_SEC,
             )
-        self.sensor = sensor_core.SensorCore(self.config)
+        # The IMU reads state before the GPS is visible through self.sensor.
+        self._initializing_sensors = True
+        try:
+            self.sensor = sensor_core.SensorCore(self.config)
+        finally:
+            self._initializing_sensors = False
         self.sensor.imu_db = self.imu_db
         if self.imu_db is not None:
             self.sensor.sensor_ant.on_wheel_event = self._record_wheel_event
@@ -363,8 +369,11 @@ class LoggerCore:
                 WHEEL_CIRCUMFERENCE_AUTO_STATUS, estimator.status
             )
         self.sensor.initialize_magnetic_heading_correction(
-            resume=first_row is not None, ride_start_time=self.values["start_time"]
+            resume=first_row is not None,
+            last_confirmed_ride_utc=self.last_confirmed_ride_utc,
+            trusted_now_utc=self.trusted_utc_now(),
         )
+        self.sensor.sensor_i2c._try_apply_pending_stationary_bias()
         # Complete startup reads before handing log.db ownership to the writer thread.
         self._close_main_db()
         self._start_db_writer()
@@ -427,7 +436,11 @@ class LoggerCore:
         self._closing = True
         primary_error = None
         try:
-            self._stop_imu_log()
+            if self.imu_db is not None and self.imu_db.active:
+                self._stop_imu_log()
+            else:
+                self.sensor.sensor_i2c.flush_imu_log()
+            await self.sensor.sensor_i2c.wait_gyro_bias_save()
             await self.sensor.quit()
             if self._wheel_circumference_write is not None:
                 await self._wheel_circumference_write
@@ -957,6 +970,8 @@ class LoggerCore:
             db.stop()
 
     def _reset_ride_clock(self):
+        self.last_confirmed_ride_utc = None
+        self._clock_utc_confirmed = False
         self._clock_utc_base_s = None
         self._clock_mono_base_s = None
         self._elapsed_base_s = 0.0
@@ -1253,6 +1268,24 @@ class LoggerCore:
         gps = getattr(self.sensor, "sensor_gps", None)
         return gps is not None and gps.is_real and not gps.is_utc_ready
 
+    def trusted_utc_now(self, mono_s=None) -> float | None:
+        if (
+            self._initializing_sensors or self._resume_pending_utc_sync
+            or self._start_time_untrusted_clock
+        ):
+            return None
+        if (
+            self._clock_utc_confirmed
+            and self._clock_utc_base_s is not None and self._clock_mono_base_s is not None
+        ):
+            # A completed stop window can predate the GNSS anchor.
+            stamp = time.monotonic() if mono_s is None else mono_s
+            return self._clock_utc_base_s + (stamp - self._clock_mono_base_s)
+        if self._has_unsynced_real_gps():
+            return None
+        now = datetime.now(timezone.utc).timestamp()
+        return now if mono_s is None else now - max(0.0, time.monotonic() - mono_s)
+
     def _anchor_ride_clock(self, utc_s=None, mono_s=None):
         if utc_s is None:
             utc_s = datetime.now(timezone.utc).timestamp()
@@ -1260,6 +1293,7 @@ class LoggerCore:
                 # Protect both timeout and early manual START until GNSS supplies UTC.
                 floor_s = _PARSE_ISO_DATETIME(self.last_timestamp).timestamp() + 1.0
                 utc_s = max(utc_s, floor_s)
+        self._clock_utc_confirmed = False
         self._clock_utc_base_s = float(utc_s)
         self._clock_mono_base_s = time.monotonic() if mono_s is None else float(mono_s)
 
@@ -1341,6 +1375,7 @@ class LoggerCore:
         now_utc_ts = datetime.now(timezone.utc).timestamp()
         if confirmed:
             now_utc_ts += delta_s
+        confirmed_utc_ts = now_utc_ts
         prev_utc_ts = (
             self._clock_utc_base_s + max(0.0, now_mono_s - self._clock_mono_base_s)
             if self._clock_utc_base_s is not None
@@ -1379,9 +1414,11 @@ class LoggerCore:
         if resumed:
             self._anchor_elapsed_time(base_elapsed_s=now_utc_ts - start_time)
         if source == "gnss":
+            self._clock_utc_confirmed = True
             self._start_time_untrusted_clock = False
             self._resume_pending_utc_sync = False
             self._pending_sync_rowid_range = None
+            self.sensor.on_trusted_utc_confirmed(confirmed_utc_ts, now_mono_s)
         if not apply_shift:
             return
         if self.imu_db is not None and self.imu_db.active:
@@ -1443,6 +1480,20 @@ class LoggerCore:
 
     def resume(self):
         self._init_record_sequence()
+        self.last_confirmed_ride_utc = None
+        self.cur.execute(
+            "SELECT timestamp FROM BIKECOMPUTER_LOG WHERE clock_pending = 0 "
+            "ORDER BY rowid DESC LIMIT 1"
+        )
+        row = self.cur.fetchone()
+        if row is not None:
+            try:
+                stamp = _PARSE_ISO_DATETIME(row[0])
+                if stamp.tzinfo is None:
+                    stamp = stamp.replace(tzinfo=timezone.utc)
+                self.last_confirmed_ride_utc = stamp.timestamp()
+            except (TypeError, ValueError, OverflowError, OSError):
+                pass
         self.cur.execute("SELECT count(*) FROM BIKECOMPUTER_LOG")
         res = self.cur.fetchone()
         if res[0] == 0:

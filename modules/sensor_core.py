@@ -69,6 +69,7 @@ class _GNSSQualityEndpoint:
 
 
 class SensorCore:
+    G_F1_RESUME_MAX_GAP_S = 6 * 3600
     NP_WINDOW_SIZE = NP_WINDOW_SIZE_DEFAULT
     WIND_ACCUMULATED_STATE_KEY = "wind_accumulated_values"
     HEADING_SPEED_MAX_AGE_S = SynchronizedYaw.G_SPEED_MAX_AGE_S
@@ -177,6 +178,7 @@ class SensorCore:
     cpu_status_bar_color_high = "#ff4d4d"
 
     imu_db = None
+    _pending_f1_restore = None
     status_quit = False
     _PERF_SENSOR_LOG_INTERVAL_SEC = 30.0
     _WALL_CLOCK_JUMP_THRESHOLD_S = 0.05
@@ -487,7 +489,8 @@ class SensorCore:
         self.sensor_i2c.quit()
         await self.sensor_i2c.close_bhi3()
         await self.sensor_i2c.wait_mag_calibration_log()
-        await self.sensor_i2c.wait_riding_roll_save()
+        self.sensor_i2c.flush_imu_log()
+        await self.sensor_i2c.wait_gyro_bias_save()
         await self.sensor_ant.close()
         await self.sensor_ble.close()
         await self.sensor_gps.quit()
@@ -520,25 +523,56 @@ class SensorCore:
         self.sensor_gps.reset()
         self.sensor_ant.reset()
         self.sensor_ble.reset()
+        self.sensor_i2c._pending_stationary_bias = None
         self.sensor_i2c.reset()
         self.reset_internal()
         self.reset_magnetic_heading_correction("ride_reset")
         self.heading_resync.reset()
 
-    def initialize_magnetic_heading_correction(self, *, resume, ride_start_time):
+    def initialize_magnetic_heading_correction(
+        self, *, resume, last_confirmed_ride_utc, trusted_now_utc
+    ):
         model = self.magnetic_heading_correction
-        saved = self.config.state.values.pop(model.G_STATE_KEY, None)
+        saved = self.config.state.values.get(model.G_STATE_KEY)
+        self._pending_f1_restore = None
+        self._magnetic_saved_revision = -1
+        can_resume = resume and saved is not None
+        if can_resume and trusted_now_utc is not None:
+            self._restore_f1(saved, last_confirmed_ride_utc, trusted_now_utc)
+        elif can_resume and model.validate_snapshot(saved):
+            self._pending_f1_restore = (
+                saved, last_confirmed_ride_utc,
+                self.sensor_i2c.magnetic_heading_calibration_epoch,
+            )
+        else:
+            self.config.state.values.pop(model.G_STATE_KEY, None)
+
+    def _restore_f1(self, saved, last_confirmed_ride_utc, now_utc):
+        model = self.magnetic_heading_correction
+        state = self.config.state
         if (
-            resume
-            and ride_start_time is not None
-            and datetime.fromtimestamp(ride_start_time).date() == datetime.now().date()
-            and saved is not None
+            last_confirmed_ride_utc is not None
+            and 0 <= now_utc - last_confirmed_ride_utc <= self.G_F1_RESUME_MAX_GAP_S
             and model.restore(saved)
         ):
-            self.config.state.values[model.G_STATE_KEY] = model.snapshot()
-        self._magnetic_saved_revision = -1
+            state.values[model.G_STATE_KEY] = model.snapshot()
+        elif state.values.pop(model.G_STATE_KEY, None) is not None:
+            self.sensor_i2c._schedule_motion_state_write(state)
+
+    def on_trusted_utc_confirmed(self, now_utc_ts, now_mono_s):
+        if self._pending_f1_restore is not None:
+            saved, last_confirmed_ride_utc, expected_epoch = self._pending_f1_restore
+            self._pending_f1_restore = None
+            model = self.magnetic_heading_correction
+            if (
+                self.sensor_i2c.magnetic_heading_calibration_epoch == expected_epoch
+                and self.config.state.values.get(model.G_STATE_KEY) is saved
+            ):
+                self._restore_f1(saved, last_confirmed_ride_utc, now_utc_ts)
+        self.sensor_i2c._try_apply_pending_stationary_bias(now_utc_ts)
 
     def reset_magnetic_heading_correction(self, reason, *, calibration=False):
+        self._pending_f1_restore = None
         self.magnetic_heading_correction.reset(reason, calibration=calibration)
         self.heading_fusion.reset()
         self.heading_resync.reset_heading()
@@ -839,7 +873,8 @@ class SensorCore:
             not self.sensor_i2c.do_mag_calibration
             and not self.sensor_i2c.do_stationary_calibration
         )
-        eligible = riding and physical_ready
+        f1_enabled = self._pending_f1_restore is None
+        eligible = riding and physical_ready and f1_enabled
         if not eligible:
             self._f1_reference_eligible_since_s = None
         elif self._f1_previously_eligible is not True:
@@ -851,6 +886,8 @@ class SensorCore:
         i2c.update(pitch=pitch, roll=roll, grade_pitch=100 * math.tan(pitch))
 
         def correct_phase(phase):
+            if not f1_enabled:
+                return (phase + declination) % 360
             return model.correct_heading_for_motion(phase, declination)
 
         # Publish against the current model before learning from this update.
@@ -890,7 +927,7 @@ class SensorCore:
                 magnetic_heading=correct_phase(phase),
                 magnetic_at=magnetic_at,
                 magnetic_field=motion.magnetic_field_ut,
-                model_ready=model.uses_f1(fallback_phase),
+                model_ready=f1_enabled and model.uses_f1(fallback_phase),
                 physical_ready=physical_ready,
                 now_s=mono_now_s,
                 magnetic_at_s=magnetic_fresh_s,
@@ -925,7 +962,7 @@ class SensorCore:
         learning_enabled = False
         integrated["heading_magnetic_raw_deg"] = magnetic_raw
         integrated["heading_magnetic_declination_deg"] = declination
-        if supports_gyro_intervals:
+        if supports_gyro_intervals and f1_enabled:
             def speed_allowed(gps_speed):
                 return model.learning_allowed(
                     wheel_speed=wheel_speed,
@@ -1013,7 +1050,7 @@ class SensorCore:
                 ),
             )
         if (
-            supports_gyro_intervals and active_ride
+            supports_gyro_intervals and active_ride and f1_enabled
             and model.revision != self._magnetic_saved_revision
         ):
             # Existing AppState writers persist this owned snapshot; no new loop I/O.
