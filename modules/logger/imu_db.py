@@ -1,6 +1,7 @@
 """SQLite diagnostics owned by the ride logger and written off the event loop."""
 
 from collections import defaultdict
+from contextlib import closing
 from datetime import datetime, timezone
 import json
 from math import isfinite
@@ -13,7 +14,7 @@ from time import monotonic, time_ns
 from modules.app_logger import app_logger
 
 IMU_COORDINATE_VERSION = 1
-IMU_DB_SCHEMA_VERSION = 23  # Motion uses stationary=0, stopped=1 and moving=2.
+IMU_DB_SCHEMA_VERSION = 25  # Shared ride record IDs.
 
 _TABLES = {
     "session": "utc_ns INTEGER, monotonic_s REAL, coordinate_version INTEGER",
@@ -114,7 +115,8 @@ _TABLES = {
         "gps_relative TEXT, magnetic_relative TEXT, relative_comparison TEXT"
     ),
     "ride_sample": (
-        "timestamp TEXT, total_timer_time INTEGER, magnetic_deg REAL, corrected_deg REAL, "
+        "record_id INTEGER, timestamp TEXT, total_timer_time INTEGER, "
+        "magnetic_deg REAL, corrected_deg REAL, "
         "heading_reason TEXT, pitch REAL, roll REAL, motion INTEGER, "
         "any_motion_events INTEGER, no_motion_events INTEGER"
     ),
@@ -174,6 +176,15 @@ class ImuDB:
         self._dropped = 0
         # ANT can enqueue rows from its receive thread.
         self._enqueue_lock = RLock()
+
+    def max_record_id(self):
+        """Read the last durable sample ID before the writer starts."""
+        if not self.path.exists():
+            return 0
+        with closing(self._open()) as con:
+            return con.execute(
+                "SELECT COALESCE(MAX(record_id), 0) FROM ride_sample"
+            ).fetchone()[0]
 
     def start(self):
         with self._enqueue_lock:

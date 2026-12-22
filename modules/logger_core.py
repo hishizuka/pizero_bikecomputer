@@ -19,18 +19,11 @@ from modules.sensor.sensor_imu import motion_event_counts_since
 from modules.utils.crdp import rdp
 from modules.utils.cmd import exec_cmd
 from modules.utils.date import datetime_myparser
-from modules.utils.time import is_recording_active, set_time
+from modules.utils.time import is_recording_active
 from modules.utils.timer import Timer
 
 _PARSE_ISO_DATETIME = datetime.fromisoformat
 _UTC_FROM_TIMESTAMP = datetime.fromtimestamp
-
-
-def _parse_iso_utc_ts(ts_str):
-    dt = _PARSE_ISO_DATETIME(ts_str)
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.timestamp()
 
 
 class LoggerCore:
@@ -96,6 +89,8 @@ class LoggerCore:
     last_timestamp = None
     _PERF_LOGGER_LOG_INTERVAL_SEC = 30.0
     _SQL_COMMIT_INTERVAL_SEC = 5.0
+    _RESUME_UTC_TIMEOUT_SEC = 20.0
+    _RESUME_UTC_POLL_SEC = 0.2
     _CONFIRMED_CLOCK_SHIFT_THRESHOLD_SEC = 0.5
 
     def __init__(self, config):
@@ -105,21 +100,14 @@ class LoggerCore:
         self.clear_short_log()
         self._db_writer = None
         self._closing = False
+        self._manual_generation = 0
         self._wheel_circumference_write = None
         self.imu_db = None
         self._riding_roll_imu_db = None
         self._motion_event_baseline = (None, (np.nan, np.nan))
-        self._clock_utc_base_s = None
-        self._clock_mono_base_s = None
-        self._elapsed_base_s = 0.0
-        self._elapsed_anchor_mono_s = None
-        self._elapsed_anchor_start_time = None
-        self._resumed_min_elapsed_s = 0.0
-        self._resume_pending_utc_sync = False
-        self._start_time_untrusted_clock = False
-        self._next_log_rowid = 1
-        self._log_insert_sql = None
-        self._pending_sync_rowid_range = None
+        self._reset_ride_clock()
+        self._next_record_id = 1
+        self._clock_sync_group = 1
         # Emit debug metrics at a fixed cadence to reduce log volume.
         self._perf_logger_window = max(
             1,
@@ -366,6 +354,7 @@ class LoggerCore:
         first_row = self.cur.fetchone()
         if first_row is None:
             self.reset()
+            self._init_record_sequence()
         else:
             self.resume()
             self.resume_status = True
@@ -405,56 +394,27 @@ class LoggerCore:
             "G_MANUAL_STATUS", self.config.G_MANUAL_STATUS
         )
         if self.config.G_MANUAL_STATUS == "START":
-            # restore system time from self.last_timestamp or self.sensor.gps.get_utc_time(g.time)
             self.config.G_MANUAL_STATUS = "STOP"
-            await self.restore_utc_time()
-            # Keep START idempotent if the user already started during the restore wait.
-            if self.config.G_MANUAL_STATUS != "START":
+            if await self.restore_utc_time():
                 self.start_and_stop_manual()
 
-    async def restore_utc_time(self):
-        # Only receivers that still need UTC should wait for a fix or use the DB.
+    async def restore_utc_time(self) -> bool:
+        """Wait for UTC and report whether automatic START is still requested."""
         gps = self.sensor.sensor_gps
-        if not gps.is_real:
-            return
-
-        count = 0
-        count_max = 60
-        while (
-            not gps.is_utc_ready
-            and not is_recording_active(self.config)
-            and count < count_max
+        generation = self._manual_generation
+        deadline = time.monotonic() + self._RESUME_UTC_TIMEOUT_SEC
+        while generation == self._manual_generation and not is_recording_active(
+            self.config
         ):
-            await asyncio.sleep(1)
-            count += 1
-
-        if gps.is_utc_ready:
-            if self._resume_pending_utc_sync:
-                self.on_wall_clock_confirmed("gnss")
-            return
-
-        if not is_recording_active(self.config) and self.last_timestamp:
-            parsed = datetime_myparser(self.last_timestamp)
-            if parsed is not None:
-                delta = count + int(self.config.boot_time * 1.25)
-                utctime = parsed + timedelta(seconds=delta)
-                if utctime > datetime.now(timezone.utc):
-                    loop = asyncio.get_running_loop()
-                    await asyncio.to_thread(
-                        set_time,
-                        utctime.isoformat(),
-                        allow_check=lambda: (
-                            not gps.is_utc_ready
-                            and not is_recording_active(self.config)
-                        ),
-                        on_synced=lambda delta_s: (
-                            loop.call_soon_threadsafe(
-                                self.on_wall_clock_synced, delta_s, "db_fallback"
-                            )
-                            if loop.is_running()
-                            else self.on_wall_clock_synced(delta_s, "db_fallback")
-                        ),
-                    )
+            # Only the GNSS callback knows the measured offset. It may still be queued.
+            if not self._resume_pending_utc_sync or gps.is_utc_ready:
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._anchor_ride_clock()
+                return True
+            await asyncio.sleep(min(self._RESUME_UTC_POLL_SEC, remaining))
+        return False
 
     def _stop_imu_log(self):
         if (db := self.imu_db) is not None and db.active:
@@ -574,7 +534,10 @@ class LoggerCore:
       lap_power_count INTEGER,
       lap_power_sum INTEGER,
       avg_power_count INTEGER,
-      avg_power_sum INTEGER
+      avg_power_sum INTEGER,
+      record_id INTEGER UNIQUE,
+      clock_pending INTEGER NOT NULL DEFAULT 0,
+      clock_sync_group INTEGER NOT NULL DEFAULT 0
     )"""
         declarations = (
             self.create_table_sql.split("(", 1)[1].rsplit(")", 1)[0].split(",")
@@ -594,7 +557,6 @@ class LoggerCore:
             for row in self.cur.execute("PRAGMA table_info(BIKECOMPUTER_LOG)")
         ]
         if current_columns == expected_columns:
-            self._sync_next_log_rowid()
             return
         if current_columns:
             log_db_moved = self.config.G_LOG_DB + datetime.now().strftime(
@@ -617,14 +579,18 @@ class LoggerCore:
         )
         self.cur.execute("CREATE INDEX timestamp_index ON BIKECOMPUTER_LOG(timestamp)")
         self.con.commit()
-        self._sync_next_log_rowid()
+        self._next_record_id = 1
+        self._clock_sync_group = 1
 
-    def _sync_next_log_rowid(self):
-        if self.cur is not None:
-            row = self.cur.execute(
-                "SELECT COALESCE(MAX(rowid), 0) FROM BIKECOMPUTER_LOG"
-            ).fetchone()
-            self._next_log_rowid = int(row[0]) + 1 if row else 1
+    def _init_record_sequence(self):
+        max_rowid, max_record, max_group = self.cur.execute(
+            "SELECT MAX(rowid), MAX(record_id), MAX(clock_sync_group) "
+            "FROM BIKECOMPUTER_LOG"
+        ).fetchone()
+        # The diagnostic writer can commit before log.db during a power loss.
+        max_imu = self.imu_db.max_record_id() if self.imu_db is not None else 0
+        self._next_record_id = max(max_rowid or 0, max_record or 0, max_imu) + 1
+        self._clock_sync_group = (max_group or 0) + 1
 
     def count_up(self):
         self.calc_gross()
@@ -731,6 +697,8 @@ class LoggerCore:
 
     def start_and_stop(self, status=None, play_buzzer=True):
         if status is not None:
+            # Manual commands supply a status, auto-pause only toggles it.
+            self._manual_generation += 1
             self.config.G_STOPWATCH_STATUS = status
         if self.config.G_STOPWATCH_STATUS != "START":
             self.config.G_STOPWATCH_STATUS = "START"
@@ -827,7 +795,26 @@ class LoggerCore:
         )
         self.config.display.screen_flash_short()
 
+    @staticmethod
+    def _fit_time_range_valid(start_date, end_date):
+        from .logger.logger_fit import LoggerFit
+
+        # An unresolved RTC reset can predate the FIT epoch or overflow
+        # the uint32 elapsed-time field (milliseconds). Keep the DB and CSV.
+        if (
+            start_date.replace(tzinfo=None) < LoggerFit.epoch_datetime
+            or (end_date - start_date).total_seconds() * 1000 >= 2**32 - 1
+        ):
+            app_logger.warning(
+                "Skipping FIT export for unrepresentable ride times: %s to %s",
+                start_date,
+                end_date,
+            )
+            return False
+        return True
+
     def reset_count(self):
+        self._manual_generation += 1
         if self.config.G_MANUAL_STATUS == "START":
             return False
 
@@ -868,7 +855,9 @@ class LoggerCore:
                         app_logger.warning(f"Failed to write csv: {csv_filename}")
                         return False
 
-            if self.config.G_LOG_WRITE_FIT:
+            if self.config.G_LOG_WRITE_FIT and self._fit_time_range_valid(
+                start_date, end_date
+            ):
                 with timers[1]:
                     fit_filename = f"{filename}.fit"
                     if not self.logger_fit.write_log(fit_filename, start_date, end_date):
@@ -967,13 +956,7 @@ class LoggerCore:
         if event_only:
             db.stop()
 
-    def reset(self):
-        # clear lap
-        self.values["count"] = 0
-        self.values["count_lap"] = 0
-        self.values["lap"] = 0
-        self.values["elapsed_time"] = 0
-        self.values["start_time"] = None
+    def _reset_ride_clock(self):
         self._clock_utc_base_s = None
         self._clock_mono_base_s = None
         self._elapsed_base_s = 0.0
@@ -983,6 +966,10 @@ class LoggerCore:
         self._resume_pending_utc_sync = False
         self._start_time_untrusted_clock = False
         self._pending_sync_rowid_range = None
+
+    def reset(self):
+        self._reset_ride_clock()
+        self.values.update(count=0, count_lap=0, lap=0, elapsed_time=0, start_time=None)
         self.values["gross_ave_spd"] = 0
         self.values["gross_diff_time"] = "00:00"
 
@@ -1117,13 +1104,14 @@ class LoggerCore:
             and self._elapsed_anchor_start_time == self.values["start_time"]
         ):
             self.values["elapsed_time"] = max(0, int(self._current_elapsed_s()))
-        row_id = self._next_log_rowid
-        self._next_log_rowid += 1
-        if self._start_time_untrusted_clock or self._resume_pending_utc_sync:
+        record_id = self._next_record_id
+        self._next_record_id += 1
+        pending = self._start_time_untrusted_clock or self._resume_pending_utc_sync
+        if pending:
             if self._pending_sync_rowid_range is None:
-                self._pending_sync_rowid_range = [row_id, row_id]
+                self._pending_sync_rowid_range = [record_id, record_id]
             else:
-                self._pending_sync_rowid_range[1] = row_id
+                self._pending_sync_rowid_range[1] = record_id
         if hasattr(self.sensor, "record_gnss_fix_logged"):
             self.sensor.record_gnss_fix_logged(
                 self.sensor.values["GPS"].get("gnss_fix_id"),
@@ -1134,7 +1122,7 @@ class LoggerCore:
             epoch, totals = i2c["motion_event_epoch"], i2c["motion_event_totals"]
             baseline_epoch, baseline_totals = self._motion_event_baseline
             self.imu_db.put(
-                "ride_sample", now_time.isoformat(), self.values["count"],
+                "ride_sample", record_id, now_time.isoformat(), self.values["count"],
                 value["heading_magnetic_raw_deg"], value["heading_magnetic_deg"],
                 value["heading_selection_reason"], i2c["pitch"], i2c["roll"], i2c["m_stat"],
                 *(motion_event_counts_since(totals, baseline_totals)
@@ -1224,15 +1212,13 @@ class LoggerCore:
             self.average["lap"]["power"]["sum"],
             self.average["entire"]["power"]["count"],
             self.average["entire"]["power"]["sum"],
+            record_id,
+            int(pending),
+            self._clock_sync_group,
         )
-        if self._log_insert_sql is not None:
-            sql = (self._log_insert_sql, (row_id, *sql_values))
-        else:
-            placeholders = ",".join(["?"] * len(sql_values))
-            sql = (f"INSERT INTO BIKECOMPUTER_LOG VALUES({placeholders})", sql_values)
         if self._db_writer is None:
             self._start_db_writer()
-        self._db_writer.execute(*sql)
+        self._db_writer.execute(self._log_insert_sql, (record_id, *sql_values))
         sql_queue_elapsed_ms = (time.perf_counter() - sql_queue_start) * 1000.0
 
         short_log_start = time.perf_counter()
@@ -1268,9 +1254,13 @@ class LoggerCore:
         return gps is not None and gps.is_real and not gps.is_utc_ready
 
     def _anchor_ride_clock(self, utc_s=None, mono_s=None):
-        self._clock_utc_base_s = (
-            datetime.now(timezone.utc).timestamp() if utc_s is None else float(utc_s)
-        )
+        if utc_s is None:
+            utc_s = datetime.now(timezone.utc).timestamp()
+            if self._resume_pending_utc_sync:
+                # Protect both timeout and early manual START until GNSS supplies UTC.
+                floor_s = _PARSE_ISO_DATETIME(self.last_timestamp).timestamp() + 1.0
+                utc_s = max(utc_s, floor_s)
+        self._clock_utc_base_s = float(utc_s)
         self._clock_mono_base_s = time.monotonic() if mono_s is None else float(mono_s)
 
     def _ride_now_utc(self, mono_s):
@@ -1298,76 +1288,48 @@ class LoggerCore:
             )
         return self._resumed_min_elapsed_s
 
-    def _repair_pending_rows(
-        self,
-        start_rid,
-        end_rid,
-        *,
-        shift_s=0.0,
-        elapsed_start_time=None,
-        elapsed_floor_s=0,
-    ):
-        has_ts_shift = abs(shift_s) > 1e-6
-        if not has_ts_shift and elapsed_start_time is None:
-            return
-        shift_delta = timedelta(seconds=float(shift_s))
-        elapsed_floor = int(elapsed_floor_s)
+    def _repair_pending_rows(self, *, shift_s, finalize, elapsed_start_time):
+        # Freeze the pending range before handing the operation to the writer.
+        start_rid, end_rid = self._pending_sync_rowid_range
+        group = self._clock_sync_group
+        shift = timedelta(seconds=shift_s)
+        elapsed_floor = int(self._resumed_min_elapsed_s)
 
         def _repair(cur):
             rows = cur.execute(
-                "SELECT rowid, timestamp FROM BIKECOMPUTER_LOG "
-                "WHERE rowid BETWEEN ? AND ?",
-                (int(start_rid), int(end_rid)),
+                "SELECT rowid, timestamp, elapsed_time FROM BIKECOMPUTER_LOG "
+                "WHERE rowid BETWEEN ? AND ? AND clock_sync_group = ? "
+                "AND clock_pending = 1",
+                (start_rid, end_rid, group),
             ).fetchall()
-            ts_updates = []
-            elapsed_updates = []
-            for rid, ts_str in rows:
-                if ts_str is None:
-                    continue
-                if has_ts_shift:
-                    shifted_dt = _PARSE_ISO_DATETIME(ts_str) + shift_delta
-                    ts_str = shifted_dt.isoformat(sep=" ")
-                    ts_updates.append((ts_str, rid))
+            updates = []
+            for rid, timestamp, elapsed in rows:
+                corrected = _PARSE_ISO_DATETIME(timestamp) + shift
                 if elapsed_start_time is not None:
-                    new_elapsed = max(
-                        elapsed_floor,
-                        int(round(_parse_iso_utc_ts(ts_str) - elapsed_start_time)),
+                    # Use the same truncation as the next tick or immediate LAP.
+                    elapsed = max(
+                        elapsed_floor, int(corrected.timestamp() - elapsed_start_time)
                     )
-                    elapsed_updates.append((new_elapsed, rid))
-            if ts_updates:
-                cur.executemany(
-                    "UPDATE BIKECOMPUTER_LOG SET timestamp = ? WHERE rowid = ?",
-                    ts_updates,
+                updates.append(
+                    (corrected.isoformat(sep=" "), elapsed, int(not finalize), rid)
                 )
-            if elapsed_updates:
-                cur.executemany(
-                    "UPDATE BIKECOMPUTER_LOG SET elapsed_time = ? WHERE rowid = ?",
-                    elapsed_updates,
-                )
-
-        if self._db_writer is not None:
-            self._db_writer.execute_fn(_repair)
-        elif self.cur is not None and self.con is not None:
-            _repair(self.cur)
-            self.con.commit()
-
-    def _reanchor_elapsed_time_after_clock_sync(self, *, from_resume_sync=False):
-        start_time = self.values["start_time"]
-        if start_time is None:
-            return
-        wall_elapsed = datetime.now(timezone.utc).timestamp() - start_time
-        if from_resume_sync:
-            base_elapsed_s = max(self._resumed_min_elapsed_s, wall_elapsed)
-        else:
-            base_elapsed_s = max(
-                self._current_elapsed_s(), self._resumed_min_elapsed_s, wall_elapsed
+            cur.executemany(
+                "UPDATE BIKECOMPUTER_LOG SET timestamp = ?, elapsed_time = ?, "
+                "clock_pending = ? WHERE rowid = ?",
+                updates,
             )
-        self._anchor_elapsed_time(base_elapsed_s=base_elapsed_s)
 
-    def on_wall_clock_confirmed(self, source="gnss"):
-        """Confirm OS wall clock accuracy without stepping the clock."""
+        self._db_writer.execute_fn(_repair)
+
+    def on_gnss_time_write_failed(self, delta_s):
+        # A fresh fix can settle this resume even if the system clock needs retries.
+        if self._resume_pending_utc_sync:
+            self.on_wall_clock_confirmed(delta_s=delta_s)
+
+    def on_wall_clock_confirmed(self, source="gnss", delta_s=0.0):
+        """Apply GNSS minus wall time without stepping the OS clock."""
         if source == "gnss":
-            self._sync_ride_clock(0.0, source, confirmed=True)
+            self._sync_ride_clock(delta_s, source, confirmed=True)
 
     def on_wall_clock_synced(self, delta_s, source="gnss"):
         self._sync_ride_clock(delta_s, source, confirmed=False)
@@ -1377,6 +1339,8 @@ class LoggerCore:
         applied_shift_s = 0.0
         now_mono_s = time.monotonic()
         now_utc_ts = datetime.now(timezone.utc).timestamp()
+        if confirmed:
+            now_utc_ts += delta_s
         prev_utc_ts = (
             self._clock_utc_base_s + max(0.0, now_mono_s - self._clock_mono_base_s)
             if self._clock_utc_base_s is not None
@@ -1384,43 +1348,41 @@ class LoggerCore:
             else now_utc_ts - float(delta_s)
         )
         row_shift_s = now_utc_ts - prev_utc_ts
-        # Ignore clock jitter on confirmation to keep timestamps aligned with imu.db.
+        # Ignore small wall-clock jitter only if there is no measured offset.
+        # Keep the original anchor too, or an immediate LAP could go backwards.
         apply_shift = (
             not confirmed
+            or delta_s != 0.0
             or abs(row_shift_s) >= self._CONFIRMED_CLOCK_SHIFT_THRESHOLD_SEC
         )
-        effective_shift_s = row_shift_s if apply_shift else 0.0
-        self._anchor_ride_clock(now_utc_ts, now_mono_s)
-        was_pending = self._resume_pending_utc_sync
+        if apply_shift:
+            self._anchor_ride_clock(now_utc_ts, now_mono_s)
+        else:
+            now_utc_ts = prev_utc_ts
+            row_shift_s = 0.0
+
+        if self._start_time_untrusted_clock and apply_shift:
+            candidate = round(now_utc_ts - self._current_elapsed_s())
+            shifted = candidate != self.values["start_time"]
+            self.values["start_time"] = candidate
+            self._elapsed_anchor_start_time = candidate
+
+        resumed = self._resume_pending_utc_sync
         start_time = self.values["start_time"]
-        if start_time is not None:
-            if self._start_time_untrusted_clock and apply_shift:
-                candidate = int(round(now_utc_ts - self._current_elapsed_s()))
-                if abs(candidate - start_time) >= 1.0:
-                    self.values["start_time"] = candidate
-                    self._elapsed_anchor_start_time = candidate
-                    shifted = True
-            if self._pending_sync_rowid_range is not None and (
-                was_pending or apply_shift
-            ):
-                start_rid, end_rid = self._pending_sync_rowid_range
-                self._repair_pending_rows(
-                    start_rid,
-                    end_rid,
-                    shift_s=effective_shift_s,
-                    elapsed_start_time=(
-                        self.values["start_time"] if was_pending else None
-                    ),
-                    elapsed_floor_s=int(self._resumed_min_elapsed_s),
-                )
-                applied_shift_s = effective_shift_s
+        if self._pending_sync_rowid_range is not None:
+            self._repair_pending_rows(
+                shift_s=row_shift_s,
+                elapsed_start_time=start_time if resumed else None,
+                finalize=source == "gnss",
+            )
+            applied_shift_s = row_shift_s
+        if resumed:
+            self._anchor_elapsed_time(base_elapsed_s=now_utc_ts - start_time)
         if source == "gnss":
             self._start_time_untrusted_clock = False
             self._resume_pending_utc_sync = False
             self._pending_sync_rowid_range = None
-        if was_pending and source in ("gnss", "db_fallback"):
-            self._reanchor_elapsed_time_after_clock_sync(from_resume_sync=True)
-        if confirmed and not apply_shift:
+        if not apply_shift:
             return
         if self.imu_db is not None and self.imu_db.active:
             self.imu_db.event(
@@ -1444,13 +1406,7 @@ class LoggerCore:
                 base_elapsed_s=datetime.now(timezone.utc).timestamp() - start_time
             )
         # [s]
-        self.values["elapsed_time"] = max(
-            0,
-            int(
-                self._elapsed_base_s
-                + max(0.0, time.monotonic() - self._elapsed_anchor_mono_s)
-            ),
-        )
+        self.values["elapsed_time"] = max(0, int(self._current_elapsed_s()))
 
         # gross_ave_spd
         if self.values["elapsed_time"] == 0:
@@ -1486,6 +1442,7 @@ class LoggerCore:
         # print(self.values['elapsed_time'], self.values['gross_ave_spd'], self.values['gross_diff_time'], round(diff_time,1))
 
     def resume(self):
+        self._init_record_sequence()
         self.cur.execute("SELECT count(*) FROM BIKECOMPUTER_LOG")
         res = self.cur.fetchone()
         if res[0] == 0:
@@ -1504,7 +1461,8 @@ class LoggerCore:
         self.cur.execute("\
       SELECT %s FROM BIKECOMPUTER_LOG\
       WHERE total_timer_time = (SELECT MAX(total_timer_time) FROM BIKECOMPUTER_LOG) \
-      AND lap = (SELECT MAX(lap) FROM BIKECOMPUTER_LOG)" % (row_all))
+      AND lap = (SELECT MAX(lap) FROM BIKECOMPUTER_LOG) \
+      ORDER BY rowid DESC LIMIT 1" % (row_all))
         *value, recorded_gps_distance = self.cur.fetchone()
         (
             self.last_timestamp,
@@ -1610,15 +1568,14 @@ class LoggerCore:
             if max_elapsed_row is not None and max_elapsed_row[0] is not None
             else 0.0
         )
-        self._sync_next_log_rowid()
         if first_row[0] is not None:
             parsed_first = datetime_myparser(first_row[0])
             if parsed_first is not None:
                 self.values["start_time"] = int(parsed_first.timestamp() - first_row[1])
+                self._resume_pending_utc_sync = self._has_unsynced_real_gps()
                 self._anchor_ride_clock()
                 self._start_time_untrusted_clock = False
                 self._pending_sync_rowid_range = None
-                self._resume_pending_utc_sync = self._has_unsynced_real_gps()
                 if self._resume_pending_utc_sync:
                     # Wait for trusted UTC before adding wall-clock pause duration;
                     # an ahead RTC would otherwise permanently inflate elapsed_time.

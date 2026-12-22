@@ -670,36 +670,29 @@ class AbstractSensorGPS(Sensor, metaclass=abc.ABCMeta):
         if self.is_utc_ready:
             return False
         logger = getattr(self.config, "logger", None)
-        has_open_ride = (
-            logger is not None
-            and logger.values.get("start_time") is not None
-            and not bool(getattr(logger, "_resume_pending_utc_sync", False))
-        )
+        has_open_ride = logger is not None and logger.values["start_time"] is not None
         if is_recording_active(self.config) or has_open_ride:
             # Allow one initial GNSS clock fix during an open ride only when
             # wall clock error is large (e.g. RTC-less Pi or resumed after power-off).
             return abs(delta_s) > self._RECORDING_INITIAL_SYNC_THRESHOLD_S
         return True
 
-    def _notify_logger_wall_clock_synced(self, delta_s):
+    def _notify_logger_clock(self, method, *args):
         logger = getattr(self.config, "logger", None)
-        if logger is None or not hasattr(logger, "on_wall_clock_synced"):
+        callback = getattr(logger, method, None)
+        if callback is None:
             return
         loop = self._utc_time_loop
         if loop is not None and loop.is_running():
-            loop.call_soon_threadsafe(logger.on_wall_clock_synced, delta_s, "gnss")
+            loop.call_soon_threadsafe(callback, *args)
         else:
-            logger.on_wall_clock_synced(delta_s, "gnss")
+            callback(*args)
 
-    def _notify_logger_wall_clock_confirmed(self):
-        logger = getattr(self.config, "logger", None)
-        if logger is None or not hasattr(logger, "on_wall_clock_confirmed"):
-            return
-        loop = self._utc_time_loop
-        if loop is not None and loop.is_running():
-            loop.call_soon_threadsafe(logger.on_wall_clock_confirmed, "gnss")
-        else:
-            logger.on_wall_clock_confirmed("gnss")
+    def _notify_logger_wall_clock_synced(self, delta_s):
+        self._notify_logger_clock("on_wall_clock_synced", delta_s, "gnss")
+
+    def _notify_logger_wall_clock_confirmed(self, delta_s=0.0):
+        self._notify_logger_clock("on_wall_clock_confirmed", "gnss", delta_s)
 
     def _on_gnss_time_synced(self, delta_s):
         # Executed inside TIME_SYNC_LOCK so waiting Gadgetbridge syncs observe
@@ -708,11 +701,17 @@ class AbstractSensorGPS(Sensor, metaclass=abc.ABCMeta):
         self._utc_time_confirmed = True
         self._notify_logger_wall_clock_synced(delta_s)
 
-    def _on_gnss_time_confirmed(self, _delta_s):
+    def _on_gnss_time_confirmed(self, delta_s):
         # Wall clock is already accurate within threshold during recording:
         # confirm UTC without stepping OS clock or claiming is_time_modified.
         self._utc_time_confirmed = True
-        self._notify_logger_wall_clock_confirmed()
+        self._notify_logger_wall_clock_confirmed(delta_s)
+
+    def _on_time_write_failed(self, delta_s):
+        self._time_sync_next_allowed = (
+            time_module.monotonic() + self._TIME_SYNC_RETRY_SEC
+        )
+        self._notify_logger_clock("on_gnss_time_write_failed", delta_s)
 
     async def _utc_time_worker(self):
         # Run UTC time parsing and system time sync in a thread to keep the main asyncio loop responsive.
@@ -739,6 +738,10 @@ class AbstractSensorGPS(Sensor, metaclass=abc.ABCMeta):
                     raise
                 except Exception:
                     app_logger.exception("Failed to update UTC time")
+
+    @property
+    def _time_sync_max_age(self):
+        return max(2.0 * getattr(self.config, "G_GPS_INTERVAL", 1.0), 2.0)
 
     def _update_utc_time_sync(
         self, gps_time, mode=None, received_at=None, gps_source=None
@@ -787,18 +790,17 @@ class AbstractSensorGPS(Sensor, metaclass=abc.ABCMeta):
         now = time_module.monotonic()
         if now < self._time_sync_next_allowed:
             return
-        self._time_sync_next_allowed = now + self._TIME_SYNC_RETRY_SEC
 
-        max_age_s = max(2.0 * getattr(self.config, "G_GPS_INTERVAL", 1.0), 2.0)
         try:
             set_time(
                 gps_time,
                 received_monotonic=received_at,
-                max_age_s=max_age_s,
+                max_age_s=self._time_sync_max_age,
                 allow_check=self._can_sync_system_time,
                 delta_check=self._allow_gnss_time_sync_delta,
                 on_synced=self._on_gnss_time_synced,
                 on_confirmed=self._on_gnss_time_confirmed,
+                on_write_failed=self._on_time_write_failed,
             )
         except Exception:
             app_logger.exception("Failed to set time")

@@ -124,6 +124,12 @@ def _to_utc_datetime(value):
     return dt.astimezone(timezone.utc)
 
 
+def _fresh_time_sample(age_s, max_age_s):
+    return math.isfinite(age_s) and age_s >= 0 and (
+        max_age_s is None or age_s <= max_age_s
+    )
+
+
 def _apply_os_clock_single_write(
     base_dt, *, received_monotonic=None, max_age_s=None, target_time=None
 ):
@@ -135,9 +141,7 @@ def _apply_os_clock_single_write(
         if received_monotonic is not None:
             now_mono = time.monotonic()
             elapsed = now_mono - received_monotonic
-            if not math.isfinite(elapsed) or elapsed < 0:
-                return False
-            if max_age_s is not None and elapsed > max_age_s:
+            if not _fresh_time_sample(elapsed, max_age_s):
                 return False
             target_ns = base_ns + round(elapsed * 1_000_000_000)
         else:
@@ -200,6 +204,7 @@ def set_time(
     delta_check=None,
     on_synced=None,
     on_confirmed=None,
+    on_write_failed=None,
 ):
     base_dt = _to_utc_datetime(time_info)
 
@@ -218,9 +223,7 @@ def set_time(
         before_mono_s = time.monotonic()
         if received_monotonic is not None:
             elapsed_s = before_mono_s - received_monotonic
-            if not math.isfinite(elapsed_s) or elapsed_s < 0:
-                return False
-            if max_age_s is not None and elapsed_s > max_age_s:
+            if not _fresh_time_sample(elapsed_s, max_age_s):
                 app_logger.debug("skip stale time sync: elapsed=%.3fs", elapsed_s)
                 return False
             dt = base_dt + timedelta(seconds=elapsed_s)
@@ -261,6 +264,12 @@ def set_time(
                 )
             if on_synced is not None:
                 on_synced(actual_delta_s)
+        elif on_write_failed is not None and (
+            received_monotonic is None
+            or _fresh_time_sample(time.monotonic() - received_monotonic, max_age_s)
+        ):
+            # A fix may expire while waiting for the privileged clock helper.
+            on_write_failed(delta_s)
         return ok
 
 

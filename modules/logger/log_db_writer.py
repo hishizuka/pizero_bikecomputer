@@ -277,6 +277,20 @@ class LogDBWriter:
                     continue
                 raise
 
+    @staticmethod
+    def _execute_atomic(cur, fn):
+        # Keep preceding inserts and leave commit timing to the writer.
+        if not cur.connection.in_transaction:
+            cur.execute("BEGIN")
+        cur.execute("SAVEPOINT log_operation")
+        try:
+            fn(cur)
+        except BaseException:
+            cur.execute("ROLLBACK TO log_operation")
+            raise
+        finally:
+            cur.execute("RELEASE log_operation")
+
     def _run(self):
         con = None
         cur = None
@@ -330,7 +344,7 @@ class LogDBWriter:
                         if command == "execute":
                             cur.execute(sql_text, sql_values)
                         else:
-                            fn(cur)
+                            self._execute_atomic(cur, fn)
                         dirty = True
                         now = time.monotonic()
                         if deadline is None:

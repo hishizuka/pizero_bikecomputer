@@ -20,7 +20,8 @@ _ROTATION_FIELDS = (
     "reference_frame measured_at_ns seq stream_epoch source_id session_id clock_id"
 ).split()
 _CSV_COLUMNS = (
-    "lap,timer,timestamp,total_timer_time,elapsed_time,heart_rate,speed,cadence,power,distance,"
+    "lap,timer,timestamp,total_timer_time,elapsed_time,record_id,"
+    "heart_rate,speed,cadence,power,distance,"
     "accumulated_power,position_long,position_lat,raw_long,raw_lat,altitude,gps_altitude,raw_gps_altitude,course_altitude,"
     "dem_altitude,gps_speed,gps_distance,gps_mode,gps_used_sats,gps_total_sats,"
     "gps_position_quality_state,gps_position_quality_reason,gps_position_distance_ratio,"

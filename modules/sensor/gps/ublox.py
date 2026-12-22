@@ -326,6 +326,8 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
             self._start_gnss_connection_epoch()
             self._transport_open_time = time.monotonic()
             self._last_ubx_receive_time = self._transport_open_time
+            self._uart_checked_at = self._transport_open_time
+            self._uart_pending_bytes = 0
         except Exception:
             self._close_transport()
             raise
@@ -393,8 +395,26 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
 
     def _read_transport(self):
         try:
+            # Bytes already waiting after a stall have no reliable arrival
+            # time. Keep the cutoff through the whole backlog, including ACKs.
+            if self.transport_type == "uart":
+                now = time.monotonic()
+                if (
+                    not self._uart_pending_bytes
+                    or now - self._uart_checked_at > self._time_sync_max_age
+                ):
+                    self._uart_pending_since = self._uart_checked_at
+                    self._uart_pending_bytes = self.transport.in_waiting
+                    self._uart_checked_at = now
             raw, parsed = _retry_interrupted_system_call(self._reader.read)
             received_at = time.monotonic() if parsed is not None else None
+            if self.transport_type == "uart" and self._uart_pending_bytes and raw:
+                self._uart_pending_bytes = max(0, self._uart_pending_bytes - len(raw))
+                if (
+                    received_at is not None
+                    and received_at - self._uart_pending_since > self._time_sync_max_age
+                ):
+                    received_at = self._uart_pending_since
             return raw, parsed, received_at
         except Exception as exc:
             if _is_interrupted_system_call(exc):
@@ -548,6 +568,8 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
         reset_input_buffer = getattr(self.transport, "reset_input_buffer", None)
         if reset_input_buffer is not None:
             reset_input_buffer()
+            self._uart_checked_at = time.monotonic()
+            self._uart_pending_bytes = 0
 
     def _quiet_uart_output(self, direct=False):
         if self.transport_type != "uart":
@@ -1305,6 +1327,12 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
 
     async def _handle_reader_message(self, raw, parsed, *, received_at=None):
         identity = parsed.identity
+        if (
+            received_at is not None
+            and (identity.startswith("NAV-") or identity == "RXM-SFRBX")
+            and time.monotonic() - received_at > self._time_sync_max_age
+        ):
+            return
         if identity in ("ACK-ACK", "ACK-NAK", "CFG-VALGET", "CFG-NAV5"):
             self._handle_configuration_reply(parsed)
         if identity == "NAV-PVT":
@@ -1329,7 +1357,7 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
     async def _handle_nav_pvt(self, parsed, *, received_at=None):
         if received_at is None:
             received_at = time.monotonic()
-        if parsed.fixType >= 3:
+        if parsed.fixType in (3, 4):
             mode = NMEA_MODE_3D
         elif parsed.fixType == 2:
             mode = NMEA_MODE_2D
@@ -1377,7 +1405,7 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
             gps_source="ublox",
             gps_time_s=gps_time_s,
         )
-        if parsed.fixType >= 3:
+        if mode == NMEA_MODE_3D:
             self._has_fix = True
             self._maybe_apply_power_save("first fix", direct=True)
 
@@ -1620,7 +1648,7 @@ def _nonnegative_diag_speed(value):
 
 
 def _nav_pvt_time_and_seconds(parsed):
-    if not parsed.validDate or not parsed.validTime:
+    if not (parsed.validDate and parsed.validTime and parsed.fullyResolved):
         return None, None
     leap_second = parsed.second == 60
     try:
