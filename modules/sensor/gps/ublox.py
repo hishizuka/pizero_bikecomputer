@@ -157,6 +157,7 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
         self.init_qzss_dcr()
         self._configuration_reply = None
         self._configuration_lock = threading.Lock()
+        self._update_task = None
         self._dcr_startup_task = None
         self._receiver_diagnostics_task = None
         self._nav_cov_task = None
@@ -228,37 +229,51 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
             "error": None,
         }
 
+    @staticmethod
+    async def _cancel_tasks(*tasks):
+        active = [task for task in tasks if task is not None]
+        for task in active:
+            task.cancel()
+        await asyncio.gather(*active, return_exceptions=True)
+
     async def quit(self):
-        await super().quit()
+        self.quit_status = True
         if self._assistnow_task is not None:
             self._assistnow_task.cancel()
-        if self._dcr_startup_task is not None:
-            self._dcr_startup_task.cancel()
-            await asyncio.gather(self._dcr_startup_task, return_exceptions=True)
-        self._close_transport()
-        await self.stop_qzss_dcr()
+        if (
+            self._update_task is not None
+            and self._update_task is not asyncio.current_task()
+        ):
+            await self._cancel_tasks(self._update_task)
+        else:
+            self._close_transport()
+            await self.stop_qzss_dcr()
+        await super().quit()
 
     async def update(self):
+        self._update_task = asyncio.current_task()
         try:
-            if self._qzss_dcr_enabled():
-                await self.start_qzss_dcr()
             while not self.quit_status:
                 try:
                     if self._bridge_gps and self._bridge_needs_detect:
-                        self.uart_device = await asyncio.to_thread(
+                        self.uart_device = await self.device_call(
                             detect_uart_ublox_device, True
                         )
                         if self.uart_device is None:
                             raise ConnectionError("GPS bridge is unavailable")
                         self._bridge_needs_detect = False
-                    self._open_transport()
-                    self._configure_receiver()
+                    if self.quit_status:
+                        break
+                    # The startup worker owns the transport until configuration
+                    # finishes. Cancellation waits for it before closing the port.
+                    await self.device_call(self._open_and_configure_receiver)
+                    if self.quit_status:
+                        break
+                    # The settings lock also serializes decoder initialization.
                     self._dcr_startup_task = asyncio.create_task(
                         self.set_qzss_dcr_enabled(self._qzss_dcr_enabled())
                     )
                     await self._read_loop()
-                except asyncio.CancelledError:
-                    raise
                 except Exception as exc:
                     if self._qzss_dcr_decoder_available:
                         from azarashi import AzarashiFixTheCall
@@ -266,19 +281,21 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
                         if isinstance(exc, AzarashiFixTheCall):
                             raise
                     app_logger.error(f"[UBlox] {exc}")
-                    self._close_transport()
-                    await asyncio.sleep(1.0)
                 finally:
-                    if self._dcr_startup_task is not None:
-                        self._dcr_startup_task.cancel()
-                        await asyncio.gather(
-                            self._dcr_startup_task, return_exceptions=True
-                        )
-                        self._dcr_startup_task = None
-
+                    # Wake pending configuration exchanges before joining them.
+                    self._close_transport()
+                    await self._cancel_tasks(self._dcr_startup_task)
+                    self._dcr_startup_task = None
+                if not self.quit_status:
+                    await asyncio.sleep(1.0)
         finally:
-            self._close_transport()
-            await self.stop_qzss_dcr()
+            async with self._qzss_dcr_lock:
+                await self.stop_qzss_dcr()
+            self._update_task = None
+
+    def _open_and_configure_receiver(self):
+        self._open_transport()
+        self._configure_receiver()
 
     def _open_transport(self):
         if self._transport_closing:
@@ -401,6 +418,7 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
             if (
                 self.transport is None
                 or (self._transport_closing and not direct)
+                or (wait and not use_queue and not direct)
                 or (
                     expected_transport is not None
                     and (self.transport is not expected_transport or not use_queue)
@@ -436,7 +454,7 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
 
     def _queue_write_future(self, data, delay=0.0):
         with self._transport_lock:
-            if self.transport is None or self._transport_closing:
+            if not self._configuration_transport_active(self.transport):
                 raise ConnectionError("receiver transport is closed")
             future = asyncio.get_running_loop().create_future()
             self._enqueue_write(data, delay, future=future)
@@ -471,10 +489,13 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
             except queue.Empty:
                 return
             try:
-                await asyncio.to_thread(self._write_transport_now, item["data"])
+                await self.device_call(self._write_transport_now, item["data"])
                 if item["delay"]:
                     await asyncio.sleep(item["delay"])
                 self._complete_write_item(item)
+            except asyncio.CancelledError:
+                self._complete_write_item(item, ConnectionError("receiver stopped"))
+                raise
             except Exception as exc:
                 self._complete_write_item(item, exc)
             finally:
@@ -580,8 +601,6 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
         self._set_power_mode(False, "startup", attempts=full_power_attempts)
         if self.transport_type == "uart":
             time.sleep(0.5)
-
-        if self.transport_type == "uart":
             self._quiet_uart_output()
             time.sleep(_INFO_POLL_INTERVAL)
             self._clear_pending_input()
@@ -992,6 +1011,8 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
 
     async def set_qzss_dcr_enabled(self, enabled):
         async with self._qzss_dcr_lock:
+            if self.quit_status or not self._read_loop_active:
+                return False
             self.qzss_dcr_changing = True
             self._qzss_dcr_target = bool(enabled)
             transport = None
@@ -1189,6 +1210,8 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
         return True
 
     async def set_power_save_enabled(self, enabled):
+        if not self._read_loop_active:
+            return False
         return await asyncio.to_thread(
             self._set_power_save_enabled,
             enabled,
@@ -1241,6 +1264,12 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
         self._power_save_applying = False
         return False
 
+    def _retry_receiver_identification(self):
+        if self.transport_type == "uart":
+            self._quiet_uart_output(direct=True)
+            self._clear_pending_input()
+        self._poll_mon_ver(force=True, direct=True)
+
     async def _read_loop(self):
         self._read_loop_active = True
         try:
@@ -1251,24 +1280,14 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
                     self._receiver_model is None
                     and time.monotonic() - self._last_mon_ver_poll >= 2.0
                 ):
-                    if self.transport_type == "uart":
-                        self._quiet_uart_output(direct=True)
-                        self._clear_pending_input()
-                    self._poll_mon_ver(force=True, direct=True)
+                    await self.device_call(self._retry_receiver_identification)
                 self._maybe_start_assistnow()
                 await self._drain_write_queue()
-                result = await asyncio.to_thread(self._read_transport)
-                if len(result) == 3:
-                    raw, parsed, received_at = result
-                else:
-                    raw, parsed = result
-                    received_at = None
+                raw, parsed, received_at = await self.device_call(self._read_transport)
                 if parsed is not None:
-                    self._last_ubx_receive_time = (
-                        time.monotonic() if received_at is None else received_at
-                    )
+                    self._last_ubx_receive_time = received_at
                     await self._handle_reader_message(
-                        raw, parsed, received_at=self._last_ubx_receive_time
+                        raw, parsed, received_at=received_at
                     )
                 else:
                     if (
@@ -1279,13 +1298,9 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
                     await asyncio.sleep(_POLL_INTERVAL)
         finally:
             self._read_loop_active = False
-            tasks = [
-                task for task in (self._receiver_diagnostics_task, self._nav_cov_task)
-                if task is not None
-            ]
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            await self._cancel_tasks(
+                self._receiver_diagnostics_task, self._nav_cov_task
+            )
             self._receiver_diagnostics_task = self._nav_cov_task = None
 
     async def _handle_reader_message(self, raw, parsed, *, received_at=None):
@@ -1574,11 +1589,7 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
             else:
                 delay = 0.01
 
-            if self._read_loop_active:
-                futures.append(self._queue_write_future(message, delay))
-            else:
-                await asyncio.to_thread(self._write_transport_now, message)
-                await asyncio.sleep(delay)
+            futures.append(self._queue_write_future(message, delay))
 
         if futures:
             await asyncio.gather(*futures)

@@ -39,11 +39,11 @@ class QzssDcrSupport:
             )
             self.qzss_dcr_status["error"] = f"azarashi>=0.17.1 is required: {exc}"
         else:
-            self._qzss_dcr_decoder_available = True
             if self.qzss_dcr_store.area_resolver is None:
                 self.qzss_dcr_store.area_resolver = await asyncio.to_thread(
                     QzssDcrAreaResolver
                 )
+            self._qzss_dcr_decoder_available = True
 
     @staticmethod
     def _load_qzss_decoder():
