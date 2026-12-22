@@ -1395,6 +1395,9 @@ When unlocked, you can drag the profile horizontally.
   - If that HTTP request fails, the program retries through MQTT over Bluetooth tethering.
   - The `tb-mqtt-client` package and a ThingsBoard device access token in [THINGSBOARD_API](#thingsboard_api-section) are required.
   - Import and connect the provided dashboard as described in [thingsboard_setup.md](./thingsboard_setup.md).
+  - To use **Send a message**, [configure the recipient, template and rule chain](./thingsboard_setup.md#configure-dashboard-messages) in your ThingsBoard tenant.
+  - For [messages from visitors without a login](./thingsboard_setup.md#allow-messages-without-signing-in), set up the HTTP integration and private inbox device.
+  - To view rides on Android or iOS, follow the [ThingsBoard Cloud mobile app setup](./thingsboard_setup.md#view-the-dashboard-on-your-phone).
 - Gadgetbridge
   - Enable BLE UART service for the Android [Gadgetbridge](https://gadgetbridge.org) app.
 - Get Location
@@ -1949,9 +1952,12 @@ the API key restrictions if you use them.
 
 #### THINGSBOARD_API section
 
-If you want to use ThingsBoard dashboard, set your `token` of the Thingboard device access token.
-The default server is `demo.thingsboard.io`, and `status` stores the current
-Live Track on/off state.
+Open your device in **Entities > Devices** on ThingsBoard Cloud. Set `server`
+to the hostname in the browser address bar, either `thingsboard.cloud` (North
+America) or `eu.thingsboard.cloud` (Europe). Use **Copy access token** on
+the same device to set `token`. See [Find your Cloud server](thingsboard_setup.md#find-your-cloud-server)
+for the HTTPS and MQTT endpoints. The server is blank by default.
+The `status` setting stores the current Live Track on/off state.
 The access token is a secret. Do not include it in dashboard exports, logs, or
 committed configuration files.
 
