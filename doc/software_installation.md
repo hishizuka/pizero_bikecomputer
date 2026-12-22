@@ -666,7 +666,7 @@ $ pip install adafruit-circuitpython-bmp280
 | Manufacturer+Sensor | Product | Recommend | additional pip package |
 |:-|:-|:-|:-|
 | [Bosch BMP280](https://www.adafruit.com/product/2651) | [Adafruit](https://www.adafruit.com/product/2651) | | None |
-| [Bosch BMP390](https://www.adafruit.com/product/4816) | [Adafruit](https://www.adafruit.com/product/4816) | | None |
+| [Bosch BMP390](https://www.adafruit.com/product/4816) | [Adafruit](https://www.adafruit.com/product/4816) | | optional Cython helper(*1), Python driver included |
 | [Bosch BMP581](https://www.sparkfun.com/products/20170) | [SparkFun](https://www.sparkfun.com/products/20170) | o | bundled Cython helper(*1) |
 | [Bosch BMI270](https://www.bosch-sensortec.com/products/motion-sensors/imus/bmi270/) | | o | bundled Cython helper(*1) |
 | [Bosch BMM150 (Obsolete)](https://www.bosch-sensortec.com/products/motion-sensors/magnetometers/bmm150/) | | o | bundled Cython helper(*1) |
@@ -695,8 +695,15 @@ The application computes tilt and magnetic heading from BHI3 observations using
 the board's `IMUAxisPreset` or the axes in `[SENSOR_IMU]`.
 
 *1 It is also possible to use the official BOSCH C library with cython. Create a shared library with the following command and name and place it under LD_LIBRARY_PATH (e.g. /usr/local/lib).
-Also, place the header files in LD_INCLUDE_PATH (/usr/local/include, etc.).
+Place the headers in a compiler include directory such as `/usr/local/include`.
 
+- [BMP3_SensorAPI](https://github.com/boschsensortec/BMP3_SensorAPI)
+  ```
+  $ gcc -shared -fPIC -O2 -o libbmp3.so bmp3.c
+  $ sudo mv libbmp3.so /usr/local/lib/
+  $ sudo cp bmp3.h bmp3_defs.h /usr/local/include/
+  $ sudo ldconfig
+  ```
 - [BMP5_SensorAPI](https://github.com/boschsensortec/BMP5_SensorAPI)
   - 
   ```
@@ -766,18 +773,83 @@ BHI360 v2.3.1 uses the `BMM350_BMP58X_BME688_bsxsam_ndof` firmware and BMP
 pressure sensor ID 150. The helper logs the BSX version and magnetic distortion
 state changes; it does not configure a product-specific SIC matrix.
 BHI360 and BHI385 use uncalibrated accelerometer (ID 3) and gyro
-(ID 12) at 50 Hz. The helper requests uncalibrated magnetic field (ID 21)
-when the firmware advertises it. The application reports temperature from
-virtual sensor 128 when available and uses the pressure and humidity readings
-from the hub. `G_BHI3_FIFO_LATENCY_MS` defaults to 500 ms. The driver detects
-interrupted FIFO intervals and attempts recovery before publishing data again.
+(ID 12) at 50 Hz. The helper also requests uncalibrated magnetic field (ID 21)
+at 50 Hz when the firmware advertises it. The startup log reports whether
+ID 21 is advertised, configured and received in the first FIFO poll. GPS
+course supplies heading only on units without a magnetometer.
+`bhi3_shuttle_board_3/build.py` prints these readings, pressure and temperature.
+
+`G_BHI3_FIFO_LATENCY_MS` controls the firmware report latency and defaults to
+500 ms. The Python motion update uses `G_SENSOR_REPORT_INTERVAL_MS`. Startup
+reads back gyro IDs 12 and 14 and polls the FIFO after a 500 ms wait. The
+`first_poll_done` and debug `ID14 totals` log lines show received bias samples.
+The FIFO reader integrates ID 12 by the trapezoidal rule and returns each
+interval once, with its duration, sensor-clock endpoint and continuity.
+
+Automatic pause uses speed and the acceleration-based motion indicator
+(`m_stat`) when wheel speed and BMI270 motion counters are unavailable. The
+indicator confirms a stop after the standard deviation of the leveled
+vertical acceleration in a two-second window stays below 15 mg for two seconds.
+`m_stat` records `0` for complete stillness, `1` for stopped, and `2` for moving.
+Both `0` and `1` count as stopped. Complete stillness requires the gyroscope and
+accelerometer to pass the five-second stationary test. The `M_Stat` display
+keeps the last confirmed state while samples are missing or a stop is being
+confirmed. It shows `3.0` (unknown) until the first confirmed state.
+Debug ride `imu.db` records uncalibrated and host-corrected interval
+gyro and magnetic values, BSX offsets (ID 14), and the latest game rotation at
+each environmental update.
+
+On the S800 with direct I2C, both BMI270 drivers drain the 50 Hz accelerometer
+and gyroscope FIFO at `G_SENSOR_REPORT_INTERVAL_MS`
+(250 ms by default, or 500 ms). The driver checks continuity using the BMI270
+sensor clock and integrates the gyro samples with the trapezoidal rule. The
+application consumes the interval mean in rad/s, its duration, sensor-clock
+endpoint, and continuity. UART, native BMI270 and BHI use the same Python
+interval-angle processing without an additional rate low-pass filter. Native
+intervals are available through `take_gyro_intervals()`. The application selects
+the Python BMI270 driver when the C helper is unavailable. On the Bosch BMP5 C
+path, pressure and temperature keep their existing OSR and IIR settings.
+
+The S800 nRF52840 bridge reads the BMI270 feature status on each FIFO poll
+and sends the two boot-relative counters in BMI270 `sensors/2` packets.
+The acceleration graph shows the most recent count differences, and the ride
+DB and CSV store per-recording-interval counts in `any_motion_events` and
+`no_motion_events`. Automatic pause compares about one second of counter
+differences with the reference rate of 50 reads per second. Each status read can
+count at most one notification of each kind. With direct BMI270 I2C, automatic
+pause uses speed and `m_stat`, as on BHI3.
+
+The LSM6DS33, ISM330DHCX, LSM9DS1, BMX160, and ICM20948 paths poll the gyro
+about every 20 ms in a worker and integrate consecutive readings using host
+monotonic timestamps. They publish the same interval fields at
+`G_SENSOR_REPORT_INTERVAL_MS`. Read failures and gaps longer than 30 ms start
+a new interval. Gyro output rates are set to 52 Hz on LSM6DS33 and ISM330DHCX,
+and 50 Hz on BMX160. Acceleration and magnetometer readings use the latest
+values at the report cadence. ICM20948 already supplies rad/s, and the BMX160
+driver supplies degrees per second.
+
+Motion observations use the latest acceleration in g, including gravity, and
+the latest valid magnetic field in microtesla. Both are converted to the
+configured axes and carry separate observation timestamps. UART uses the bridge timestamps. BHI3 maps each FIFO timestamp to the host clock, and
+direct BMI270 and LSM6DS3TR-C use the combined FIFO endpoint with a host-clock
+estimate. Direct register reads are timestamped at the read. Magnetic heading
+uses the magnetic observation time, and fused headings use the orientation time.
+The LSM303D and LSM9DS1 magnetic calibration keys now end in `_uT`. Run the
+magnetic calibration again on these sensors to save corrections in microtesla.
+
+For BMP388/BMP390, auto detection tries the BMP3 C helper at `0x77` and `0x76`
+and falls back to the bundled Python driver at `0x77` when the helper is unavailable.
+Both drivers use 12.5 Hz, pressure oversampling ×32, temperature oversampling
+×2, and IIR coefficient 15. After adding `libbmp3.so` to an existing setup,
+remove the generated `i2c_helper*.so` under `modules/sensor/i2c/cython/` before
+starting the application so the helper rebuilds with BMP3 support.
 
 *2 You must enable i2c slowdown. Follow [the adafruit guide](https://learn.adafruit.com/circuitpython-on-raspberrypi-linux/i2c-clock-stretching).
 
 *3 Install manually https://github.com/spacecraft-design-lab-2019/CircuitPython_BMX160
 
 
-Install `pygeomag` for automatic local magnetic declination.
+For automatic magnetic declination, existing installations can add the WMM2025 calculator:
 
 ```
 $ pip install pygeomag
@@ -889,9 +961,18 @@ After `q`, close stdin (Ctrl-D in an interactive local terminal) to release any
 pending input thread. An input pipe closes automatically when its producer exits.
 
 This beta has an ST IMU at I2C1 address `0x6A`, with `WHO_AM_I = 0x6A`, consistent
-with LSM6DS3TR-C. The bundled `smbus2` driver configures 12.5 Hz, +/-2 g and
-+/-125 dps and supplies acceleration in g and angular velocity in rad/s. An
-absent or incompatible IMU leaves the application usable. Magnetometer,
+with LSM6DS3TR-C. The bundled `smbus2` driver configures 52 Hz, +/-2 g and
++/-125 dps. It stores acceleration, gyro and the 25 us sensor timestamp in the
+FIFO and drains complete patterns at `G_SENSOR_REPORT_INTERVAL_MS`
+(250 ms by default, or 500 ms). The FIFO layout and timestamp handling follow
+[ST AN5130](https://www.st.com/resource/en/application_note/dm00472670-lsm6ds3tr-c-always-on-3d-accelerometer-and-3d-gyroscope-stmicroelectronics.pdf).
+Trapezoidal integration supplies the same
+interval-average rad/s, measured duration, sensor-clock endpoint and continuity
+as the BMI270 and BHI paths. Overflow, saturation, incomplete reads and clock
+gaps break continuity and reset the FIFO. A 500 ms batch uses about 468 bytes
+of the 4 kB FIFO. The instantaneous properties retain acceleration in g and
+gyro in rad/s. An absent or incompatible IMU leaves the application usable.
+Magnetometer,
 barometer, light sensor and battery acquisition are not enabled by this preset;
 mounting-axis orientation remains to be measured. The
 [current M5Stack product documentation](https://docs.m5stack.com/en/CardputerZero)
@@ -1339,25 +1420,33 @@ When unlocked, you can drag the profile horizontally.
 - Internal Sensors
   - GPS
     - Configure the available u-blox GPS functions.
-  - During a debug ride, the IMU DB records each GNSS report in `gnss_fix` with the available position, timing, velocity, accuracy, and status fields, including u-blox reports without a fix. Course accuracy is `head_acc` (degrees) and speed accuracy is `s_acc` (m/s). Missing values are NULL. For u-blox the IMU DB also records satellite statistics in `gnss_sat`, receiver identification and configuration readbacks in `gnss_receiver`, and NED position and velocity covariance with validity flags in `gnss_cov` when the receiver supports NAV-COV. Installer-generated systemd services require `--debug` in `ExecStart` to enable the ride IMU DB.
   - Adjust Altitude
     - Enter the current altitude to correct the sea level and increase the accuracy when an internal pressure sensor is connected.
   - Mag Calibration / Pitch/Roll Calibration
     - Calibrate the available internal motion sensors.
-  - The Heading display and map use the same automatically selected heading. `G_HEADING_MAGNETIC_PRIMARY = True` in `modules/config.py` is the default and requires an ANT+/BLE wheel speed sensor. Confirmed F1 magnetic heading takes priority; GPS fallback requires its own position, speed, freshness and wheel-speed checks. Unconfirmed magnetic data is not a fallback in this mode. Set this flag to `False` to use the previous GPS-priority selection.
-  - F1 learns only while recording with fresh wheel data, sufficient speed and consistent GPS. Stopping, disconnecting or pausing retains the coefficients and discards pending teachers. Selecting GPS does not itself stop learning.
-  - The UART bridge supervises magnetic changes using continuous `sensors/2` three-axis gyro intervals and magnetic timestamps on the nRF clock. Missing intervals, clock resets and observation gaps cannot count as zero rotation. The existing nRF interval protocol is sufficient; this change requires no additional nRF firmware modification.
-  - `sensor_i2c.supports_gyro_intervals` identifies paths that provide integrated rotation with interval timing. The UART path enables it after recognizing `sensors/2`; current native Python/I2C paths, including BHI's existing integral output without the common interval metadata, keep it disabled. This capability does not certify the freshness or continuity of a particular interval.
-  - A short disturbance stops magnetic selection and F1 learning until three new observations agree with the gyro prediction. After the prediction expires, five new good straight GPS/magnetic pairs must agree within 5 degrees to reinitialize supervision; absolute admission is then acquired again while retaining F1 coefficients. A constant displaced magnetic value cannot reset the reference by itself.
-  - Integrated values expose `heading_selection_reason`, `heading_magnetic_state`, `heading_gyro_state`, `heading_gyro_residual_deg`, `heading_gyro_checked_ts_ms` and `heading_gyro_pending_samples`. These diagnostics are not additional CSV columns.
-  - Heading diagnostics use INFO messages even when Debug is disabled. `[HEADING-CONFIG]` records the startup mode. During a recorded ride, `[HEADING-EVENT]` batches the preceding 10 seconds and following 8 seconds around turns, magnetic rejection/recovery, source changes and GPS reanchoring. The samples stay in memory until a batch is written; there is no per-second heading log message. Continuous events are split at 60 seconds and ordinary batches are at least 15 seconds apart. `[HEADING-STATS]` provides counts and the latest snapshot once per 60 seconds. Normal shutdown flushes an unfinished event.
-  - Event JSON contains its column names and the GPS, base magnetic, F1 and selected headings, observation timestamps, source/reason, wheel/GPS speed, learning permission, gyro prediction/residual, checked observation ID and available attitude/axis values. Under the installed service these messages are saved in `log/debug.log` and its rotated archives. Match event timestamps with the existing ride CSV for position and the rest of the ride.
-  - Version 2 event JSON also records `gyro_intervals_supported` and `relative`: GPS changes, magnetic changes and their comparison, in that order. `relative_columns` describes each group in event and summary messages. Relative changes include the actual observation interval, wrapped angular change, degrees per second, accumulated change over up to six seconds and implied lateral acceleration (`speed * abs(turn_rate_rad_s)`). Wheel speed is preferred; fresh, qualified GPS speed is used when wheel speed is unavailable. These are diagnostic indicators and do not introduce a new rejection threshold or DB/CSV/state field.
-  - Relative GPS changes require 3D fix, accepted position, at least 5 m/s and heading quality of at least 0.8. Held observations are not new evidence; stale/future data, gaps over 1.5 seconds and calibration resets break the histories. Magnetic phases remove declination and evaluate both ends with the same current F1 model. GPS/magnetic change differences are reported only when both interval endpoints agree within 50 ms; unmatched windows remain unaligned rather than being labeled disagreement. The six-second comparison additionally requires matching history endpoints.
-  - `WAITING_FOR_GYRO` means the latest magnetic observation is not yet covered by a received interval. It never certifies that observation as gyro-consistent. Existing absolute admission can still provide `ABSOLUTE_ONLY` magnetic output while supervision is unavailable or pending; a confirmed rejection remains latched. Native I2C sensors without interval data report `UNAVAILABLE`.
-  - This prototype keeps the current heading update interval and uses a constant angular velocity approximation within each transmitted average. It does not recover the order of 50 Hz rotations, add faster observation-driven display updates or certify road disturbance detection thresholds.
+    - Each magnetic calibration saves a CSV in `log/mag_calibration/` with the session start time in the filename. Finish and the five-minute timeout both run a quality check. The app applies accepted results, shows a warning for marginal results and keeps the previous calibration if the check fails. Cancel, sensor disconnection and shutdown also keep the previous calibration and save the observations collected so far.
+    - The CSV is available in normal and debug modes. It contains timestamped accelerometer, gyroscope, magnetometer, and barometer readings as supplied by the active connection, before the app's axis conversions. The header describes the coordinates and sensors. The footer includes the calibration result, sampling rates, and quality measurements. Read the CSV with `pandas.read_csv(path, comment="#")`.
+    - UART requests a 100 ms sensor output period during calibration and restores the configured period afterward. I2C FIFO samples are recorded individually. Extra I2C pressure reads go into the calibration CSV only. For BHI3, the log uses the timestamps provided by the driver.
+  - The Heading display and map use the same heading. A window of consistent magnetic observations establishes the reference, even at a stop. Synchronized gyro integration follows turns. Accepted magnetic observations gradually correct the reference. GPS course feeds F1 learning. The ride records GPS heading separately from the displayed heading.
+  - When gyro data are missing or the fused estimate becomes too uncertain, the display uses fresh magnetic heading if it passes the magnetic checks. It uses the learned F1 coefficients whenever the model is ready, including during GPS outages. During model warm-up the display uses the calibrated compass. Fusion resumes once the gyro stream and magnetic observations agree again.
+  - F1 teachers use explicit motion and observation checks, without headAcc, bearing accuracy, epd, epx/epy or DOP. Recording must be running, physical calibration must be idle, and magnetic supervision must not be rejecting observations. GPS speed must be at least 5 m/s. When fresh ANT+/BLE wheel data is available, wheel speed must also be at least 5 m/s and agree with GPS within the larger of 1 m/s or 15% of wheel speed. GPS course and fix mode must be finite, mode must be at least 3, and the GPS observation must be no more than 1.5 seconds old. Position quality must be ACCEPTED, or UNVERIFIED when wheel data is unavailable; REJECTED positions are excluded. Pausing or failing the observation checks retains coefficients and discards pending teachers. A separate position/velocity direction-consistency gate is not required.
+  - Teachers use qualified GPS history interpolated at the magnetic observation timestamp. Both GPS brackets must exist with a gap no larger than 1.5 seconds; no extrapolation is used. Teachers remain approximately one per second even with faster magnetic delivery. Straightness uses the full angular range divided by the observation window's duration, so opposite turns cannot cancel into a straight teacher. With fresh wheel data, the window extends two seconds on each side and permits at most 1.5 deg/s; GPS-only learning extends it to three seconds on each side and tightens the limit to 1 deg/s. When continuous gyro history covers the window, its yaw excursion must also pass the same limit; unavailable gyro history alone does not reject a GPS-qualified teacher. A change in wheel-data availability restarts the pending window. The model-residual gate is applied only after the current 45-degree phase bin has 30 teachers; the absolute target gate remains active for every bin.
+  - The UART bridge supervises magnetic changes using continuous `sensors/2` three-axis gyro intervals and magnetic timestamps on the nRF clock. Missing intervals, clock resets and observation gaps cannot count as zero rotation. New S800 firmware sends separate `bmi270_aux` records for the chip temperature, offset registers and IOC status. Existing firmware can still supply gyro intervals.
+  - On BHI360 and BHI385, tilt calibration measures the uncalibrated gyro bias during a stationary window and saves it on the Pi. The Pi subtracts this bias and refines the residual bias in strict stops. Virtual sensor 128 provides the temperature proxy for stationary bias updates.
+  - The ride DB and CSV keep the existing `temperature` value and also record `temperature_source`, `baro_temperature`, `imu_temperature`, and `imu_temperature_source`. Chip-temperature columns require readings from the respective sensors. The BHI3 temperature from virtual sensor 128 is labeled `BHI3_TEMP128` in ride records and `bhi3_temp128` in the debug IMU DB.
+  - In debug mode the ride's IMU DB records sensor temperatures, gyro offsets in sensor axes, and BHI3 game rotation vectors. A magnetic calibration capture also records available gyro-chip and barometer temperatures as `temperature` rows at the environmental update rate.
+  - The shared `G_SENSOR_REPORT_INTERVAL_MS = 250` setting requests 250 ms gyro integration windows and packets using the existing `sensors period` command. This nRF stream period applies to all sensors, including pressure/light. For interval-capable UART, `G_IMU_INTERVAL = 0.25` sets the Pi-side motion processing rate to 4 Hz. Use `0.5` for 2 Hz or `1.0` for 1 Hz. The native BMI270 and BHI interval readers follow `G_SENSOR_REPORT_INTERVAL_MS`. Legacy I2C and old UART protocols use `G_I2C_INTERVAL`. Pressure filters, altitude, vertical speed, light, temperature and battery processing remain together at `G_I2C_INTERVAL = 1.0`; GPS, aggregation, display and ride recording remain at their existing intervals. Only the IMU path consumes gyro/magnetic queues; aggregation reads the latest heading result. Gyro values remain interval-average rad/s, with rotation calculated using actual `dt_us`. Magnetic calibration can increase the motion and diagnostic sampling rates. The environmental update interval stays at its configured value. Startup/reconnect logs include the requested UART transport period.
+  - `sensor_i2c.supports_gyro_intervals` identifies paths that provide integrated rotation with interval timing. UART and I²C can supply timed intervals through their supported adapters. The capability identifies the format. Freshness and continuity are checked on each interval.
+  - During a turn the heading follows the synchronized gyro. Magnetic jumps suspend magnetic corrections. Recovery uses a fresh magnetic observation window, the gyro rotation, magnetic field strength and tilt. A confirmed magnetic jump can remain rejected across a gyro gap while the shifted observation persists.
+  - Integrated values expose `heading_selection_reason`, `heading_magnetic_state` and `heading_gyro_state`. Gyro residuals, checked observation IDs and pending counts are recorded directly from the motion result in heading diagnostics, without duplicate integrated fields.
+  - During debug rides, the ride's IMU database records the selected heading, timestamps, magnetic rejection and recovery, and synchronized interval inputs. Join `ride_sample` to the ride CSV using `record_id`. The ID stays the same when GNSS time corrects a ride timestamp.
+  - During a debug ride, the IMU DB records each GNSS report in `gnss_fix` with the available position, timing, velocity, accuracy, and status fields, including u-blox reports without a fix. Course accuracy is `head_acc` (degrees) and speed accuracy is `s_acc` (m/s). Missing values are NULL. For u-blox the IMU DB also records satellite statistics in `gnss_sat`, receiver identification and configuration readbacks in `gnss_receiver`, and NED position and velocity covariance with validity flags in `gnss_cov` when the receiver supports NAV-COV. Installer-generated systemd services require `--debug` in `ExecStart` to enable the ride IMU DB.
+  - `motion_correction.gravity_residual_deg` measures the angle between the predicted up direction and the measured acceleration before gravity correction. It is available for intervals with acceleration near 1 g and low estimated lateral acceleration or yaw rate. Two successive acceleration directions must agree before the attitude is adjusted. The adjustment preserves compass yaw, and its angular step is limited to 7 degrees per second. Routine event windows can retain one additional gravity observation per second.
+  - Relative GPS changes require finite fix mode of at least 3, finite speed of at least 5 m/s and position quality ACCEPTED, or UNVERIFIED when wheel data is unavailable, without receiver accuracy fields or DOP. Held observations are not new evidence; stale/future data, gaps over 1.5 seconds and calibration resets break the histories. Magnetic phases remove declination and evaluate both ends with the same current F1 model. GPS/magnetic change differences are reported only when both interval endpoints agree within 50 ms; unmatched windows remain unaligned rather than being labeled disagreement. The six-second comparison additionally requires matching history endpoints.
+  - `WAITING_FOR_GYRO` means the latest magnetic observation is awaiting a covering interval. It cannot update the fused heading at that point. Paths without timed intervals report `UNAVAILABLE`; the displayed heading then requires a fresh magnetic observation.
+  - This prototype uses a constant angular velocity approximation within each transmitted average. It does not recover the order of 50 Hz rotations or certify road disturbance detection thresholds.
 
-### Courses
+#### Courses
 
 <img width="400" alt="menu-03-courses" src="https://github.com/hishizuka/pizero_bikecomputer/assets/12926652/35322fa8-e41e-4f8d-a922-fc86c8481cf5">
 
@@ -1744,38 +1833,49 @@ Wind items marked `(C/T)` show the power-meter-based rider cost on the left and
 the total aerodynamic wind effect on the right.
 
 #### SENSOR_IMU section
-In modules/sensor_i2c.py, use the change_axis method to change the axis direction of the IMU (accelerometer/magnetometer/gyroscope) according to its mounting direction.
-The settings are common, so if you use individual sensors, make sure they are all pointing in the same direction.
-With `board = auto`, axis values are read from this section. For a specific board,
-runtime values are defined by its preset in `modules/board_config.py`, and values
-manually entered in `setting.conf` are ignored.
 
-The S800 presets keep the IMU conversion `[1, 1, -1]` and magnetic conversion
-`[1, -1, 1]`. Stationary acceleration points toward negative Z after conversion;
-the preset accounts for this when calculating tilt. Pitch is positive when the
-front is lowered, and roll is positive when the left side is raised, with level
-roll at 0 degrees. Acceleration leveling uses the same tilt convention.
+`change_axis()` maps raw accelerometer, gyroscope, and magnetometer vectors to
+the right-handed body frame FLU. X is forward toward the top edge of the mounted
+unit, Y is left, and Z is up out of a flat, upward-facing screen.
 
-X, Y, and Z printed on the board are set to the following orientations by default.
+- Acceleration is approximately `(0, 0, +1)` in g when flat. X becomes positive
+  when the front edge rises and Y becomes positive when the left side rises.
+- Gyro rates follow the right-hand rule in rad/s. Z is positive for a
+  counterclockwise turn viewed from above, X when the right side goes down,
+  and Y when the front goes down.
+- The magnetic field is measured in µT. The horizontal field points along +X
+  when facing magnetic north and along +Y when facing magnetic east. In the
+  northern hemisphere the vertical component points down, so Z is negative.
 
-- X: Forward. Positive value for upward rotation with accelerometer.
-- Y: Left. Positive value for upward rotation with accelerometer.
-- Z: Downward. Positive value at rest with accelerometer.
+Pitch is positive when the front goes down, roll is positive when the left
+side rises, and heading increases clockwise from north.
 
-Axis conversion is performed with the following variables.
+Enable `axis_swap_xy_status` to swap X and Y. Then enable
+`axis_conversion_status` to apply the ±1 values in
+`axis_conversion_coef = [X, Y, Z]` to the axes after swapping. Each transform
+must preserve handedness. A swap plus one sign flip, or two sign flips, are
+valid examples. The accelerometer and gyroscope share a transform. For the
+magnetometer, use `mag_axis_swap_xy_status`, `mag_axis_conversion_status`, and
+`mag_axis_conversion_coef` in the same order.
 
-- `axis_swap_xy_status`: Swaps the X and Y axes.
-  - The default is `False`, or `True` if you want to apply it.
-- `axis_conversion_status`: Inverts the signs of X, Y and Z.
-  - Change to `False` by default, or `True` if you want to apply it.
-  - `axis_conversion_coef`: Fill in [X, Y, Z] with ±1.
+Values explicitly set in this section override the selected board's defaults
+in `modules/board_config.py`. Omitted values use those defaults. The S800
+defaults use the BMI270 axes directly and apply `[1, -1, -1]` to the BMM150.
+Remove obsolete S800 axis entries from this section to use the new defaults.
+When changing the BMM150 axes manually, discard the stored `mag_min_BMM150`
+and `mag_max_BMM150` and run the MAG calibration.
 
-`mag_axis_swap_xy_status`, `mag_axis_conversion_status` and `mag_axis_conversion_coef` can be set if magnetometer axes are different from accelerometer and gyroscope. For example, [SparkFun 9DoF IMU Breakout - ISM330DHCX, MMC5983MA (Qwiic)](https://www.sparkfun.com/products/19895).
+In PyQt, open **Sensors → Internal Sensors → Axis Diagnostics**. After the
+guided test, **Save** writes supported corrections to this section and
+applies them immediately. Save with the ride recording stopped. Calibrate tilt
+again after changing the accelerometer/gyro axes, and calibrate MAG again after
+changing the magnetometer axes. The app discards the affected calibration and
+learned heading correction when saving, while retaining gyroscope bias in its
+native sensor frame.
 
 `mag_declination` supplies the initial correction. With `pygeomag`, the first
-valid 3D GPS fix with a date in the WMM2025 period sets the declination
-locally. The application keeps the configured value until it can compute
-the correction.
+valid 3D GPS fix dated 2025–2029 supplies the input for an offline WMM2025 calculation.
+
 
 #### DISPLAY_PARAM section
 
@@ -1965,7 +2065,16 @@ committed configuration files.
 ### state.pickle
 
 It stores temporary variables such as values for quick recovery in the event of a power failure and sensor calibration results.
-BHI3 magnetic calibration uses the `BHI3_S_RAW` sensor label.
+BHI3 host gyro bias and magnetic extrema for uncalibrated inputs use the
+`BHI3_S_RAW` calibration label. On the first start, the host gyro bias begins
+at zero and the stationary estimator learns during a qualifying stop. Run
+`[MAG]` to calibrate the uncalibrated magnetic field when ID 21 is available.
+`[PITCH_ROLL]` can refresh the mounting angles and save the host gyro bias for
+subsequent starts.
+
+BHI3 recovery makes up to three attempts and reloads the firmware and virtual
+sensor settings. The log reports when timestamped acceleration and gyro data
+resume. Debug `imu.db` records the attempts and durations in `event`.
 
 Most of them are deleted on reset.
 
