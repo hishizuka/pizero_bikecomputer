@@ -4,6 +4,59 @@ from dataclasses import dataclass
 from enum import IntEnum
 
 from modules.utils import is_finite_number
+from modules.utils.geo import get_dist_on_earth
+
+
+@dataclass(frozen=True, slots=True)
+class CoordinateSpikeResult:
+    rejected: bool = False
+    dt_s: float | None = None
+    dist_m: float | None = None
+    speed_mps: float | None = None
+
+
+class CoordinateSpikeFilter:
+    MAX_SPEED_MPS = 42.0
+    HISTORY_SIZE = 64
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self._connection = None
+        self._ref = None
+        self._results = {}
+
+    def update(
+        self, *, source, connection_epoch, fix_id, valid_pos, lat, lon, gps_time_s
+    ):
+        connection = source, connection_epoch
+        if connection != self._connection:
+            self.reset()
+            self._connection = connection
+        if fix_id is not None and fix_id in self._results:
+            return self._results[fix_id]
+
+        result = CoordinateSpikeResult()
+        if not valid_pos or not is_finite_number(gps_time_s):
+            return result
+
+        if self._ref is not None and gps_time_s > self._ref[2]:
+            prev_lat, prev_lon, prev_time = self._ref
+            dt = gps_time_s - prev_time
+            distance = get_dist_on_earth(prev_lon, prev_lat, lon, lat)
+            speed = distance / dt
+            result = CoordinateSpikeResult(
+                speed >= self.MAX_SPEED_MPS, dt, distance, speed
+            )
+        # Advance even on rejection, but never replace a simultaneous sample.
+        if self._ref is None or gps_time_s != self._ref[2]:
+            self._ref = lat, lon, gps_time_s
+        if fix_id is not None:
+            self._results[fix_id] = result
+            if len(self._results) > self.HISTORY_SIZE:
+                self._results.pop(next(iter(self._results)))
+        return result
 
 
 class DistanceSource(IntEnum):

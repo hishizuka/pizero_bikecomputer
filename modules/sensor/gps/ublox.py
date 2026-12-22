@@ -1381,7 +1381,10 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
         h_acc = parsed.hAcc / 1000.0
         v_acc = parsed.vAcc / 1000.0
         s_acc = parsed.sAcc / 1000.0
-        self._record_nav_pvt(parsed, received_at, gps_time_s, h_acc, v_acc, s_acc)
+        invalid_llh = parsed.payload[78] & 1 if len(parsed.payload) >= 92 else None
+        self._record_nav_pvt(
+            parsed, received_at, gps_time_s, h_acc, v_acc, s_acc, invalid_llh
+        )
 
         await self.get_basic_values(
             parsed.lat,
@@ -1404,12 +1407,18 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
             receiver_fix_id=parsed.iTOW,
             gps_source="ublox",
             gps_time_s=gps_time_s,
+            gnss_fix_ok=parsed.gnssFixOk,
+            invalid_llh=invalid_llh,
         )
-        if mode == NMEA_MODE_3D:
+        if mode == NMEA_MODE_3D and self.receiver_flags_valid(
+            parsed.gnssFixOk, invalid_llh
+        ):
             self._has_fix = True
             self._maybe_apply_power_save("first fix", direct=True)
 
-    def _record_nav_pvt(self, parsed, received_at, gps_time_s, h_acc, v_acc, s_acc):
+    def _record_nav_pvt(
+        self, parsed, received_at, gps_time_s, h_acc, v_acc, s_acc, invalid_llh
+    ):
         payload = parsed.payload
         # pyubx2 decodes bitfields but retains the original bytes in the payload.
         # The legacy 84-byte layout has reserved bytes after pDOP.
@@ -1436,7 +1445,7 @@ class UBlox(QzssDcrSupport, AbstractSensorGPS):
             psm_state=parsed.psmState,
             carr_soln=parsed.carrSoln,
             head_veh_valid=parsed.headVehValid,
-            invalid_llh=payload[78] & 1 if extended else None,
+            invalid_llh=invalid_llh,
             num_sv=parsed.numSV,
             h_acc=h_acc,
             v_acc=v_acc,

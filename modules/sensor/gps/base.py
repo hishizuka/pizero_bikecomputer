@@ -11,6 +11,7 @@ from modules.app_logger import app_logger
 from modules.sensor.sensor import Sensor
 from modules.utils.sensor_samples import SpeedSample
 from modules.utils.geo import calc_azimuth, get_dist_on_earth
+from modules.utils.gps_position_quality import CoordinateSpikeFilter
 from modules.utils.heading_resync import HeadingResyncFix
 from modules.utils.time import is_recording_active, set_time, set_timezone
 
@@ -107,6 +108,7 @@ class AbstractSensorGPS(Sensor, metaclass=abc.ABCMeta):
         self._utc_time_source = None
         self.on_gnss_fix_received = None
         self.on_gnss_fix_quality_eval = None
+        self._coordinate_spikes = CoordinateSpikeFilter()
         self.reset()
         self._utc_time_task = None
         self._utc_time_pending = None
@@ -156,7 +158,10 @@ class AbstractSensorGPS(Sensor, metaclass=abc.ABCMeta):
 
     def _start_gnss_connection_epoch(self):
         self._gnss_connection_epoch += 1
+        self._coordinate_spikes.reset()
+        self._recovering_spike = False
         self._speed_fix_id = None
+        self._published_speed_fix_id = None
         self._gnss_fix_ids.clear()
         self._heading_fix_keys.clear()
         self._f1_fix_keys.clear()
@@ -208,34 +213,30 @@ class AbstractSensorGPS(Sensor, metaclass=abc.ABCMeta):
             and -180 <= lon <= 180
         )
 
-    def is_position_valid(self, lat, lon, mode, status, dop, satellites, error=None):
-        valid = True
-        if (
-            not self.is_coordinates_valid(lat, lon)
-            or mode is None
-            or mode < NMEA_MODE_3D
-            or None in dop
-            or any([self.is_null_value(x) for x in dop])
-            or any([x >= self.valid_cutoff_dof[i] for i, x in enumerate(dop)])
-            or (
-                not self.check_3DGPS_FIX_status(status)
-                and satellites[0] <= USED_SAT_CUTOFF
-            )
-        ):
-            valid = False
-        return valid
+    @staticmethod
+    def receiver_flags_valid(gnss_fix_ok, invalid_llh):
+        return (gnss_fix_ok is None or bool(gnss_fix_ok)) and not invalid_llh
 
-    def check_3DGPS_FIX_status(self, status):
-        if self.is_null_value(status):
+    def is_position_valid(
+        self, lat, lon, mode, status, dop, satellites, error=None, *,
+        gnss_fix_ok=None, invalid_llh=None,
+    ):
+        if not self.receiver_flags_valid(gnss_fix_ok, invalid_llh):
             return False
-        else:
-            # 3D DGPS FIX
-            if status in [
-                2,
-            ]:
-                return True
-            else:
-                return False
+        if not self.is_coordinates_valid(lat, lon):
+            return False
+        if mode is None or mode < NMEA_MODE_3D:
+            return False
+        if any(
+            x is None or self.is_null_value(x) or x >= self.valid_cutoff_dof[i]
+            for i, x in enumerate(dop)
+        ):
+            return False
+        # A differential fix does not require the usual satellite count.
+        differential_fix = not self.is_null_value(status) and status == 2
+        if not differential_fix and satellites[0] <= USED_SAT_CUTOFF:
+            return False
+        return True
 
     def _record_gnss_fix(
         self,
@@ -407,6 +408,8 @@ class AbstractSensorGPS(Sensor, metaclass=abc.ABCMeta):
         satellites,
         gps_time,
         *,
+        gnss_fix_ok=None,
+        invalid_llh=None,
         speed_fix_id=None,
         head_acc=None,
         speed_acc=None,
@@ -424,10 +427,12 @@ class AbstractSensorGPS(Sensor, metaclass=abc.ABCMeta):
         if self.is_null_value(speed_fix_id):
             speed_fix_id = None
         same_source = gps_source == self.values["gnss_fix_source"]
+        # A rejected replay reuses its fix ID but has no accepted speed timestamp.
         repeated_fix = (
-            same_source and speed_fix_id is not None and speed_fix_id == self._speed_fix_id
+            same_source and speed_fix_id is not None
+            and speed_fix_id == self._published_speed_fix_id
         )
-        if repeated_fix and self.speed_fix_at is not None:
+        if repeated_fix and speed_fix_id == self._speed_fix_id:
             received_at = self.speed_fix_at
         same_receiver_fix = (
             same_source and receiver_fix_id is not None
@@ -469,8 +474,28 @@ class AbstractSensorGPS(Sensor, metaclass=abc.ABCMeta):
             # no need to check for satellites, manually computed
 
         valid_pos = self.is_position_valid(
-            lat, lon, mode, status, dop, satellites, error
+            lat, lon, mode, status, dop, satellites, error,
+            gnss_fix_ok=gnss_fix_ok, invalid_llh=invalid_llh,
         )
+        if gps_time_s is None:
+            gps_time_s = self._parse_gps_time_seconds(gps_time)
+        spike = self._coordinate_spikes.update(
+            source=gps_source, connection_epoch=self._gnss_connection_epoch,
+            fix_id=fix_id, valid_pos=valid_pos, lat=lat, lon=lon, gps_time_s=gps_time_s,
+        )
+        if spike.rejected:
+            valid_pos = False
+            self._recovering_spike = True
+            if (gps_source, fix_id) not in self._f1_fix_keys:
+                app_logger.warning(
+                    "GNSS coordinate spike %s fix %s: %.1f m/s over %.3f s",
+                    gps_source, fix_id, spike.speed_mps, spike.dt_s,
+                )
+                if self.imu_db is not None and self.imu_db.active:
+                    self.imu_db.event(
+                        "gnss_coordinate_spike", source=gps_source, fix_id=fix_id,
+                        speed_mps=spike.speed_mps, dt_s=spike.dt_s, dist_m=spike.dist_m,
+                    )
         self.values["position_basic_valid"] = valid_pos
 
         # coordinate
@@ -487,32 +512,30 @@ class AbstractSensorGPS(Sensor, metaclass=abc.ABCMeta):
         self.values["raw_lat"] = lat
         self.values["raw_lon"] = lon
         # record coordinates in state
-        if not np.any(np.isnan([self.values["lat"], self.values["lon"]])):
+        has_position = not (
+            np.isnan(self.values["lat"]) or np.isnan(self.values["lon"])
+        )
+        if has_position:
             self.config.state.set_value("pos_lat", self.values["lat"])
             self.config.state.set_value("pos_lon", self.values["lon"])
 
         # GPS distance
-        if self.config.G_STOPWATCH_STATUS == "START" and not np.any(
-            np.isnan(
-                [
-                    self.values["pre_lon"],
-                    self.values["pre_lat"],
-                    self.values["lon"],
-                    self.values["lat"],
-                ]
-            )
+        if (
+            valid_pos and has_position and self.config.G_STOPWATCH_STATUS == "START"
+            and not np.isnan(self.values["pre_lon"])
+            and not np.isnan(self.values["pre_lat"])
         ):
-            # 2D distance : (x1, y1), (x2, y2)
-            dist = get_dist_on_earth(
-                self.values["pre_lon"],
-                self.values["pre_lat"],
-                self.values["lon"],
-                self.values["lat"],
+            distance = get_dist_on_earth(
+                self.values["pre_lon"], self.values["pre_lat"], lon, lat
             )
-            # need 3D distance? : (x1, y1, z1), (x2, y2, z2)
-
-            # unit: m
-            self.values["distance"] += dist
+            if self._recovering_spike:
+                # Exclude the jump whether the fix returned or stayed displaced.
+                distance = (
+                    min(distance, spike.dist_m) if spike.dist_m is not None else 0.0
+                )
+            self.values["distance"] += distance
+        if valid_pos:
+            self._recovering_spike = False
 
         # altitude
         if valid_pos and alt is not None:
@@ -583,27 +606,26 @@ class AbstractSensorGPS(Sensor, metaclass=abc.ABCMeta):
         self._set_fix_accuracy(head_acc, speed_acc)
 
         # Publish fix metadata and observations atomically before any await.
-        self.values["timestamp"] = stamp_now
-        self.values["timestamp_s"] = received_at
+        if not spike.rejected:
+            self.values["timestamp"] = stamp_now
+            self.values["timestamp_s"] = received_at
         self.values["gnss_fix_id"] = fix_id
         self.values["gnss_fix_received_at_s"] = received_at
-        self.values["gnss_fix_time_s"] = (
-            self._parse_gps_time_seconds(gps_time)
-            if gps_time_s is None
-            else gps_time_s
-        )
+        self.values["gnss_fix_time_s"] = gps_time_s
         self.values["gnss_fix_source"] = gps_source
         self.values["gnss_receiver_fix_id"] = receiver_fix_id
-        self._speed_fix_id = speed_fix_id
-        self.speed_fix_at = received_at
-        self.speed_observation = (
-            SpeedSample.from_reading(speed, received_at) if valid_pos else None
-        )
-        self.values["heading_speed_observation"] = (
-            SpeedSample(self.values["speed"], received_at)
-            if self.speed_observation is not None and mode is not None and mode >= 3
-            else None
-        )
+        self._published_speed_fix_id = speed_fix_id
+        if not spike.rejected:
+            self._speed_fix_id = speed_fix_id
+            self.speed_fix_at = received_at
+            self.speed_observation = (
+                SpeedSample.from_reading(speed, received_at) if valid_pos else None
+            )
+            self.values["heading_speed_observation"] = (
+                SpeedSample(self.values["speed"], received_at)
+                if self.speed_observation is not None and mode is not None and mode >= 3
+                else None
+            )
         if newly_minted_fix and self.on_gnss_fix_received is not None:
             self.on_gnss_fix_received(fix_id, received_at, gps_source, receiver_fix_id)
         quality = self._f1_fix_quality_fields(
