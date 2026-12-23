@@ -1,5 +1,4 @@
 from modules.qt._qt_ver import (
-    USE_PYQT6,
     USE_PYSIDE6,
     QtCore,
     QtGui,
@@ -17,14 +16,9 @@ else:
 # import qasync once the Qt bindings are imported so the correct version is used
 import qasync  # noqa
 
-# make sure the version is correct in case the underlying code for qasync changed
-if USE_PYSIDE6 and qasync.QtModuleName != "PySide6":
+if qasync.QtCore is not QtCore:
     raise AssertionError(
-        f"Wrong version of PySide6 used for qasync: {qasync.QtModuleName}"
-    )
-elif USE_PYQT6 and qasync.QtModuleName != "PyQt6":
-    raise AssertionError(
-        f"Wrong version of PyQt6 used for qasync: {qasync.QtModuleName}"
+        f"Expected {QtCore.__name__}, but qasync loaded {qasync.QtCore.__name__}"
     )
 
 

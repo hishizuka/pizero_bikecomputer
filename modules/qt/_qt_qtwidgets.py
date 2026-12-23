@@ -33,7 +33,7 @@ from modules.qt._qt_constants import *
 
 # pyqtgraph will check/try to import PyQT6 on load and might fail if some packages were imported
 # (if pyQt6 is halfway installed): so we force the version here
-os.environ.setdefault("PYQTGRAPH_QT_LIB", qasync.QtModuleName)
+os.environ.setdefault("PYQTGRAPH_QT_LIB", QT_PACKAGE)
 
 # make sure pyqtgraph it imported from here so PYQTGRAPH_QT_LIB will always be set
 import pyqtgraph as pg  # noqa
