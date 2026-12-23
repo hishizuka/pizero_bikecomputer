@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import importlib
 import re
 import signal
 import sys
@@ -30,7 +31,12 @@ if __package__:
 
     from .health import BleSessionHealth
     from .identity import format_ble_identity
-    from .session import GATT_SETUP_TIMEOUT, BleGattLink, BleSetupDeadline
+    from .session import (
+        GATT_SETUP_TIMEOUT,
+        BleGattLink,
+        BleSetupDeadline,
+        wait_for_stop,
+    )
     from .transport import BleakTransport, BleTransportProtocol, format_ble_error
 else:
     # Allow running this file directly for hardware diagnostics.
@@ -42,6 +48,7 @@ else:
         GATT_SETUP_TIMEOUT,
         BleGattLink,
         BleSetupDeadline,
+        wait_for_stop,
     )
     from modules.sensor.ble.transport import (
         BleakTransport,
@@ -114,6 +121,12 @@ DEFAULT_REPEAT_INTERVAL_SECONDS = 0.5
 DEFAULT_SCAN_TIMEOUT_SECONDS = 10.0
 DEFAULT_SCAN_INTERVAL_SECONDS = 30.0
 DEFAULT_RECONNECT_DELAY_SECONDS = 3.0
+LOCK_WAIT_SECONDS = 60.0
+# Input can work briefly before a new lock about 50 seconds after connection.
+LOCK_RECOVERY_STABLE_SECONDS = 60.0
+LOCK_AUTH_GRACE_SECONDS = 30.0
+LOCK_STATUS_GRACE_SECONDS = 5.0
+LOCK_RETRY_DELAYS = (60.0, 180.0, 480.0)
 STOPPED_PACKET_WARNING = (
     "Zwift Click V2 may be locked. Connect it once in the Zwift app, " "then reconnect."
 )
@@ -131,6 +144,63 @@ class BleHealthRecorder(Protocol):
     def record_unexpected_disconnect(
         self, disconnected_at: float | None = None
     ) -> None: ...
+
+
+class ClickAuthenticator(Protocol):
+    def is_challenge(self, packet: bytes) -> bool: ...
+
+    async def prepare(self) -> None: ...
+
+    async def authenticate(self, challenge: bytes) -> bytes: ...
+
+
+def _credentials_expired(authenticator: ClickAuthenticator | None) -> bool:
+    # Only providers that can distinguish expiry from network errors report it.
+    return getattr(authenticator, "credentials_expired", False) is True
+
+
+@dataclass
+class _LockRecovery:
+    """Keep the configured controller's retry budget across listener pauses."""
+
+    active: bool = False
+    retries: int = 0
+    retry_at: float | None = None
+    suspended: bool = False
+
+    async def wait_for_retry(self, stop_event, authenticator, log) -> bool:
+        if self.suspended:
+            return False
+        expired = _credentials_expired(authenticator)
+        if expired or self.retries >= len(LOCK_RETRY_DELAYS):
+            self.suspended = True
+            reason = "credentials expired" if expired else "retry limit reached"
+            log(f"locked; automatic reconnect stopped ({reason})")
+            return False
+        if self.retry_at is None:
+            delay = LOCK_RETRY_DELAYS[self.retries]
+            self.retry_at = time.monotonic() + delay
+            log(
+                f"locked; retry {self.retries + 1}/{len(LOCK_RETRY_DELAYS)} in {delay:g}s"
+            )
+        await wait_for_stop(stop_event, max(0.0, self.retry_at - time.monotonic()))
+        if stop_event.is_set():
+            return False
+        self.retry_at = None
+        self.retries += 1
+        return True
+
+
+def _load_private_authenticator(config=None) -> ClickAuthenticator | None:
+    module_name = "modules.sensor.ble.private"
+    try:
+        module = importlib.import_module(module_name)
+    except ModuleNotFoundError as error:
+        if error.name != module_name:
+            raise
+        return None
+    network_getter = None if config is None else lambda: config.network
+    return module.ZwiftClickAuthenticator(network_getter=network_getter)
 
 
 @dataclass
@@ -177,7 +247,7 @@ class PressDurationClassifier:
         now: Optional[float] = None,
     ) -> None:
         now_mono = time.monotonic() if now is None else now
-        for button in _dedupe(buttons):
+        for button in dict.fromkeys(buttons):
             key = (side, source, button)
             state = self._active.get(key)
             if state is None:
@@ -203,7 +273,7 @@ class PressDurationClassifier:
         now: Optional[float] = None,
     ) -> None:
         now_mono = time.monotonic() if now is None else now
-        for button in _dedupe(buttons):
+        for button in dict.fromkeys(buttons):
             key = (side, source, button)
             state = self._active.pop(key, None)
             if state is None:
@@ -220,7 +290,7 @@ class PressDurationClassifier:
         now: Optional[float] = None,
     ) -> None:
         now_mono = time.monotonic() if now is None else now
-        pressed = set(_dedupe(pressed_buttons))
+        pressed = set(pressed_buttons)
 
         # Release buttons from the same (side, source) that are no longer pressed.
         for (s, src, button), state in list(self._active.items()):
@@ -244,8 +314,8 @@ class PressDurationClassifier:
     ) -> None:
         """Latch a combo until all member buttons have been released."""
         now_mono = time.monotonic() if now is None else now
-        pressed = set(_dedupe(pressed_buttons))
-        members = frozenset(_dedupe(member_buttons))
+        pressed = set(pressed_buttons)
+        members = frozenset(member_buttons)
         latch_key = (side, source)
         latched = self._latched_combos.get(latch_key)
 
@@ -277,7 +347,7 @@ class PressDurationClassifier:
 
     def suppress_buttons(self, side: str, source: str, buttons: Iterable[str]) -> None:
         """Remove active buttons without emitting a release classification."""
-        for button in _dedupe(buttons):
+        for button in dict.fromkeys(buttons):
             self._active.pop((side, source, button), None)
 
     def flush_long_presses(self, now: Optional[float] = None) -> None:
@@ -563,6 +633,8 @@ async def connect_and_listen(
     on_stopped: Optional[Callable[[str, bytes], None]] = None,
     on_vendor_status: Optional[Callable[[str, int, bytes], None]] = None,
     on_button_notification: Optional[Callable[[str, bytes], None]] = None,
+    authenticator: ClickAuthenticator | None = None,
+    recovering: bool = False,
     adapter: Optional[str] = None,
     health: Optional[BleHealthRecorder] = None,
     transport: BleTransportProtocol,
@@ -573,9 +645,11 @@ async def connect_and_listen(
     stage = "gatt_connect"
     ready = False
     last_rx_mono: Optional[float] = None
-    stopped_notice_sent = False
-    stopped_event = asyncio.Event()
+    locked = False
+    deadline: float | None = None
+    response_sent_at: float | None = None
     previous_debug_packets: Dict[int, bytes] = {}
+    authentication_task: asyncio.Task | None = None
 
     if health is not None:
         health.record_connect_attempt()
@@ -586,8 +660,22 @@ async def connect_and_listen(
         if health is not None:
             health.record_notification(last_rx_mono)
 
+    async def authenticate(packet: bytes) -> None:
+        nonlocal response_sent_at
+        try:
+            if authenticator is None:
+                return
+            response = await authenticator.authenticate(packet)
+            if not client.is_connected:
+                return
+            await client.write_gatt_char(SYNC_RX_CHAR, response, response=False)
+            response_sent_at = time.monotonic()
+            log(f"[{side}] authentication response sent")
+        except Exception as exc:  # noqa: provider and BLE errors are runtime
+            log(f"[{side}] authentication failed: {format_ble_error(exc)}")
+
     def handle_data(_sender, data: bytes) -> None:
-        nonlocal stopped_notice_sent
+        nonlocal authentication_task, locked, deadline
         packet = bytes(data)
         if debug_log is not None and not _is_duplicate_debug_packet(
             packet,
@@ -598,7 +686,19 @@ async def connect_and_listen(
                 f"[{side}] rx char={sender_uuid} len={len(packet)} "
                 f"packet={_format_packet_hex(packet)}"
             )
+        if (
+            authenticator is not None
+            and authenticator.is_challenge(packet)
+            and (authentication_task is None or authentication_task.done())
+        ):
+            authentication_task = asyncio.create_task(
+                authenticate(packet),
+                name=f"zwift-click-auth-{side}",
+            )
         vendor_status = _extract_click_v2_vendor_status(packet)
+        if vendor_status == 0:
+            locked = False
+            deadline = None
         if vendor_status is not None and on_vendor_status is not None:
             on_vendor_status(side, vendor_status, packet)
         stopped = handle_notification(
@@ -608,19 +708,40 @@ async def connect_and_listen(
             log=log,
             on_rx=mark_rx,
         )
-        if on_button_notification is not None and _is_button_notification_packet(
-            packet
-        ):
-            on_button_notification(side, packet)
-        if not stopped or stopped_notice_sent:
+        if _is_button_notification_packet(packet):
+            if not locked:
+                deadline = None
+            if on_button_notification is not None:
+                on_button_notification(side, packet)
+        if not stopped or locked:
             return
-        stopped_notice_sent = True
+        locked = True
+        deadline = time.monotonic() + LOCK_WAIT_SECONDS
         log(
             f"[{side}] {STOPPED_PACKET_WARNING} " f"packet={_format_packet_hex(packet)}"
         )
         if on_stopped is not None:
             on_stopped(side, packet)
-        stopped_event.set()
+        if authenticator is not None and not _credentials_expired(authenticator):
+            log(f"[{side}] waiting up to {LOCK_WAIT_SECONDS:g}s for authentication")
+
+    def recovery_timed_out() -> bool:
+        if deadline is None:
+            return False
+        if locked and (authenticator is None or _credentials_expired(authenticator)):
+            return True
+        now = time.monotonic()
+        if now < deadline:
+            return False
+        # Bound late exchanges, including the wait for status after the write.
+        if now >= deadline + LOCK_AUTH_GRACE_SECONDS:
+            return True
+        if authentication_task is not None and not authentication_task.done():
+            return False
+        return (
+            response_sent_at is None
+            or now - response_sent_at >= LOCK_STATUS_GRACE_SECONDS
+        )
 
     link = BleGattLink(transport, device, adapter=adapter)
     client = link.client
@@ -635,6 +756,9 @@ async def connect_and_listen(
             )
 
         stage = "start_notify:async"
+        if recovering:
+            # Some retries deliver only battery notifications.
+            deadline = time.monotonic() + LOCK_WAIT_SECONDS
         await setup_deadline.wait(client.start_notify(ASYNC_CHAR, handle_data))
         stage = "start_notify:sync"
         await setup_deadline.wait(client.start_notify(SYNC_TX_CHAR, handle_data))
@@ -662,14 +786,11 @@ async def connect_and_listen(
         await link.mark_ready()
 
         stage = "connected_wait"
-        while (
-            client.is_connected
-            and not stop_event.is_set()
-            and not stopped_event.is_set()
-        ):
+        while client.is_connected and not stop_event.is_set():
+            if recovery_timed_out():
+                log(f"[{side}] stopped/locked; disconnecting")
+                break
             await asyncio.sleep(0.2)
-        if stopped_event.is_set() and not stop_event.is_set():
-            log(f"[{side}] stopped/locked; disconnecting")
         if not stop_event.is_set() and not client.is_connected:
             if health is not None:
                 health.record_unexpected_disconnect()
@@ -689,6 +810,9 @@ async def connect_and_listen(
             f"{time.monotonic() - attempt_started_at:.3f}s: {format_ble_error(exc)}"
         )
     finally:
+        if authentication_task is not None:
+            authentication_task.cancel()
+            await asyncio.gather(authentication_task, return_exceptions=True)
         await link.close()
         if ready and on_disconnected is not None:
             on_disconnected(side, address)
@@ -765,6 +889,8 @@ async def listen(
     on_stopped: Optional[Callable[[str, bytes], None]] = None,
     on_vendor_status: Optional[Callable[[str, int, bytes], None]] = None,
     on_button_notification: Optional[Callable[[str, bytes], None]] = None,
+    authenticator: ClickAuthenticator | None = None,
+    recovery: _LockRecovery | None = None,
     log: Callable[[str], None] = print,
     debug_log: Optional[Callable[[str], None]] = None,
     transport: BleTransportProtocol | None = None,
@@ -772,20 +898,76 @@ async def listen(
     """Scan, connect, and dispatch button presses (short/long) via callback.
 
     `scan_forever=False` matches the previous CLI behavior: scan once and exit if not found.
-    `scan_forever=True` keeps scanning and reconnecting until `stop_event` is set.
+    Explicit locks have a bounded recovery budget even with `scan_forever=True`.
     """
+    transport = transport or BleakTransport()
+    not_found_logged = False
+    recovery = recovery or _LockRecovery()
+    awaiting_status = False
+
+    def confirm_recovery(since: float, reason: str) -> None:
+        if time.monotonic() - since < LOCK_RECOVERY_STABLE_SECONDS:
+            return
+        recovery.active = False
+        recovery.retries = 0
+        log(f"lock recovery confirmed after {reason}")
+
+    def confirm_authenticated_input() -> None:
+        if recovery.active and authenticated_at is not None and input_seen:
+            confirm_recovery(authenticated_at, "stable authentication and input")
+
+    def handle_classified(side: str, button: str, kind: str, duration: float) -> None:
+        nonlocal first_press_at
+        # After an app handoff, presses can work without any status packet.
+        # Require separate operations, not repeated packets or idle time.
+        if recovery.active and awaiting_status:
+            if first_press_at is None:
+                first_press_at = time.monotonic()
+            else:
+                confirm_recovery(first_press_at, "sustained input without status")
+        on_classified(side, button, kind, duration)
+
+    def handle_stopped(side: str, packet: bytes) -> None:
+        nonlocal authenticated_at, input_seen, awaiting_status
+        confirm_authenticated_input()
+        awaiting_status = False
+        authenticated_at = None
+        input_seen = False
+        recovery.active = True
+        if on_stopped is not None:
+            on_stopped(side, packet)
+
+    def handle_status(side: str, status: int, packet: bytes) -> None:
+        nonlocal authenticated_at, awaiting_status
+        awaiting_status = False
+        if status == 0 and authenticated_at is None:
+            authenticated_at = time.monotonic()
+        if on_vendor_status is not None:
+            on_vendor_status(side, status, packet)
+
+    def handle_button(side: str, packet: bytes) -> None:
+        nonlocal input_seen
+        if recovery.active and authenticated_at is not None:
+            input_seen = True
+            confirm_authenticated_input()
+        if on_button_notification is not None:
+            on_button_notification(side, packet)
+
     classifier = PressDurationClassifier(
         long_press_seconds=long_press_seconds,
         release_timeout_seconds=release_timeout_seconds,
         default_repeat_interval_seconds=repeat_interval_seconds,
-        on_classified=on_classified,
+        on_classified=handle_classified,
     )
-    transport = transport or BleakTransport()
-    not_found_logged = False
-
     timeout_task = asyncio.create_task(_press_timeout_poller(classifier, stop_event))
     try:
         while not stop_event.is_set():
+            if recovery.active and not await recovery.wait_for_retry(
+                stop_event, authenticator, log
+            ):
+                return
+            authenticated_at = None
+            input_seen = False
             scan_started_at = time.monotonic()
             try:
                 devices = await scan_for_click_v2(
@@ -802,20 +984,15 @@ async def listen(
                 )
                 if not scan_forever:
                     return
-                await asyncio.sleep(reconnect_delay_seconds)
+                if not recovery.active:
+                    await wait_for_stop(stop_event, reconnect_delay_seconds)
                 continue
 
-            preferred = [
-                device
-                for device in devices
-                if preferred_address
-                and device.device.address.casefold() == preferred_address.casefold()
-            ]
-            selected = (
-                preferred
-                if preferred_address
-                else [d for d in devices if d.side == "left"]
-            )
+            if preferred_address:
+                address = preferred_address.casefold()
+                selected = [d for d in devices if d.device.address.casefold() == address]
+            else:
+                selected = [d for d in devices if d.side == "left"]
             if not selected:
                 if not not_found_logged:
                     log(
@@ -828,16 +1005,13 @@ async def listen(
                         "Zwift Click V2 not found. Ensure the device is awake and advertising."
                     )
                     return
-                await asyncio.sleep(scan_interval_seconds)
+                if not recovery.active:
+                    await wait_for_stop(stop_event, scan_interval_seconds)
                 continue
             not_found_logged = False
-            stopped_connection = asyncio.Event()
 
-            def handle_stopped(side: str, packet: bytes) -> None:
-                stopped_connection.set()
-                if on_stopped is not None:
-                    on_stopped(side, packet)
-
+            awaiting_status = recovery.active
+            first_press_at = None
             tasks = [
                 asyncio.create_task(
                     connect_and_listen(
@@ -851,8 +1025,10 @@ async def listen(
                         on_connected=on_connected,
                         on_disconnected=on_disconnected,
                         on_stopped=handle_stopped,
-                        on_vendor_status=on_vendor_status,
-                        on_button_notification=on_button_notification,
+                        on_vendor_status=handle_status,
+                        on_button_notification=handle_button,
+                        authenticator=authenticator,
+                        recovering=recovery.active,
                         adapter=adapter,
                         health=health,
                         transport=transport,
@@ -870,6 +1046,9 @@ async def listen(
                 if stop_task in done:
                     return
             finally:
+                awaiting_status = False
+                # Only authenticated controllers can recover while idle.
+                confirm_authenticated_input()
                 for task in (*tasks, stop_task):
                     task.cancel()
                 await asyncio.gather(*tasks, stop_task, return_exceptions=True)
@@ -877,12 +1056,8 @@ async def listen(
             if not scan_forever:
                 return
 
-            retry_delay = (
-                scan_interval_seconds
-                if stopped_connection.is_set()
-                else reconnect_delay_seconds
-            )
-            await asyncio.sleep(retry_delay)
+            if not recovery.active:
+                await wait_for_stop(stop_event, reconnect_delay_seconds)
     finally:
         timeout_task.cancel()
         await asyncio.gather(timeout_task, return_exceptions=True)
@@ -931,17 +1106,6 @@ async def scan_for_click_v2(
     return found
 
 
-def _dedupe(seq: Iterable[str]) -> List[str]:
-    """Preserve order while removing duplicates."""
-    seen = set()
-    out: List[str] = []
-    for item in seq:
-        if item not in seen:
-            seen.add(item)
-            out.append(item)
-    return out
-
-
 async def _press_timeout_poller(
     classifier: PressDurationClassifier,
     stop_event: asyncio.Event,
@@ -974,10 +1138,16 @@ class ZwiftClickV2Session:
         resolve_adapter,
         *,
         transport: BleTransportProtocol,
+        authenticator: ClickAuthenticator | None = None,
     ):
         self.transport = transport
         self.config = config
         self.resolve_adapter = resolve_adapter
+        self.authenticator = (
+            authenticator
+            if authenticator is not None
+            else _load_private_authenticator(config)
+        )
         self.health = BleSessionHealth()
         self._task: asyncio.Task | None = None
         self._stop_event: asyncio.Event | None = None
@@ -987,10 +1157,15 @@ class ZwiftClickV2Session:
         self.input_status = self.CLICK_INPUT_UNKNOWN
         self._lock_popup_pending = False
         self._lock_popup_shown = False
+        self._recovery = _LockRecovery()
+
+    def reset_lock_recovery(self) -> None:
+        """Start a fresh retry budget when the user selects a controller."""
+        self._recovery = _LockRecovery()
 
     def connect(self) -> bool:
         """Start Zwift Click V2 listener if it is enabled and available."""
-        if not self.is_enabled():
+        if self._recovery.suspended or not self.is_enabled():
             self._desired_running = False
             self.connection_status = self._control_idle_status()
             return False
@@ -1088,6 +1263,7 @@ class ZwiftClickV2Session:
 
     async def _run_listener(self, stop_event: asyncio.Event) -> None:
         preferred_address = self.config.G_SENSORS[self.CONTROL_ROLE]["ID"]
+        preparation_task: asyncio.Task | None = None
 
         def log(msg: str) -> None:
             app_logger.info(f"[ZwiftClickV2] {msg}")
@@ -1102,6 +1278,11 @@ class ZwiftClickV2Session:
                 if adapter is None:
                     return
                 debug_log(f"using BlueZ adapter {adapter}")
+            if self.authenticator is not None:
+                preparation_task = asyncio.create_task(
+                    self._prepare_authentication(log, debug_log),
+                    name="zwift-click-auth-prepare",
+                )
             await listen(
                 on_classified=self._on_classified,
                 stop_event=stop_event,
@@ -1112,20 +1293,42 @@ class ZwiftClickV2Session:
                 on_stopped=self._handle_stopped,
                 on_vendor_status=self._handle_vendor_status,
                 on_button_notification=self._handle_button_notification,
+                authenticator=self.authenticator,
+                recovery=self._recovery,
                 log=log,
                 debug_log=debug_log,
                 adapter=adapter,
                 health=self.health,
                 transport=self.transport,
             )
+            if self._recovery.suspended:
+                self._desired_running = False
+                self._lock_popup_pending = True
         except asyncio.CancelledError:
             return
         except Exception as exc:  # noqa: BLE errors are runtime
             log(f"listener crashed: {exc}")
         finally:
+            if preparation_task is not None:
+                preparation_task.cancel()
+                await asyncio.gather(preparation_task, return_exceptions=True)
             self.connection_status = self._control_idle_status()
-            self.auth_status = self.CLICK_AUTH_UNKNOWN
-            self.input_status = self.CLICK_INPUT_UNKNOWN
+            if self._recovery.suspended:
+                self.auth_status = self.CLICK_LOCKED
+                self.input_status = self.CLICK_INPUT_INACTIVE
+            else:
+                self.auth_status = self.CLICK_AUTH_UNKNOWN
+                self.input_status = self.CLICK_INPUT_UNKNOWN
+
+    async def _prepare_authentication(self, log, debug_log) -> None:
+        authenticator = self.authenticator
+        if authenticator is None:
+            return
+        try:
+            await authenticator.prepare()
+            debug_log("private Click authentication is ready")
+        except Exception as exc:  # noqa: private extension error is runtime
+            log(f"private authentication unavailable: {format_ble_error(exc)}")
 
     def _on_classified(
         self, _side: str, button: str, kind: str, _duration: float
@@ -1146,8 +1349,8 @@ class ZwiftClickV2Session:
             return
         sensor["NAME"] = str(name or "").strip()
         self.connection_status = "connected"
-        self.auth_status = self.CLICK_AUTH_UNKNOWN
-        if self.input_status != self.CLICK_INPUT_OPERATIONAL:
+        # Notifications can arrive during the initial GATT write.
+        if self.input_status == self.CLICK_INPUT_UNKNOWN:
             self.input_status = self.CLICK_INPUT_WAITING
 
     def _on_disconnected(self, _side: str, _address: str) -> None:
@@ -1172,6 +1375,10 @@ class ZwiftClickV2Session:
         if auth_status == self.auth_status:
             return
         self.auth_status = auth_status
+        if status == 0:
+            self._lock_popup_pending = False
+            if self.input_status == self.CLICK_INPUT_INACTIVE:
+                self.input_status = self.CLICK_INPUT_WAITING
         app_logger.info(f"[ZwiftClickV2] [{side}] authentication status={auth_status}")
 
     def _handle_button_notification(
@@ -1203,7 +1410,16 @@ class ZwiftClickV2Session:
         gui = self.config.gui
         if gui is None or gui.msg_queue is None:
             return
-        gui.show_popup("Zwift Click V2 locked", 5)
+        message = "Zwift Click V2 locked"
+        if self._recovery.suspended:
+            message = (
+                "Click V2 locked\nLogin required"
+                if _credentials_expired(self.authenticator)
+                else "Click V2 locked\nRetries stopped"
+            )
+        elif self.authenticator is not None:
+            message += "; check network/auth"
+        gui.show_popup(message, 5)
         self._lock_popup_pending = False
         self._lock_popup_shown = True
 
