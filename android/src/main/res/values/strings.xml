@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name" translatable="false">Pi Zero Bikecomputer Bridge</string>
+    <string name="bridge_title" translatable="false">Pi Zero Bikecomputer\nAndroid Bridge</string>
+    <string name="bridge_description">Shares built-in sensors, battery and GPS with the bikecomputer app.\nOn first use, save the authentication file and place it in the app’s configuration directory. Other sensors work without location permission.\n</string>
+    <string name="start_permissions">Start / Update permissions</string>
+    <string name="stop">Stop</string>
+    <string name="bluetooth_settings">Bluetooth settings</string>
+    <string name="usb_ant_permission">Allow USB ANT+</string>
+    <string name="save_auth">Save authentication file</string>
+    <string name="auth_saved">Authentication file saved</string>
+    <string name="auth_save_failed">Could not save the authentication file</string>
+    <string name="status_stopped">Stopped\n</string>
+    <string name="status_failed">Could not start: Check the connection port or authentication file\n</string>
+    <string name="status_running">Running\nApp connections: %1$d\nLocation: %2$s\n</string>
+    <string name="location_allowed">Allowed</string>
+    <string name="location_denied">Not allowed (other sensors available)</string>
+    <string name="notification_channel_name" translatable="false">Bikecomputer Bridge</string>
+    <string name="notification_title">Bikecomputer Bridge is running</string>
+    <string name="notification_text">Sharing built-in sensors and battery with the bikecomputer app</string>
+    <string name="usb_host_unavailable">USB Host is unavailable</string>
+    <string name="usb_ant_permission_requested">Please allow access to USB ANT+</string>
+    <string name="usb_ant_not_found">No supported USB ANT+ dongle found</string>
+    <string name="usb_ant_allowed">USB ANT+ access is already allowed</string>
+</resources>

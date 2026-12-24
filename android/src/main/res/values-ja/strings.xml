@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="bridge_description">内蔵センサー・バッテリー・GPSを本体アプリへ渡します。\n初回は認証ファイルを保存し、本体アプリの設定先へ配置してください。位置情報を許可しなくても、他のセンサーは利用できます。\n</string>
+    <string name="start_permissions">開始 / 権限の更新</string>
+    <string name="stop">停止</string>
+    <string name="bluetooth_settings">Bluetooth設定</string>
+    <string name="usb_ant_permission">USB ANT+の利用許可</string>
+    <string name="save_auth">認証ファイルを保存</string>
+    <string name="auth_saved">認証ファイルを保存しました</string>
+    <string name="auth_save_failed">認証ファイルを保存できませんでした</string>
+    <string name="status_stopped">停止中\n</string>
+    <string name="status_failed">起動できませんでした: 接続ポートまたは認証ファイルを確認してください\n</string>
+    <string name="status_running">実行中\n本体アプリの接続: %1$d\n位置情報: %2$s\n</string>
+    <string name="location_allowed">許可済み</string>
+    <string name="location_denied">未許可（GPS以外は利用可能）</string>
+    <string name="notification_title">Bikecomputer Bridge 実行中</string>
+    <string name="notification_text">内蔵センサーと電池情報を本体アプリへ渡します</string>
+    <string name="usb_host_unavailable">USB Hostを利用できません</string>
+    <string name="usb_ant_permission_requested">USB ANT+の利用を許可してください</string>
+    <string name="usb_ant_not_found">対応するUSB ANT+ドングルがありません</string>
+    <string name="usb_ant_allowed">USB ANT+は許可済みです</string>
+</resources>
