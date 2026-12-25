@@ -31,6 +31,7 @@ SUPPORTED_DISPLAYS = {
     "Display_HAT_Mini": (320, 240),
     "ST7789_Breakout": None,
     "CardputerZero": ((320, 170), 65536),
+    "Android": None,  # Qt supplies the available screen geometry.
 }
 
 MIP_DISPLAY_PARAMS = {
@@ -380,6 +381,8 @@ def _has_readable_touchscreen():
 
 
 def init_display(config):
+    if config.G_DISPLAY == "Android":
+        return config.bridge.create_display(config)
     # default dummy display
     display = Display(config)
 

@@ -203,6 +203,14 @@ class SynchronizedYaw:
         self.set_bias_gate(None, None)
         self._debug_checkpoint_session = None
 
+    def reset_magnetic_source(self, calibration_epoch):
+        # A magnetometer stream change leaves the gyro and mounting intact.
+        self._pending.clear()
+        self._previous_mag = self._last_mag_seq = self._checked = None
+        self._result = HeadingMotionResult("UNVERIFIED")
+        if self._calibration_epoch is not None:
+            self._calibration_epoch = calibration_epoch
+
     def _on_freshness_clock_reset(self, reason, epoch, received_at):
         if self.imu_db is not None and self.imu_db.active:
             self.imu_db.event(

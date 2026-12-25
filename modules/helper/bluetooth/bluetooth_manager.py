@@ -18,6 +18,7 @@ from .rpi_ble_tunnel_service import RpiBleTunnelService
 
 BT_TETHERING_TIMEOUT_SEC = 15
 
+
 class BtOpenResult(Enum):
     SUCCESS = "success"
     FAILED = "failed"
@@ -64,7 +65,19 @@ class BluetoothManager:
     def bt_pan(self):
         return self.config.bt_pan
 
+    @property
+    def uses_android_bluetooth(self):
+        return self.bt_pan is not None and self.bt_pan.uses_android_network
+
+    async def _has_pan_connection(self):
+        if self.uses_android_bluetooth:
+            return await self.bt_pan.is_connected()
+        return check_bnep0()
+
     async def start_bt_pairing(self):
+        if self.uses_android_bluetooth:
+            await self.bt_pan.start_pairing()
+            return
         if self.bt_pairing_proc is not None:
             return
         if shutil.which("bluetoothctl") is None:
@@ -125,6 +138,9 @@ class BluetoothManager:
         await self.btctl_write("discoverable on")
 
     async def stop_bt_pairing(self):
+        if self.uses_android_bluetooth:
+            await self.bt_pan.stop_pairing()
+            return
         await self.btctl_write("scan off")
         await self.btctl_write("discoverable off")
         await self.btctl_write("pairable off")
@@ -161,6 +177,8 @@ class BluetoothManager:
             self.bt_pairing_obexd_proc = None
 
     async def pair_bt_device(self, mac):
+        if self.uses_android_bluetooth:
+            return await self.bt_pan.pair_device(mac)
         if self.bt_pairing_proc is None:
             return False
 
@@ -189,6 +207,8 @@ class BluetoothManager:
         return result
 
     def get_bt_pairing_list(self):
+        if self.uses_android_bluetooth:
+            return self.bt_pan.get_bt_pan_devices()
         if shutil.which("bluetoothctl") is None:
             return {}
 
@@ -210,16 +230,22 @@ class BluetoothManager:
         return result
 
     def get_paired_bt_devices(self):
+        if self.uses_android_bluetooth:
+            self.bt_paired_devices = self.bt_pan.get_bt_pan_devices()
+            return self.bt_paired_devices
         if shutil.which("bluetoothctl") is None:
             return {}
 
         skip_suffixes = (": yes",)
         self.bt_paired_devices = {}
-        stdout, _ = exec_cmd_return_value([
-            "bluetoothctl",
-            "devices",
-            "Paired",
-        ], cmd_print=False)
+        stdout, _ = exec_cmd_return_value(
+            [
+                "bluetoothctl",
+                "devices",
+                "Paired",
+            ],
+            cmd_print=False,
+        )
 
         for line in stdout.splitlines():
             if line.endswith(skip_suffixes):
@@ -246,6 +272,8 @@ class BluetoothManager:
             return result
 
     def get_bt_limit(self):
+        if self.uses_android_bluetooth:
+            return self.bt_pan.connected and not check_wlan0()
         if not self.config.G_IS_RASPI:
             return False
         # rpi-ble-tunnel installs its preferred default route even with Wi-Fi connected.
@@ -254,6 +282,15 @@ class BluetoothManager:
         )
 
     async def bluetooth_tethering(self, disconnect=False):
+        if self.uses_android_bluetooth:
+            address = self.bt_pan.get_bt_pan_device_mac_address(
+                self.config.G_BT_PAN_DEVICE
+            )
+            if address is None:
+                return "The paired Bluetooth device is unavailable"
+            if disconnect:
+                return await self.bt_pan.disconnect_tethering(address)
+            return await self.bt_pan.connect_tethering(address)
         if (
             not self.config.G_IS_RASPI
             or not self.config.G_BT_PAN_DEVICE
@@ -261,7 +298,9 @@ class BluetoothManager:
         ):
             return False
 
-        bt_address = self.bt_pan.get_bt_pan_device_mac_address(self.config.G_BT_PAN_DEVICE)
+        bt_address = self.bt_pan.get_bt_pan_device_mac_address(
+            self.config.G_BT_PAN_DEVICE
+        )
         if shutil.which("nmcli") is not None:
             action = "connect"
             if disconnect:
@@ -298,7 +337,9 @@ class BluetoothManager:
         return self.bt_open_block_remaining() > 0
 
     async def open_bt_tethering(self, caller_name, wait_lock=False) -> BtOpenResult:
-        if not self.config.G_IS_RASPI or not self.config.G_AUTO_BT_TETHERING:
+        if (
+            not self.config.G_IS_RASPI and not self.uses_android_bluetooth
+        ) or not self.config.G_AUTO_BT_TETHERING:
             return BtOpenResult.SUCCESS
         if not self.config.G_BT_PAN_DEVICE or not self.bt_pan.get_bt_pan_devices():
             return BtOpenResult.FAILED
@@ -337,7 +378,7 @@ class BluetoothManager:
             self.bt_tethering_status[caller_name] = True
             return BtOpenResult.SUCCESS
 
-        if any(self.bt_tethering_status.values()) and check_bnep0():
+        if any(self.bt_tethering_status.values()) and await self._has_pan_connection():
             app_logger.debug(
                 "[BT] block bt open(unreachable shared connection), "
                 f"{caller_name=} {self.bt_tethering_status}"
@@ -360,20 +401,20 @@ class BluetoothManager:
         elapsed = 0
         while elapsed < BT_TETHERING_TIMEOUT_SEC:
             await asyncio.sleep(wait_time)
-            if check_bnep0():
+            if await self._has_pan_connection():
                 break
             elapsed += wait_time
-        if not check_bnep0():
+        if not await self._has_pan_connection():
             self._start_bt_open_block()
             msg = "[BT] can't create bnep0"
             self.config.gui.show_popup(msg, 10)
-            #self.config.gui.show_dialog_ok_only(fn=None, title=msg)
-            #self.gui.show_dialog_ok_only(fn=None, title=msg)
+            # self.config.gui.show_dialog_ok_only(fn=None, title=msg)
+            # self.gui.show_dialog_ok_only(fn=None, title=msg)
             app_logger.error(f"{msg}, {caller_name=}")
 
-            #self.config.network.onoff_wifi_bt("Wifi")
-            #self.config.gui.show_popup(f"reset bluetooth", 10)
-            #self.reset_bluetooth()
+            # self.config.network.onoff_wifi_bt("Wifi")
+            # self.config.gui.show_popup(f"reset bluetooth", 10)
+            # self.reset_bluetooth()
 
             return BtOpenResult.BNEP_FAILED
 
@@ -384,7 +425,9 @@ class BluetoothManager:
             await asyncio.sleep(wait_time)
             elapsed += wait_time
 
-        if elapsed >= BT_TETHERING_TIMEOUT_SEC and not await detect_network_async(cache=False):
+        if elapsed >= BT_TETHERING_TIMEOUT_SEC and not await detect_network_async(
+            cache=False
+        ):
             await self.bluetooth_tethering(disconnect=True)
             app_logger.error(
                 f"[BT] created bnep0, but detect_network failed({elapsed}s), {caller_name=}"
@@ -397,7 +440,9 @@ class BluetoothManager:
         return BtOpenResult.SUCCESS
 
     async def close_bt_tethering(self, caller_name, delay=0):
-        if not self.config.G_IS_RASPI or not self.config.G_AUTO_BT_TETHERING:
+        if (
+            not self.config.G_IS_RASPI and not self.uses_android_bluetooth
+        ) or not self.config.G_AUTO_BT_TETHERING:
             return True
         if not self.config.G_BT_PAN_DEVICE or not self.bt_pan.get_bt_pan_devices():
             return True
@@ -415,7 +460,7 @@ class BluetoothManager:
             )
             return True
 
-        if not check_bnep0():
+        if not await self._has_pan_connection():
             # Todo: disable when using wifi
             app_logger.debug(
                 f"[BT] skip bt close(bnep0 don't exists), {caller_name=} {self.bt_tethering_status}"
@@ -436,7 +481,10 @@ class BluetoothManager:
         try:
             await asyncio.sleep(delay)
             async with self._bt_tethering_lock:
-                if any(self.bt_tethering_status.values()) or not check_bnep0():
+                if (
+                    any(self.bt_tethering_status.values())
+                    or not await self._has_pan_connection()
+                ):
                     return
                 await self._disconnect_idle_bt()
         except Exception as exc:
@@ -451,7 +499,7 @@ class BluetoothManager:
             app_logger.error(f"[BT] disconnect error: {bt_pan_error}")
 
         await asyncio.sleep(3)
-        status = check_bnep0()
+        status = await self._has_pan_connection()
         await detect_network_async(cache=False)
         app_logger.debug("[BT] disconnect after idle grace")
         return not status
@@ -461,8 +509,10 @@ class BluetoothManager:
         if task is not None and not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        await self.stop_bt_pairing()
-        if self.config.G_IS_RASPI and check_bnep0():
+        # Android Settings owns pairing; shutdown needs no paired-device refresh.
+        if not self.uses_android_bluetooth:
+            await self.stop_bt_pairing()
+        if self.config.G_IS_RASPI and await self._has_pan_connection():
             await self.bluetooth_tethering(disconnect=True)
             await asyncio.sleep(5)
 

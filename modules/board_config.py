@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Mapping
 
+from modules import local_extensions
 from modules.helper.gpio import GPIOPin
 
 
@@ -11,6 +12,9 @@ class BoardType(StrEnum):
     CARDPUTERZERO = "cardputerzero"
     BRYTON_RIDER_S800 = "bryton_rider_s800"
     BRYTON_RIDER_S800_BRIDGE = "bryton_rider_s800_bridge"
+    ANDROID = "android"
+    if local_extensions is not None:
+        vars().update(local_extensions.G_BOARD_TYPES)
 
 
 class ButtonTemplate(StrEnum):
@@ -23,6 +27,7 @@ class ButtonTemplate(StrEnum):
 class BridgeType(StrEnum):
     UART = "uart"
     CARDPUTERZERO = "cardputerzero"
+    ANDROID = "android"
 
 
 class I2CDevice(StrEnum):
@@ -64,6 +69,7 @@ class DisplayPreset:
     use_backlight: bool = False
     auto_backlight_cutoff: int = 10
     name: str | None = None
+    size: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -79,6 +85,14 @@ class BoardPreset:
     control_uart_rtscts: bool = False
     nrf_reset_gpio: GPIOPin | None = None
     keyboard_device: str | None = None
+    power_session: type | None = None
+
+
+@dataclass(frozen=True)
+class AndroidBoardPreset(BoardPreset):
+    i2c_sensors: tuple[I2CSensorChoice, ...] = ()
+    bridge: BridgeType = BridgeType.ANDROID
+    adapter: str | None = None
 
 
 _S800_IMU_AXIS = IMUAxisPreset(
@@ -91,6 +105,7 @@ _BACKLIT_DISPLAY = DisplayPreset(use_backlight=True, auto_backlight_cutoff=2)
 
 BOARD_PRESETS: dict[BoardType, BoardPreset] = {
     BoardType.AUTO: BoardPreset(i2c_sensors=None),
+    BoardType.ANDROID: AndroidBoardPreset(display=DisplayPreset(name="Android")),
     BoardType.CARDPUTERZERO: BoardPreset(
         bridge=BridgeType.CARDPUTERZERO,
         i2c_sensors=(I2CSensorChoice((I2CDevice.LSM6DS3TRC,)),),
@@ -156,4 +171,7 @@ BOARD_PRESETS: dict[BoardType, BoardPreset] = {
 
 
 def get_board_preset(board_type: BoardType | str) -> BoardPreset:
-    return BOARD_PRESETS[BoardType(board_type)]
+    board = BoardType(board_type)
+    if board not in BOARD_PRESETS and local_extensions is not None:
+        return local_extensions.get_board_preset(board)
+    return BOARD_PRESETS[board]

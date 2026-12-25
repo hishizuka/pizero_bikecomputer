@@ -13,7 +13,7 @@ import numpy as np
 import oyaml as yaml
 
 from modules.app_logger import app_logger
-from modules.board_config import BoardType, get_board_preset
+from modules.board_config import BoardType, BridgeType, get_board_preset
 from modules.helper.gpio import detect_gpio
 from modules.sensor.bridge import Bridge, create_bridge
 from modules.map_config import add_map_config
@@ -517,11 +517,14 @@ class Config:
     gui = None
     gui_config = None
     buzzer = None
+    bridge: Bridge | None = None
+    runtime_session = None
     boot_time = 0
     qt_platform = None
-    bridge: Bridge | None = None
 
     def __init__(self):
+        self.bridge = None
+        self.runtime_session = None
         self._quit_task = None
         self._quit_waiters = set()
         self._main_task = None
@@ -723,9 +726,22 @@ class Config:
         )
 
     def ble_sensor_enabled(self):
-        return bool(self.G_BLE["USE_INTERNAL"] or self.G_BLE["USE_EXTERNAL"])
+        if self.board_preset.bridge == BridgeType.ANDROID:
+            return bool(
+                self.G_BLE["USE_INTERNAL"]
+                or (
+                    self.G_BLE["USE_EXTERNAL"]
+                    and self.bridge is not None
+                    and self.bridge.external_ble_peer is not None
+                )
+            )
+        return bool(
+            self.G_BLE["USE_INTERNAL"] or self.G_BLE["USE_EXTERNAL"]
+        )
 
     def get_ble_sensor_adapter_policies(self):
+        if self.board_preset.bridge == BridgeType.ANDROID:
+            return ()
         policies = []
         if self.G_BLE["USE_EXTERNAL"]:
             policies.append("NRF52840_BRIDGE")
@@ -773,6 +789,8 @@ class Config:
         )
         self.G_USE_BUZZER = preset.use_buzzer
         self.G_DUAL_DISPLAY_MODE = preset.dual_display_mode
+        if preset.bridge == BridgeType.ANDROID:
+            self.G_ANT = self.G_ANT.copy()
 
         if preset.imu_axis is not None:
             imu_axis = preset.imu_axis
@@ -846,11 +864,34 @@ class Config:
         self._loop = asyncio.get_running_loop()
         self._main_task = asyncio.current_task()
         self.app_close_event = asyncio.Event()
+        session_path = os.environ.get("PIZERO_RUNTIME_SOCKET")
+        if session_path:
+            from modules.helper.app_session import AppSession
+
+            session = self.board_preset.power_session or AppSession
+            self.runtime_session = await session.connect(self, session_path)
         self.logger.start_coroutine()
-        self.display.start_coroutine()
+        if self.board_preset.bridge != BridgeType.ANDROID:
+            self.display.start_coroutine()
 
         # delay init start
-        asyncio.create_task(self.delay_init())
+        init_task = asyncio.create_task(self.delay_init())
+        if self.runtime_session is not None:
+            try:
+                await init_task
+            except asyncio.CancelledError:
+                if self._quit_task is None:
+                    raise
+                await asyncio.shield(self._quit_task)
+                return
+            except Exception:
+                await self.runtime_session.close(False)
+                raise
+            try:
+                await self.runtime_session.ready()
+            except Exception:
+                await self.quit()
+                raise
         await self.app_close_event.wait()
         await asyncio.shield(self._quit_task)
 
@@ -866,7 +907,10 @@ class Config:
 
         # bluetooth
         _, bt_available = get_wifi_bt_status()
-        if self.G_IS_RASPI and bt_available:
+        if self.board_preset.bridge == BridgeType.ANDROID:
+            self.bt_pan = self.bridge.create_bt_pan()
+            await self.bt_pan.update_bt_pan_devices()
+        elif self.G_IS_RASPI and bt_available:
             await self.gui.set_boot_status("initialize bluetooth modules...")
 
             from modules.helper.bluetooth.bt_pan import (
@@ -883,8 +927,12 @@ class Config:
             if HAS_DBUS_FAST or HAS_DBUS:
                 await self.bt_pan.update_bt_pan_devices()
 
-        if self.G_AUTO_BT_TETHERING and self.bt_pan is None:
-            if not self.G_IS_RASPI:
+        if self.G_AUTO_BT_TETHERING and (
+            self.bt_pan is None or not self.bt_pan.supports_automatic_tethering
+        ):
+            if self.board_preset.bridge == BridgeType.ANDROID:
+                reason = "Android automatic PAN control is unavailable"
+            elif not self.G_IS_RASPI:
                 reason = "non-Raspberry Pi environment"
             elif not bt_available:
                 reason = "Bluetooth hardware unavailable"
@@ -914,32 +962,29 @@ class Config:
         )
 
         # GadgetBridge (has to be before gui but after sensors for proper init state of buttons)
-        if self.G_IS_RASPI and bt_available:
-            from modules.helper.bluetooth import HAS_GADGETBRIDGE, GadgetbridgeService
+        if self.board_preset.bridge == BridgeType.ANDROID or (self.G_IS_RASPI and bt_available):
+            from modules.helper.bluetooth import create_gadgetbridge
+            from modules.sensor.ble.adapter import BleAdapterResolutionError
 
-            if HAS_GADGETBRIDGE and GadgetbridgeService is not None:
-                self.ble_uart = GadgetbridgeService(
-                    self.G_PRODUCT,
-                    self.logger.sensor.sensor_gps,
-                    self.gui,
-                    (
-                        self.G_GADGETBRIDGE["STATUS"],
-                        self.G_GADGETBRIDGE["USE_GPS"],
-                    ),
-                    adapter_name=(
-                        self.logger.sensor.sensor_ble._resolve_sensor_adapter()
-                        if self.G_BLE["USE_EXTERNAL"] != self.G_BLE["USE_INTERNAL"]
-                        else None
-                    ),
-                    ble_sensor=self.logger.sensor.sensor_ble,
-                )
-            else:
+            try:
+                self.ble_uart = create_gadgetbridge(self)
+            except BleAdapterResolutionError as error:
+                app_logger.warning("Gadgetbridge built-in adapter unavailable: %s", error)
+            if self.ble_uart is None:
                 app_logger.info(
-                    "Gadgetbridge service not initialized: Gadgetbridge dependencies not installed"
+                    "Gadgetbridge UART is unavailable on built-in Bluetooth"
                 )
 
         # gui
         await self.gui.set_boot_status("initialize screens...")
+        if self.board_preset.bridge == BridgeType.ANDROID:
+            try:
+                await asyncio.wait_for(
+                    self.bridge.connected.wait(), self.bridge.CONNECT_TIMEOUT
+                )
+            except TimeoutError:
+                app_logger.warning("Android sensor capabilities unavailable at startup")
+            self.logger.sensor.sensor_i2c.update_capabilities()
         screens = self.gui.delay_init()
         if inspect.isawaitable(screens):
             await screens
@@ -953,6 +998,10 @@ class Config:
 
         await self.logger.resume_start_stop()
         await self.gui.set_boot_status("")
+
+        if self.board_preset.bridge == BridgeType.ANDROID:
+            # Start host commands after Qt screen construction.
+            self.display.start_coroutine()
 
         if self.G_INIT_ONLY:
             await self.gui.set_boot_status("initializing...")
@@ -1125,7 +1174,11 @@ class Config:
             app_logger.warning(f"Could not write the launcher exit intent: {error}")
 
     def can_quit_to_launcher(self):
-        return self._under_systemd() and launcher_installed()
+        return (
+            self.board_preset.bridge != BridgeType.ANDROID
+            and self._under_systemd()
+            and launcher_installed()
+        )
 
     def request_launcher_on_exit(self):
         self._write_exit_intent(LAUNCHER)
@@ -1134,6 +1187,7 @@ class Config:
         # SIGTERM (stop, restart, shutdown) keeps an intent set by the menu.
         self._write_exit_intent(STOP, only_if_absent=True)
         app_logger.info("########## QUIT START ##########")
+        success = False
         try:
             if self.G_GUI_MODE in ["PyQt", "QML"]:
                 await self.gui.quit_internal()
@@ -1142,6 +1196,8 @@ class Config:
             if self.ble_uart is not None:
                 await self.ble_uart.quit()
             await self.network.quit()
+            if self.bt_pan is not None and self.bt_pan.uses_android_network:
+                await self.bt_pan.close()
             self.delete_weather_overlay_tiles()
             app_logger.info(" 1: network")
 
@@ -1161,10 +1217,26 @@ class Config:
             app_logger.info(" 3: display")
             await self.kill_tasks()
             app_logger.info("########## QUIT END   ##########")
+            success = True
         finally:
-            self.app_close_event.set()
+            try:
+                if self.runtime_session is not None:
+                    await self.runtime_session.close(success)
+            finally:
+                self.app_close_event.set()
+
+    @property
+    def android_power_actions(self) -> frozenset[str]:
+        if self.board_preset.power_session and self.runtime_session is not None:
+            return self.runtime_session.power_actions
+        return frozenset()
 
     async def power_off(self):
+        if self.board_preset.power_session:
+            await self.board_preset.power_session.request_power(self, "poweroff")
+            return
+        if self.board_preset.bridge == BridgeType.ANDROID:
+            raise RuntimeError("Use Quit to close the Android application")
         service_state = is_running_as_service() if self.G_IS_RASPI else False
 
         if not self.G_IS_RASPI:
@@ -1197,7 +1269,10 @@ class Config:
         else:
             await self.quit()
 
-    def reboot(self):
+    async def reboot(self):
+        if self.board_preset.power_session:
+            await self.board_preset.power_session.request_power(self, "reboot")
+            return
         if self.G_IS_RASPI:
             exec_cmd(["sudo", "reboot"])
 

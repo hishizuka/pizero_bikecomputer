@@ -78,6 +78,11 @@ _TABLES = {
         "epoch INTEGER, seq INTEGER, ts_ms INTEGER, received_at REAL, observed_at REAL, "
         "x REAL, y REAL, z REAL"
     ),
+    "android_magnetic": (
+        "kind TEXT, measured_at_ns INTEGER, clock_id TEXT, source_id TEXT, "
+        "source_session_id TEXT, stream_epoch INTEGER, seq INTEGER, "
+        "x_ut REAL, y_ut REAL, z_ut REAL, bias_x_ut REAL, bias_y_ut REAL, bias_z_ut REAL"
+    ),
     "bank": (
         "epoch INTEGER, seq INTEGER, ts_ms INTEGER, window_start_s REAL, "
         "window_end_s REAL, yaw_rate_rad_s REAL, speed_mps REAL, "

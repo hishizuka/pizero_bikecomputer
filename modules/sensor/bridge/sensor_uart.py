@@ -14,11 +14,11 @@ from modules.utils.sensor_samples import AccelerationSample, MagneticSample, Tem
 
 from ..sensor_i2c import SensorI2C
 from ..sensor_imu import GyroInterval, MotionUpdate
+from ._constants import G_MAG_CALIBRATION_PERIOD_MS
 
 if TYPE_CHECKING:
     from .bridge_uart import UARTBridge
 
-_G_MAG_CALIBRATION_PERIOD_MS = 100
 _UART_SENSOR_SETTINGS = {
     "acc": {"name": "BMI270", "frame": "bmi270_chip", "odr_hz": 50},
     "gyro": {"name": "BMI270", "frame": "bmi270_chip", "odr_hz": 50},
@@ -113,7 +113,7 @@ class SensorUARTBridge(SensorI2C):
             connection="uart",
             sensors=_UART_SENSOR_SETTINGS,
             sensor_clocks={sensor: "nrf_uptime" for sensor in _UART_SENSOR_SETTINGS},
-            requested_output_period_ms=_G_MAG_CALIBRATION_PERIOD_MS,
+            requested_output_period_ms=G_MAG_CALIBRATION_PERIOD_MS,
             normal_output_period_ms=self.bridge.period_ms,
         )
         if "fw" in self.bridge.system_status:
@@ -121,12 +121,10 @@ class SensorUARTBridge(SensorI2C):
         return metadata
 
     def mag_calibration_started(self):
-        self.bridge.period_override_ms = _G_MAG_CALIBRATION_PERIOD_MS
+        self.bridge.period_override_ms = G_MAG_CALIBRATION_PERIOD_MS
         self.bridge.sample_observers.add(self._record_calibration_sample)
         self.bridge.disconnect_observer = self._mag_calibration_disconnected
-        self._schedule_mag_period(
-            _G_MAG_CALIBRATION_PERIOD_MS, self.mag_calibration_log
-        )
+        self._schedule_mag_period(G_MAG_CALIBRATION_PERIOD_MS, self.mag_calibration_log)
 
     def _mag_calibration_disconnected(self):
         self.finish_mag_calibration("disconnected")

@@ -420,7 +420,11 @@ class Setting:
             for name in self.G_ANT_NETWORK_KEY_FIELDS
         }
         if not self.config.G_DUMMY_OUTPUT:
-            self.config_parser["SENSOR_ANT"]["STATUS"] = str(self.config.G_ANT["STATUS"])
+            # Discovery may temporarily disable the transport before a dongle is present.
+            ant = self.config.G_ANT
+            self.config_parser["SENSOR_ANT"]["STATUS"] = str(
+                ant.get("REQUESTED_STATUS", ant["STATUS"])
+            )
 
             self.config_parser["SENSOR_BLE"] = {}
             c = self.config_parser["SENSOR_BLE"]

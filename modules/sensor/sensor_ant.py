@@ -10,6 +10,7 @@ import numpy as np
 from modules.board_config import BridgeType
 from modules.app_logger import app_logger
 from modules.utils.gps_position_quality import DistanceSource
+from .bridge import android_openant_backend
 from .sensor import Sensor
 from .ant import ant_device_heartrate
 from .ant import ant_device_speed_cadence
@@ -64,7 +65,11 @@ class SensorANT(Sensor):
     on_wheel_disconnected = None
 
     def _init_runtime_state(self):
+        self._init_transport_disconnect_state()
+        self.requested_enabled = self.config.G_ANT["STATUS"]
         self._start_task = None
+        self._discovery_task = None
+        self._closing = False
         self.on_wheel_event = None
         self._wheel_connection_epoch = {}
 
@@ -127,15 +132,28 @@ class SensorANT(Sensor):
         values["timestamp"] = timestamp
         values["on_data_timestamp"] = timestamp
 
+    @property
+    def requested_enabled(self):
+        return self.config.G_ANT["REQUESTED_STATUS"]
+
+    @requested_enabled.setter
+    def requested_enabled(self, enabled):
+        self.config.G_ANT["REQUESTED_STATUS"] = enabled
+
     def sensor_init(self):
         self._init_runtime_state()
-        self._init_transport_disconnect_state()
-        self.requested_enabled = self.config.G_ANT["STATUS"]
 
-        if self.config.G_ANT["STATUS"] and not _SENSOR_ANT:
+        self._discover_android_usb = (
+            self.requested_enabled
+            and _SENSOR_ANT
+            and self.config.board_preset.bridge == BridgeType.ANDROID
+            and android_openant_backend() == "auto"
+            and not self.config.G_DUMMY_OUTPUT
+            and bool(self.config.G_ANT["NETWORK_KEY"])
+        )
+        if self._discover_android_usb or not _SENSOR_ANT:
             self.config.G_ANT["STATUS"] = False
-
-        if self.config.G_ANT["STATUS"]:
+        elif self.requested_enabled:
             self._create_node()
 
         # Initialize ANT search and optional continuous scan.
@@ -143,11 +161,7 @@ class SensorANT(Sensor):
 
         # auto connect ANT+ sensor from setting.conf
         if self.config.G_ANT["STATUS"] and not self.config.G_DUMMY_OUTPUT:
-            for key, sensor in self.config.G_SENSORS.items():
-                if self.config.is_sensor_configured(
-                    key, self.config.SENSOR_PROTOCOL_ANT
-                ):
-                    self.connect_ant_sensor(key, sensor["ID"], sensor["TYPE"], False)
+            self._connect_configured_sensors()
             return
         # otherwise, initialize
         elif self.config.G_DUMMY_OUTPUT:
@@ -179,7 +193,16 @@ class SensorANT(Sensor):
         self.reset()
 
     def start_coroutine(self):
-        self._start_task = asyncio.create_task(self.start())
+        if self._discover_android_usb:
+            self._discovery_task = asyncio.create_task(self._discover_usb())
+        else:
+            self._start_task = asyncio.create_task(self.start())
+
+    async def _discover_usb(self):
+        ready = await asyncio.to_thread(self._create_node, prepare_channels=True)
+        if ready and self.requested_enabled and not self._closing:
+            self._connect_configured_sensors()
+            self._start_task = asyncio.create_task(self.start())
 
     async def start(self):
         if self.config.G_ANT["STATUS"]:
@@ -236,7 +259,13 @@ class SensorANT(Sensor):
     def pause_recording(self):
         pass
 
-    def _create_node(self):
+    def _create_node(self, *, prepare_channels=False):
+        if not _SENSOR_ANT or (
+            self.config.board_preset.bridge == BridgeType.ANDROID
+            and not android_openant_backend()
+        ):
+            self.config.G_ANT["STATUS"] = False
+            return False
         network_key = self.config.G_ANT["NETWORK_KEY"]
         if not network_key:
             app_logger.warning("ANT+ unavailable: set [SENSOR_ANT] ant_network_key")
@@ -248,14 +277,14 @@ class SensorANT(Sensor):
                 self.node.ant.reset_system()
             self._register_transport_disconnect_callback()
             self.node.set_network_key(self.NETWORK_NUM, list(network_key))
+            if prepare_channels and self.requested_enabled and not self._closing:
+                # Channel allocation also waits for replies from the USB device.
+                self.config.G_ANT["STATUS"] = True
+                self._create_scan_search_devices()
             return True
         except Exception as e:
             app_logger.warning(f"ANT+ init failed: {e}")
-            if self.node is not None:
-                try:
-                    self.node.stop()
-                except Exception:
-                    pass
+            self._stop_node_quietly()
             self.node = None
             self.config.G_ANT["STATUS"] = False
             return False
@@ -390,16 +419,14 @@ class SensorANT(Sensor):
 
     def enable_ant(self):
         self.requested_enabled = True
+        if self._discovery_task is not None and not self._discovery_task.done():
+            return False
         if self.is_transport_available():
             return True
 
         self.config.G_ANT["STATUS"] = True
         if self.node is None or self.transport_disconnected:
-            if self.node is not None:
-                try:
-                    self.node.stop()
-                except Exception:
-                    pass
+            self._stop_node_quietly()
             self.node = None
             # Cancel the stopped node's wrapper before scheduling its replacement.
             if self._start_task is not None:
@@ -412,18 +439,13 @@ class SensorANT(Sensor):
             self._create_scan_search_devices()
             self._ensure_node_started()
 
-        for key, sensor in self.config.G_SENSORS.items():
-            if not self.config.is_sensor_configured(
-                key, self.config.SENSOR_PROTOCOL_ANT
-            ):
-                continue
-            ant_id = sensor["ID"]
-            ant_type = sensor["TYPE"]
-            if ant_id == 0 or ant_type == 0:
-                continue
-            self.connect_ant_sensor(key, ant_id, ant_type, False)
-
+        self._connect_configured_sensors()
         return True
+
+    def _connect_configured_sensors(self):
+        for key, sensor in self.config.G_SENSORS.items():
+            if self.config.is_sensor_configured(key, self.config.SENSOR_PROTOCOL_ANT):
+                self.connect_ant_sensor(key, sensor["ID"], sensor["TYPE"], False)
 
     def disable_ant(self, reason="user"):
         self.requested_enabled = False
@@ -463,25 +485,27 @@ class SensorANT(Sensor):
             app_logger.info("ANT+ battery_status: " + ", ".join(entries))
 
     async def close(self):
+        self._closing = True
+        if self._discovery_task is not None:
+            await self._discovery_task
         # A sender can hold its lock while awaiting a radio callback on this loop.
         await asyncio.to_thread(self.quit)
+
+    def _stop_node_quietly(self):
+        if self.node is not None:
+            try:
+                self.node.stop()
+            except Exception:
+                pass
 
     def quit(self):
         if self.node is None:
             return
         self._sync_transport_disconnect_from_node()
-        if self.transport_disconnected:
-            app_logger.info("Skip ANT+ quit after transport disconnect")
-            try:
-                self.node.stop()
-            except Exception:
-                pass
-            return
-        if not self.config.G_ANT["STATUS"]:
-            try:
-                self.node.stop()
-            except Exception:
-                pass
+        if self.transport_disconnected or not self.config.G_ANT["STATUS"]:
+            if self.transport_disconnected:
+                app_logger.info("Skip ANT+ quit after transport disconnect")
+            self._stop_node_quietly()
             return
         self.searcher.set_wait_quick_mode()
         self._log_battery_status_on_quit()
@@ -491,7 +515,11 @@ class SensorANT(Sensor):
                 dv.ant_state = "quit"
                 dv.disconnect(isCheck=True, isChange=False)  # USE: True -> True
             self.searcher.stop_search(resetWait=False)
-        if self.config.board_preset.bridge == BridgeType.UART:
+        if (
+            self.config.board_preset.bridge == BridgeType.UART
+            or android_openant_backend() == "usb_android"
+            or self._discover_android_usb
+        ):
             try:
                 self.node.ant.reset_system()
             except Exception as exc:

@@ -4,10 +4,6 @@ from datetime import datetime
 from pathlib import Path
 from time import monotonic
 
-from bluez_peripheral.advert import Advertisement
-from bluez_peripheral.agent import NoIoAgent
-from bluez_peripheral.util import Adapter, get_message_bus
-
 from gadgetbridge_rpi_link import (
     F_BYTE_MARKER,
     L_BYTE_MARKER,
@@ -30,10 +26,10 @@ from gadgetbridge_rpi_link import (
     UnknownGBEvent,
     UnknownRawEvent,
 )
-from gadgetbridge_rpi_link.bluez import BluezGadgetbridgeUartServer
 
 from modules.app_logger import app_logger
 from modules.sensor.ble.discovery import get_ble_discovery_coordinator
+from modules.sensor.gps.android import apply_android_location
 from modules.utils.time import is_recording_active, set_time
 
 
@@ -69,6 +65,7 @@ class GadgetbridgeService:
         init_statuses=False,
         adapter_name=None,
         ble_sensor=None,
+        server_factory=None,
     ):
         init_statuses = init_statuses or []
         self.product = product
@@ -76,6 +73,7 @@ class GadgetbridgeService:
         self.gui = gui
         self.adapter_name = adapter_name
         self.ble_sensor = ble_sensor
+        self.server_factory = server_factory
         self.status = False
         self.gps_status = False
         self.auto_connect_gps = False
@@ -90,6 +88,7 @@ class GadgetbridgeService:
         self.logger = app_logger
         self._startup_task = None
         self._nav_message_cache = None
+        self._gps_update_lock = None
         self._set_time_task = None
 
         if init_statuses and init_statuses[0]:
@@ -112,7 +111,11 @@ class GadgetbridgeService:
             self.logger.info(f"[GB] auto-start completed: status={status}")
 
     async def quit(self):
+        if self._startup_task is not None and not self._startup_task.done():
+            self._startup_task.cancel()
+            await asyncio.gather(self._startup_task, return_exceptions=True)
         if self.status:
+            self.status = False
             await self._stop_server()
 
     def _send_message(self, value):
@@ -203,9 +206,7 @@ class GadgetbridgeService:
 
     @classmethod
     def _format_received_message_for_log(cls, message_str):
-        message_str = message_str.lstrip(chr(F_BYTE_MARKER)).rstrip(
-            chr(L_BYTE_MARKER)
-        )
+        message_str = message_str.lstrip(chr(F_BYTE_MARKER)).rstrip(chr(L_BYTE_MARKER))
 
         if len(message_str) <= 512:
             return message_str
@@ -254,20 +255,21 @@ class GadgetbridgeService:
             self.logger.info(
                 f"[GB] starting Gadgetbridge UART service: product={self.product!r}"
             )
-            self.server = BluezGadgetbridgeUartServer(
+            factory = self.server_factory
+            if factory is None:
+                from gadgetbridge_rpi_link.bluez import BluezGadgetbridgeUartServer
+
+                factory = BluezGadgetbridgeUartServer
+            self.server = factory(
                 product=self.product,
                 on_event=self._handle_event,
                 protocol=self.protocol,
             )
             async with AsyncExitStack() as stack:
-                if self.ble_sensor is not None and self.adapter_name is not None:
-                    await stack.enter_async_context(
-                        self.ble_sensor.paused_zwift_click_v2()
-                    )
-                await stack.enter_async_context(
-                    get_ble_discovery_coordinator(self.adapter_name).paused()
-                )
-                await self._start_server()
+                if self.server_factory is not None:
+                    await self.server.start()
+                else:
+                    await self._start_native_server(stack)
             self.bus = self.server.bus
         except Exception:
             self.status = False
@@ -279,7 +281,19 @@ class GadgetbridgeService:
         self.logger.info("[GB] Gadgetbridge UART service started")
         return self.status
 
+    async def _start_native_server(self, stack):
+        if self.ble_sensor is not None and self.adapter_name is not None:
+            await stack.enter_async_context(self.ble_sensor.paused_zwift_click_v2())
+        await stack.enter_async_context(
+            get_ble_discovery_coordinator(self.adapter_name).paused()
+        )
+        await self._start_server()
+
     async def _start_server(self):
+        from bluez_peripheral.advert import Advertisement
+        from bluez_peripheral.agent import NoIoAgent
+        from bluez_peripheral.util import Adapter, get_message_bus
+
         if self.adapter_name is None:
             await self.server.start()
             return
@@ -296,7 +310,14 @@ class GadgetbridgeService:
         agent = NoIoAgent()
         await agent.register(bus)
         name = getattr(self.server, "advertised_name", self.product)
-        self.server.advert = Advertisement(name, [SERVICE_UUID], 0, 0)
+        # A single persistent advertisement does not need BlueZ's rotation timer.
+        self.server.advert = Advertisement(
+            name,
+            [SERVICE_UUID],
+            0,
+            timeout=0,
+            duration=0,
+        )
         await self.server.advert.register(bus, adapter)
 
     async def _stop_server(self):
@@ -398,29 +419,28 @@ class GadgetbridgeService:
         sensor = self.sensor
         if sensor is None:
             return
+        if self._gps_update_lock is None:
+            self._gps_update_lock = asyncio.Lock()
 
-        null = sensor.NULL_VALUE
-        hdop_values = (
-            [event.hdop, event.hdop, event.hdop]
-            if event.hdop is not None
-            else [null, null, null]
-        )
-        await sensor.get_basic_values(
-            event.lat if event.lat is not None else null,
-            event.lon if event.lon is not None else null,
-            event.alt_m if event.alt_m is not None else null,
-            event.speed_mps if event.speed_mps is not None else null,
-            int(event.course_deg) if event.course_deg is not None else null,
-            event.fix_mode if event.fix_mode is not None else null,
-            None,
-            None,
-            hdop_values,
-            (event.satellites or 0, None),
-            event.timestamp_utc if event.timestamp_utc is not None else null,
-            received_at=received_at,
-            receiver_fix_id=event.timestamp_utc,
-            gps_source="gadgetbridge",
-        )
+        async with self._gps_update_lock:
+            values = {
+                "latitude_deg": event.lat,
+                "longitude_deg": event.lon,
+                "altitude_m": event.alt_m,
+                "speed_m_s": event.speed_mps,
+                "bearing_deg": event.course_deg,
+                # Gadgetbridge's wire field contains Android accuracy in meters.
+                "horizontal_accuracy_m": event.raw.get("hdop"),
+                "used_satellites": event.satellites,
+                "utc_time_ms": event.raw.get("time"),
+            }
+            await apply_android_location(
+                sensor,
+                values,
+                timestamp=datetime.now(),
+                received_at=received_at,
+                source="gadgetbridge",
+            )
 
     def _handle_navigation(self, event):
         if self._has_active_course():

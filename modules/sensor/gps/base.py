@@ -408,6 +408,7 @@ class AbstractSensorGPS(Sensor, metaclass=abc.ABCMeta):
         satellites,
         gps_time,
         *,
+        position_valid=None,
         gnss_fix_ok=None,
         invalid_llh=None,
         speed_fix_id=None,
@@ -417,10 +418,12 @@ class AbstractSensorGPS(Sensor, metaclass=abc.ABCMeta):
         receiver_fix_id=None,
         gps_source=None,
         gps_time_s=None,
+        fix_timestamp=None,
+        extra_values=None,
+        normalize_none_elements=False,
         preassigned_fix_id=None,
     ):
         """Publish a fix on the event loop, including from receive callbacks."""
-        # TODO, this probably has to go in the long term
         if received_at is None:
             received_at = time_module.monotonic()
         fix_received_at = received_at
@@ -473,10 +476,15 @@ class AbstractSensorGPS(Sensor, metaclass=abc.ABCMeta):
             dop = id_or_none(dop)
             # no need to check for satellites, manually computed
 
-        valid_pos = self.is_position_valid(
-            lat, lon, mode, status, dop, satellites, error,
-            gnss_fix_ok=gnss_fix_ok, invalid_llh=invalid_llh,
-        )
+        if position_valid is None:
+            valid_pos = self.is_position_valid(
+                lat, lon, mode, status, dop, satellites, error,
+                gnss_fix_ok=gnss_fix_ok, invalid_llh=invalid_llh,
+            )
+        else:
+            valid_pos = bool(position_valid) and self.receiver_flags_valid(
+                gnss_fix_ok, invalid_llh
+            )
         if gps_time_s is None:
             gps_time_s = self._parse_gps_time_seconds(gps_time)
         spike = self._coordinate_spikes.update(
@@ -556,7 +564,7 @@ class AbstractSensorGPS(Sensor, metaclass=abc.ABCMeta):
             else:
                 self.values["speed"] = speed
 
-        stamp_now = datetime.now()
+        stamp_now = datetime.now() if fix_timestamp is None else fix_timestamp
 
         # GPS heading
         heading_updated = bool(
@@ -614,6 +622,12 @@ class AbstractSensorGPS(Sensor, metaclass=abc.ABCMeta):
         self.values["gnss_fix_time_s"] = gps_time_s
         self.values["gnss_fix_source"] = gps_source
         self.values["gnss_receiver_fix_id"] = receiver_fix_id
+        if extra_values is not None:
+            self.values.update(extra_values)
+        if normalize_none_elements:
+            for key in self.elements:
+                if self.values[key] is None:
+                    self.values[key] = np.nan
         self._published_speed_fix_id = speed_fix_id
         if not spike.rejected:
             self._speed_fix_id = speed_fix_id

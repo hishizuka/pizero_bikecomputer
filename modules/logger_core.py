@@ -679,6 +679,11 @@ class LoggerCore:
             if self.config.gui is not None:
                 self.config.gui.change_start_stop_button(self.config.G_MANUAL_STATUS)
 
+        if self.sensor is not None:
+            recording = self.config.G_MANUAL_STATUS == "START"
+            if self.sensor.ride_sensor is not None:
+                self.sensor.ride_sensor.set_recording(recording)
+
         # show message
         self.config.gui.show_popup(
             self.config.G_MANUAL_STATUS + popup_extra,

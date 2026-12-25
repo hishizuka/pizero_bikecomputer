@@ -16,6 +16,21 @@ class Bridge(ABC):
     def has_buttons(self) -> bool:
         return False
 
+    def sensor_menu_classes(self, sensors):
+        return {}
+
+    def gui_page_classes(self):
+        """Return bridge pages included by default in the PyQt layout."""
+        return {}
+
+    def gui_item_definitions(self, gui_config):
+        return {}
+
+    def create_ant_sensor(self, config, values):
+        from modules.sensor.sensor_ant import SensorANT
+
+        return SensorANT(config, values)
+
     @final
     def start_coroutine(self) -> None:
         """Start once; a bridge whose shutdown has begun cannot restart."""

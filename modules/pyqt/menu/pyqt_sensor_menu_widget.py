@@ -796,14 +796,17 @@ class SensorConnectionMenuWidget(ListWidget):
             sensor_id=sensor_id,
             sensor_name=sensor["NAME"],
         )
+        self.sensor_item.onoff_button(self.can_pair_sensor())
+        self.remove_sensor_item.onoff_button(paired)
+        self.update_connection_status()
+
+    def can_pair_sensor(self):
         ant_pairing_available = (
             self.sensor_ant.is_transport_available()
             and not self.sensor_ant.scanner.isUse
         )
         ble_pairing_available = self.sensor_ble.can_scan_sensor(self.SENSOR_ROLE)
-        self.sensor_item.onoff_button(ant_pairing_available or ble_pairing_available)
-        self.remove_sensor_item.onoff_button(paired)
-        self.update_connection_status()
+        return ant_pairing_available or ble_pairing_available
 
     def update_connection_status(self):
         if not self.config.is_sensor_configured(self.SENSOR_ROLE):
@@ -845,7 +848,6 @@ class TemperatureMenuWidget(SensorConnectionMenuWidget):
 
 class RadarMenuWidget(SensorConnectionMenuWidget):
     SENSOR_ROLE = "RDR"
-
 
 
 class SpeedMenuWidget(SensorConnectionMenuWidget):
@@ -1106,29 +1108,28 @@ class ANTListWidget(SensorPairingListWidget):
             return
         detected_sensors = self.sensor_ant.searcher.getSearchList()
 
-        for ant_id, ant_type_array in detected_sensors.items():
-            if ant_id in self.ant_sensor_types:
-                continue
+        for ant_id, (ant_type, connected) in detected_sensors.items():
+            self.add_detected_sensor(ant_id, ant_type, connected)
 
-            ant_type, connected = ant_type_array
-            ant_id_str = f"{ant_id:05d}"
-            self.ant_sensor_types[ant_id] = (ant_type, connected)
-            ant_item = ANTListItemWidget(
-                self,
-                ant_id_str,
-                STATUS_CONNECTED if connected else None,
-            )
-            self.add_list_item(ant_item)
-            app_logger.debug(f"Adding ANT+ sensor: {self.list_type} {ant_id_str}")
+    def add_detected_sensor(self, ant_id, ant_type, connected, detail=None):
+        if ant_id in self.ant_sensor_types:
+            return
+        ant_id_str = f"{ant_id:05d}"
+        self.ant_sensor_types[ant_id] = (ant_type, connected)
+        ant_item = ANTListItemWidget(
+            self, ant_id_str, STATUS_CONNECTED if connected else None, detail=detail
+        )
+        self.add_list_item(ant_item)
+        app_logger.debug(f"Adding ANT+ sensor: {self.list_type} {ant_id_str}")
 
 
 class ANTListItemWidget(FullWidthSeparatorListItemWidget):
     id = None
 
-    def __init__(self, parent, ant_id, status=None):
+    def __init__(self, parent, ant_id, status=None, detail=None):
         self.id = ant_id
         self.connection_status = status
-        super().__init__(parent, ant_id)
+        super().__init__(parent, ant_id, detail=detail)
 
     def setup_ui(self):
         super().setup_ui()

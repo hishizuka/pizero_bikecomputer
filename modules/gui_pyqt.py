@@ -7,6 +7,7 @@ from html import escape
 from math import degrees
 
 from modules.app_logger import app_logger
+from modules.board_config import BridgeType
 from modules.logger.mag_calibration import format_mag_calibration_feedback
 import modules.qt._qt_ver as _qt_ver
 
@@ -187,6 +188,10 @@ class GUI_PyQt(GUI_Qt_Base):
         self.msg_event = asyncio.Event()
         self.app = qasync.QApplication(sys.argv)
         self.config.qt_platform = self.app.platformName()
+        android = self.config.board_preset.bridge == BridgeType.ANDROID
+        if android:
+            size = self.app.primaryScreen().availableGeometry().size()
+            self.config.display.set_screen_size(size.width(), size.height())
         self.touch_enabled = True
         self._touch_input_filter = None
 
@@ -194,6 +199,8 @@ class GUI_PyQt(GUI_Qt_Base):
             self.config.G_PRODUCT, self.config.display.resolution
         )
         self.main_window.set_gui(self)
+        if android:
+            self.main_window.setCursor(QtCore.Qt.CursorShape.BlankCursor)
         self.main_window.show()
 
         self.root_widget = QtWidgets.QWidget(self.main_window)
@@ -474,6 +481,9 @@ class GUI_PyQt(GUI_Qt_Base):
                     (QzssDcrViewerWidget.HISTORY_PAGE, QzssDcrEventListWidget),
                     ("QZSS DC Report", QzssDcrViewerWidget),
                 ]
+            if self.config.bridge is not None:
+                overrides = self.config.bridge.sensor_menu_classes(self.sensor)
+                menus = [(name, overrides.get(name, widget)) for name, widget in menus]
             for index, (name, widget) in enumerate(menus, 1):
                 m_widget = widget(self.stack_widget, name, self.config)
                 m_widget.setContentsMargins(0, 0, 0, 0)
@@ -523,6 +533,16 @@ class GUI_PyQt(GUI_Qt_Base):
                 self.main_page = QtWidgets.QStackedWidget(main_widget)
                 self.main_page.setContentsMargins(0, 0, 0, 0)
 
+            page_classes = {}
+            if self.config.bridge is not None:
+                page_classes = self.config.bridge.gui_page_classes()
+                for name in page_classes:
+                    self.gui_config.layout.setdefault(name, {"STATUS": True})
+                self.gui_config.G_ITEM_DEF = {
+                    **self.gui_config.G_ITEM_DEF,
+                    **self.config.bridge.gui_item_definitions(self.gui_config),
+                }
+
             for k, v in self.gui_config.layout.items():
                 if not v["STATUS"]:
                     continue
@@ -536,7 +556,11 @@ class GUI_PyQt(GUI_Qt_Base):
                         )
                     )
                 else:
-                    if (
+                    if k in page_classes:
+                        self.main_page.addWidget(
+                            page_classes[k](self.main_page, self.config)
+                        )
+                    elif (
                         k == "ALTITUDE_GRAPH"
                         and "i2c_baro_temp" in self.sensor.sensor_i2c.sensor
                     ):
@@ -735,13 +759,33 @@ class GUI_PyQt(GUI_Qt_Base):
 
         self.delete_popup()
         if res_status:
-            self.show_dialog(self.power_off, "Power Off?")
+            preset = self.config.board_preset
+            if preset.bridge == BridgeType.ANDROID and not preset.power_session:
+                self.show_dialog(self.quit_application, "Quit?")
+            else:
+                self.show_dialog(self.power_off, "Power Off?")
         else:
             self.show_dialog_ok_only(None, "Upload failed.")
 
     @qasync.asyncSlot()
     async def power_off(self):
-        await self.config.power_off()
+        await self._device_power_action(self.config.power_off, "Power off failed")
+
+    @qasync.asyncSlot()
+    async def reboot(self):
+        await self._device_power_action(self.config.reboot, "Reboot failed")
+
+    async def _device_power_action(self, action, failure_message):
+        try:
+            await action()
+        except (OSError, RuntimeError):
+            app_logger.exception(failure_message)
+            if self.config._quit_task is None:
+                self.show_dialog_ok_only(None, failure_message)
+
+    @qasync.asyncSlot()
+    async def quit_application(self):
+        await self.quit()
 
     @qasync.asyncSlot()
     async def quit_to_launcher(self):
@@ -827,7 +871,9 @@ class GUI_PyQt(GUI_Qt_Base):
         if self.main_page is None:
             return None
         page = self.main_page.currentWidget()
-        return page.controller if page is self.gpu_map_widget else page
+        if page is not None and page is self.gpu_map_widget:
+            return page.controller
+        return page
 
     @property
     def current_map_page(self):
@@ -869,7 +915,8 @@ class GUI_PyQt(GUI_Qt_Base):
                 and self.config.G_COURSE_INDEXING
                 and self.config.G_CUESHEET_DISPLAY_NUM
             )
-        return True
+        is_available = getattr(page, "is_page_available", None)
+        return is_available is None or is_available()
 
     def scroll(self, delta):
         count = self.main_page.count()

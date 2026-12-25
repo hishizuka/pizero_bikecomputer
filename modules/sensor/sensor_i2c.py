@@ -121,6 +121,8 @@ class SensorI2C(SensorIMU, Sensor):
 
         if self.config.board_preset.bridge == BridgeType.UART:
             self.sensor_label["MAG"] = "BMM150"
+        elif self.config.board_preset.bridge == BridgeType.ANDROID:
+            self.sensor_label["MAG"] = "Android"
         elif not _SENSOR_I2C:
             return
         else:

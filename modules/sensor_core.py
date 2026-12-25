@@ -5,6 +5,7 @@ import math
 import os
 import time
 from datetime import datetime
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import psutil
@@ -57,6 +58,10 @@ from .sensor.sensor_ant import SensorANT
 from .sensor.sensor_ble import SensorBLE
 from .sensor.sensor_gpio import SensorGPIO
 from .sensor.sensor_i2c import SensorI2C
+
+if TYPE_CHECKING:
+    from .sensor.bridge.bridge_uart import UARTBridge
+
 
 @dataclass(frozen=True, slots=True)
 class _GNSSQualityEndpoint:
@@ -277,10 +282,16 @@ class SensorCore:
         self.process = psutil.Process()
 
         bridge = config.board_preset.bridge == BridgeType.UART
-        sensor_gps_class = get_sensor_gps_class(
-            dummy=config.G_DUMMY_OUTPUT, bridge=bridge
-        )
-        self.sensor_gps = sensor_gps_class(config, self.values["GPS"])
+        android = config.board_preset.bridge == BridgeType.ANDROID
+        if android and not config.G_DUMMY_OUTPUT:
+            self.sensor_gps = config.bridge.create_gps_sensor(
+                config, self.values["GPS"]
+            )
+        else:
+            sensor_gps_class = get_sensor_gps_class(
+                dummy=config.G_DUMMY_OUTPUT, bridge=bridge
+            )
+            self.sensor_gps = sensor_gps_class(config, self.values["GPS"])
         self.sensor_gps.on_gnss_fix_received = self._on_gnss_fix_received
         if self.sensor_gps.is_real:
             self.sensor_gps.on_gnss_fix_quality_eval = self._evaluate_gnss_fix_quality
@@ -292,10 +303,22 @@ class SensorCore:
         ]
 
         with timers[0]:
-            self.sensor_ant = SensorANT(config, self.values["ANT+"])
+            if config.bridge is not None:
+                self.sensor_ant = config.bridge.create_ant_sensor(
+                    config, self.values["ANT+"]
+                )
+            else:
+                self.sensor_ant = SensorANT(config, self.values["ANT+"])
 
         with timers[1]:
-            self.sensor_ble = SensorBLE(config, self.values["BLE"])
+            from .sensor.ble.transport import BleakTransport, create_transport
+
+            transport = (
+                create_transport(config)
+                if config.ble_sensor_enabled()
+                else BleakTransport()
+            )
+            self.sensor_ble = SensorBLE(config, self.values["BLE"], transport=transport)
         for sensor in (self.sensor_ant, self.sensor_ble):
             sensor.on_wheel_revolution = self.wheel_revolutions.record
             sensor.on_wheel_disconnected = self.wheel_revolutions.on_source_disconnected
@@ -304,18 +327,27 @@ class SensorCore:
         )
 
         with timers[2]:
-            if bridge:
+            if android:
+                self.sensor_i2c = config.bridge.create_internal_sensor(
+                    config, self.values["I2C"]
+                )
+            elif bridge:
                 from .sensor.bridge.sensor_uart import SensorUARTBridge
 
-                config.bridge.on_configured = self._schedule_bridge_recovery
+                uart_bridge = cast("UARTBridge", config.bridge)
+                uart_bridge.on_configured = self._schedule_bridge_recovery
                 self.sensor_i2c = SensorUARTBridge(
-                    config, self.values["I2C"], config.bridge
+                    config, self.values["I2C"], uart_bridge
                 )
             else:
                 self.sensor_i2c = SensorI2C(config, self.values["I2C"])
 
         self.sensor_i2c.on_motion_update = self._update_heading_from_imu
 
+        self.ride_sensor = (
+            config.bridge.create_ride_sensor(config, self.values)
+            if android and not config.G_DUMMY_OUTPUT else None
+        )
         self.sensor_gpio = SensorGPIO(config, None)
         self.sensor_gpio.update()
 
@@ -473,7 +505,7 @@ class SensorCore:
     async def quit(self):
         self.status_quit = True
         if self.config.board_preset.bridge == BridgeType.UART:
-            self.config.bridge.on_configured = None
+            cast("UARTBridge", self.config.bridge).on_configured = None
         for attr in (
             "_integrate_task",
             "_openmeteo_wind_task",
@@ -491,6 +523,8 @@ class SensorCore:
         await self.sensor_i2c.wait_mag_calibration_log()
         self.sensor_i2c.flush_imu_log()
         await self.sensor_i2c.wait_gyro_bias_save()
+        if self.ride_sensor is not None:
+            await self.ride_sensor.quit()
         await self.sensor_ant.close()
         await self.sensor_ble.close()
         await self.sensor_gps.quit()
@@ -1774,7 +1808,7 @@ class SensorCore:
 
             wheel = inputs.wheel(now_time, now_s=now_mono)
             acceleration_motion = self.sensor_i2c.acceleration_motion(now_mono)
-            spd, _ = inputs.speed(
+            spd, speed_age = inputs.speed(
                 now_time, wheel, gps, acceleration_motion, now_s=now_mono
             )
             wheel_distance_source = (
@@ -1824,9 +1858,13 @@ class SensorCore:
             self._collect_wheel_circumference(now_time, wheel_data)
             self._collect_riding_roll(now_time, wheel_data)
 
-            temperature, temperature_source, _ = inputs.temperature(
+            temperature, temperature_source, ant_temperature_age = inputs.temperature(
                 now_time, i2c, now_s=now_mono
             )
+            if self.ride_sensor is not None:
+                self.ride_sensor.update_ride(
+                    temperature, ant_temperature_age, i2c["pressure"], spd, speed_age
+                )
 
             # dem_altitude
             if self.config.G_USE_DEM_TILE:

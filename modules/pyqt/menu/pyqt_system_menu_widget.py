@@ -3,6 +3,7 @@ import logging
 from functools import partial
 
 from modules.app_logger import app_logger
+from modules.board_config import BridgeType
 from modules.qt._qt_qtwidgets import (
     QT_TEXTEDIT_NOWRAP,
     QT_SCROLLBAR_ALWAYSOFF,
@@ -17,9 +18,17 @@ from .pyqt_menu_widget import MenuWidget, ListWidget
 
 def _power_buttons(config, confirm):
     actions = []
-    if config.can_quit_to_launcher():
-        actions.append(("Quit", config.gui.quit_to_launcher))
-    actions.append(("Power Off", config.gui.power_off))
+    if config.board_preset.bridge == BridgeType.ANDROID:
+        actions.append(("Quit", config.gui.quit_application))
+        power_actions = config.android_power_actions
+        if "poweroff" in power_actions:
+            actions.append(("Power Off", config.gui.power_off))
+        if "reboot" in power_actions:
+            actions.append(("Reboot", config.gui.reboot))
+    else:
+        if config.can_quit_to_launcher():
+            actions.append(("Quit", config.gui.quit_to_launcher))
+        actions.append(("Power Off", config.gui.power_off))
     return [
         (name, "dialog", partial(confirm, name, action)) for name, action in actions
     ]
@@ -245,7 +254,9 @@ class NetworkMenuWidget(MenuWidget):
             (
                 "connect Wifi via WPS",
                 "dialog",
-                lambda: self.config.gui.show_dialog(self.wifi_connect_with_wps, "Connect to Wifi with WPS?")
+                lambda: self.config.gui.show_dialog(
+                    self.wifi_connect_with_wps, "Connect to Wifi with WPS?"
+                ),
             ),
             ("Auto Wifi Off", "toggle", auto_wifi_off_func),
             ("Bluetooth", "toggle", wifi_bt_button_func_bt),
@@ -264,11 +275,19 @@ class NetworkMenuWidget(MenuWidget):
 
         if self.config.bt_pan is None:
             self.buttons["BT Tethering"].disable()
-        
-        if not self.config.G_IS_RASPI:
+
+        android_bt = (
+            self.config.bt_pan is not None and self.config.bt_pan.uses_android_network
+        )
+        if not self.config.G_IS_RASPI and not android_bt:
             self.buttons["BT Tethering"].disable()
             self.buttons["BT Paired Devices"].disable()
             self.buttons["BT Pairing"].disable()
+        if android_bt:
+            if not self.config.bt_pan.supports_automatic_tethering:
+                self.buttons["BT Tethering"].disable()
+            self.buttons["Bluetooth"].disable()
+            self.buttons["Reset Bluetooth"].disable()
 
     def preprocess(self):
         # initialize toggle button status
@@ -286,7 +305,9 @@ class NetworkMenuWidget(MenuWidget):
             finally:
                 self.buttons[key].onoff_button(True)
         status = {}
-        status["Wifi"], status["Bluetooth"] = await asyncio.to_thread(get_wifi_bt_status)
+        status["Wifi"], status["Bluetooth"] = await asyncio.to_thread(
+            get_wifi_bt_status
+        )
         self.buttons[key].change_toggle(status[key])
 
     def onoff_auto_wifi_off(self, change=True):
@@ -370,12 +391,10 @@ class BluetoothPairingListWidget(ListWidget):
             self.pair_bt_device,
             "Pair with this device?",
         )
-    
+
     @qasync.asyncSlot()
     async def pair_bt_device(self):
-        self.config.gui.show_dialog_cancel_only(
-            self.back, "Pair with your phone."
-        )
+        self.config.gui.show_dialog_cancel_only(self.back, "Pair with your phone.")
         res = await self.config.network.pair_bt_device(self.selected_item.detail)
         await asyncio.sleep(2)
         msg = ""
@@ -400,11 +419,11 @@ class BluetoothPairingListWidget(ListWidget):
 
     def update_display(self):
         self.add_list(self.config.network.get_bt_pairing_list())
- 
+
 
 class BluetoothPairedDeviceListWidget(ListWidget):
     settings = {}
-    
+
     def preprocess(self):
         super().preprocess(reset=True)
         self.settings = self.config.network.get_paired_bt_devices()
@@ -416,12 +435,13 @@ class BluetoothPairedDeviceListWidget(ListWidget):
             self.remove_bt_device,
             "Delete this device?",
         )
-    
+
     @qasync.asyncSlot()
     async def remove_bt_device(self):
-        await self.config.network.remove_bt_device(self.settings[self.selected_item.title])
+        await self.config.network.remove_bt_device(
+            self.settings[self.selected_item.title]
+        )
         self.back()
-        
 
 
 class DebugMenuWidget(MenuWidget):
@@ -457,9 +477,11 @@ class DebugMenuWidget(MenuWidget):
             (
                 "Reboot",
                 "dialog",
-                lambda: self.config.gui.show_dialog(self.config.reboot, "Reboot"),
+                lambda: self.config.gui.show_dialog(self.config.gui.reboot, "Reboot"),
             ),
         )
+        if self.config.board_preset.bridge == BridgeType.ANDROID:
+            button_conf = button_conf[:-2]
         self.add_buttons(button_conf)
 
     def preprocess(self):

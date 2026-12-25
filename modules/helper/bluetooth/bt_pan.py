@@ -21,6 +21,8 @@ except ImportError:
 
 
 class BTPan:
+    uses_android_network = False
+    supports_automatic_tethering = True
     bus = None
     devices = {}
 

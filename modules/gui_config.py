@@ -6,6 +6,19 @@ import numpy as np
 from modules.utils.geo import get_heading_str
 
 
+def _observation_value(observations, kind, field):
+    observation = observations.get(kind)
+    return np.nan if observation is None else getattr(observation, field)
+
+
+def _rotation_value(kind, field):
+    def read(widget):
+        vectors = widget.sensor.values["I2C"].get("rotation_vectors", {})
+        return _observation_value(vectors, kind, field)
+
+    return read
+
+
 class GUI_Config:
     G_GUI_INDEX = {
         "boot": 0,
@@ -500,6 +513,36 @@ class GUI_Config:
         "Heading (S)": (
             G_UNIT["String"],
             lambda self: self.sensor.values["integrated"]["heading_source"],
+        ),
+        "Heading(RV)": (
+            G_UNIT["Angle"],
+            _rotation_value("rotation_vector", "azimuth_deg"),
+        ),
+        "Heading(RV True)": (
+            G_UNIT["Angle"],
+            lambda self: self.sensor.values["I2C"].get(
+                "heading_rotation_vector_true_deg", np.nan
+            ),
+        ),
+        "Yaw(GRV)": (
+            G_UNIT["Angle"],
+            _rotation_value("game_rotation_vector", "azimuth_deg"),
+        ),
+        "Pitch(RV)": (
+            G_UNIT["Angle"],
+            _rotation_value("rotation_vector", "pitch_deg"),
+        ),
+        "Roll(RV)": (
+            G_UNIT["Angle"],
+            _rotation_value("rotation_vector", "roll_deg"),
+        ),
+        "Pitch(GRV)": (
+            G_UNIT["Angle"],
+            _rotation_value("game_rotation_vector", "pitch_deg"),
+        ),
+        "Roll(GRV)": (
+            G_UNIT["Angle"],
+            _rotation_value("game_rotation_vector", "roll_deg"),
         ),
         "Heading_Raw(I2C)": (
             G_UNIT["Int"],
