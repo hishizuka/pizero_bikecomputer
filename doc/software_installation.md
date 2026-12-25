@@ -12,6 +12,7 @@
     - [Display](#display)
     - [I2C sensors](#i2c-sensors)
     - [CardputerZero (beta)](#cardputerzero-beta)
+  - [Android](android.md)
 - [Quick Start](#quick-start)
   - [Run on Wayland / X Window](#run-on-wayland--x-window)
   - [Run in console](#run-in-console)
@@ -1427,6 +1428,7 @@ When unlocked, you can drag the profile horizontally.
     - Each magnetic calibration saves a CSV in `log/mag_calibration/` with the session start time in the filename. Finish and the five-minute timeout both run a quality check. The app applies accepted results, shows a warning for marginal results and keeps the previous calibration if the check fails. Cancel, sensor disconnection and shutdown also keep the previous calibration and save the observations collected so far.
     - The CSV is available in normal and debug modes. It contains timestamped accelerometer, gyroscope, magnetometer, and barometer readings as supplied by the active connection, before the app's axis conversions. The header describes the coordinates and sensors. The footer includes the calibration result, sampling rates, and quality measurements. Read the CSV with `pandas.read_csv(path, comment="#")`.
     - UART requests a 100 ms sensor output period during calibration and restores the configured period afterward. I2C FIFO samples are recorded individually. Extra I2C pressure reads go into the calibration CSV only. For BHI3, the log uses the timestamps provided by the driver.
+  - The Android sample layout groups diagnostic headings by source. See [Android heading diagnostics](#android-heading-diagnostics) for the source variables, definitions, reference frames, and declination calculation.
   - The Heading display and map use the same heading. A window of consistent magnetic observations establishes the reference, even at a stop. Synchronized gyro integration follows turns. Accepted magnetic observations gradually correct the reference. GPS course feeds F1 learning. The ride records GPS heading separately from the displayed heading.
   - When gyro data are missing or the fused estimate becomes too uncertain, the display uses fresh magnetic heading if it passes the magnetic checks. It uses the learned F1 coefficients whenever the model is ready, including during GPS outages. During model warm-up the display uses the calibrated compass. Fusion resumes once the gyro stream and magnetic observations agree again.
   - F1 teachers use explicit motion and observation checks, without headAcc, bearing accuracy, epd, epx/epy or DOP. Recording must be running, physical calibration must be idle, and magnetic supervision must not be rejecting observations. GPS speed must be at least 5 m/s. When fresh ANT+/BLE wheel data is available, wheel speed must also be at least 5 m/s and agree with GPS within the larger of 1 m/s or 15% of wheel speed. GPS course and fix mode must be finite, mode must be at least 3, and the GPS observation must be no more than 1.5 seconds old. Position quality must be ACCEPTED, or UNVERIFIED when wheel data is unavailable; REJECTED positions are excluded. Pausing or failing the observation checks retains coefficients and discards pending teachers. A separate position/velocity direction-consistency gate is not required.
@@ -1677,6 +1679,7 @@ Set the value before starting the program. If the value is set during running, i
   - `cardputerzero`: use the CardputerZero beta LCD, built-in keyboard and optional ST IMU preset.
   - `bryton_rider_s800`: use the Bryton Rider S800 board preset.
   - `bryton_rider_s800_bridge`: use the nRF52840 bridge board, GPIO4/23/20/21 buttons, and UART sensor stream.
+  - `android`: use the Android bridge for GPS, built-in sensors, battery data and Bluetooth, with Qt touch controls. Follow the [Android setup guide](android.md) to install the bridge and [start the app](android.md#start-and-stop-the-app) with `pizero-android`.
 - `display`
   - Set the type of display.
   - There are definitions in `modules/display/display_core.py`.
@@ -2106,6 +2109,63 @@ MAIN:
   - Each element is defined in `modules/gui_config.py` under `G_ITEM_DEF`. You can also add your own variables there.
   - The position is set up in the form of [Y, X], with the top left as the origin [0, 0], the right as the positive direction of the X axis, and the bottom as the positive direction of the Y axis. The implementation is the coordinate system of QGridLayout.
   - If you want to merge multiple cells, the third argument should be the bottom Y coordinate + 1, and the fourth argument should be the right X coordinate + 1. For example, `Power: [0, 0, 1, 2]` merges the [0, 0] cell with the right next [0, 1] cell.
+
+#### Android heading diagnostics
+
+`layouts/layout-android.yaml` contains `ANDROID_HEADING` and `ANDROID_ROTATION` pages.
+The RV heading is shown only as `Heading(RV True)` on both pages. Existing items
+retain their display formats: `Heading_RAW(GPS)` and `Heading_Tilt` use integer
+angles, and `Heading` uses compass-point text. The comparison page reuses these
+definitions directly, without additional display aliases. The following
+shorthands refer to the sensor's shared value dictionaries:
+
+- `I = sensor.values["I2C"]`: the common internal-sensor namespace, populated by
+  `SensorAndroid` on Android.
+- `G = sensor.values["GPS"]`: the GPS observations.
+- `H = sensor.values["integrated"]`: the application-level correction and selection outputs.
+
+| Display item | Source variable | Definition |
+|---|---|---|
+| `Heading(RV True)` | `I["heading_rotation_vector_true_deg"]` | Android `TYPE_ROTATION_VECTOR` quaternion converted to the magnetic azimuth of the native device +Y axis, then `(azimuth + G_IMU_MAG_DECLINATION) % 360`. This is a comparison-only value. |
+| `Heading_Tilt` | `I["heading_magnetic_deg"]` | The Python magnetic heading, using configured sensor-axis conversion and magnetic calibration, tilt compensation with stored `fixed_pitch` / `fixed_roll`, and magnetic declination. |
+| `Heading (C)` | `H["heading_magnetic_corrected_deg"]` | Standalone magnetic heading. The synchronized path uses the bank-compensated phase, and a ready F1 model applies the learned correction. `heading_magnetic_model_used` distinguishes F1 from the uncorrected phase. A missing input produces NaN. |
+| `Heading_RAW(GPS)` | `G["heading_gps_deg"]` | Android `Location.getBearing()`, delivered as `bearing_deg` by the bridge: the direction of travel relative to true north, rather than the direction the device points. |
+| `Heading` | `H["heading_deg"]` | Synchronized gyro heading with accepted F1 updates, or the available fallback selected in Internal Sensors. This uses the normal `Heading` item and its compass-point display format. |
+| `Heading (S)` | `H["heading_source"]` | Source of the selected heading. `FUSED` uses the synchronized gyro, `MAGNETIC` identifies compass fallback, and `INVALID` indicates missing heading. |
+
+Related internal variables clarify the correction stage:
+
+- `H["heading_magnetic_model_used"]`: `F1` when the learned correction is applied,
+  otherwise `NONE`.
+- `H["heading_magnetic_state"]`: the magnetic confirmation state used for admission.
+- `H["heading_selection_reason"]`: the reason for the final selection or rejection.
+
+The rotation page groups RV in its upper two rows and GRV in its lower two rows:
+
+| Display item | Source field in `I["rotation_vectors"]` | Definition |
+|---|---|---|
+| `Pitch(RV)` / `Roll(RV)` | `["rotation_vector"].pitch_deg` / `.roll_deg` | Pitch and roll converted from the Android rotation-vector quaternion in the native Android device frame. |
+| `Yaw(GRV)` | `["game_rotation_vector"].azimuth_deg` | The game rotation vector's relative yaw; its zero is not north and may drift. |
+| `Pitch(GRV)` / `Roll(GRV)` | `["game_rotation_vector"].pitch_deg` / `.roll_deg` | Pitch and roll converted from the Android game rotation-vector quaternion. |
+
+RV uses Android's accelerometer/gyroscope/magnetometer fusion. GRV uses
+accelerometer/gyroscope fusion without magnetic north. These Android-frame angles
+do not apply the Python raw-sensor axis conversions or mounting calibration.
+GPS heading is a third reference: direction of travel. Align the device and mounting
+references when comparing the values. Missing, stale, invalid, or disconnected RV
+observations display `-`.
+
+For `Heading(RV True)`, the Android bridge uses the same local WMM2025 calculation
+as the Pi. It applies the configured declination until the first valid 3D GPS fix
+with a supported UTC date. The model uses the fix coordinates and an altitude of
+0 m. It also supplies the field strength and inclination for magnetic calibration
+diagnostics.
+
+The display mappings are in `modules/gui_config.py`; RV conversion is in
+`modules/sensor/rotation_vector.py` and `sensor_android.py`; Python
+magnetic processing is in `modules/sensor/sensor_imu.py`; learned correction and
+selection are in `modules/utils/magnetic_heading_correction.py`,
+`modules/utils/heading_fusion.py`, and `modules/sensor_core.py`.
 
 ### map.yaml
 

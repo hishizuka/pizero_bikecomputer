@@ -1,0 +1,43 @@
+ANDROID_SENSORS:
+  STATUS: true
+  LAYOUT:
+    Battery: [0, 0]
+    Light: [0, 1]
+    Pitch_Raw: [1, 0]
+    Roll_Raw: [1, 1]
+    Pressure: [2, 0, 3, 2]
+    Temp_RAW(I2C): [3, 0, 4, 2]
+ANDROID_ACCELERATION:
+  STATUS: true
+  LAYOUT:
+    ACC_RAW_X: [0, 0]
+    ACC_RAW_Y: [1, 0]
+    ACC_RAW_Z: [2, 0]
+ANDROID_IMU:
+  STATUS: true
+  LAYOUT:
+    GYRO_X: [0, 0]
+    MAG_X: [0, 1]
+    GYRO_Y: [1, 0]
+    MAG_Y: [1, 1]
+    GYRO_Z: [2, 0]
+    MAG_Z: [2, 1]
+    Heading_Tilt: [3, 0, 4, 2]
+ANDROID_ROTATION:
+  STATUS: true
+  LAYOUT:
+    Heading(RV True): [0, 0, 1, 2]
+    Pitch(RV): [1, 0]
+    Roll(RV): [1, 1]
+    Yaw(GRV): [2, 0, 3, 2]
+    Pitch(GRV): [3, 0]
+    Roll(GRV): [3, 1]
+ANDROID_HEADING:
+  STATUS: true
+  LAYOUT:
+    Heading(RV True): [0, 0, 1, 2]
+    Heading_Tilt: [1, 0, 2, 2]
+    Heading (C): [2, 0, 3, 2]
+    Heading_RAW(GPS): [3, 0, 4, 2]
+    Heading: [4, 0]
+    Heading (S): [4, 1]
